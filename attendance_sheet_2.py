@@ -41,7 +41,7 @@ STATUSES = ["حاضر", "غائب", "نصف دوام", "تأخير", "سكليف
 SYMBOL = {"حاضر": "✓", "غائب": "×", "نصف دوام": "½", "تأخير": "ت",
           "سكليف": "س/ك", "إجازة أسبوعية": "ا/ف", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.9"
+EDITION2_VERSION = "2.10"
 UPDATE_RAW = ("https://raw.githubusercontent.com/zozoaooc/"
               "attendance-edition2-updates/main/")
 NUMBER_BASE = 1001
@@ -1478,7 +1478,7 @@ class App(tk.Tk):
     # ولا إعدادات البوت ولا الشفتات) ثم يعيد التشغيل ----
     def _check_update(self):
         threading.Thread(target=self._update_worker, daemon=True).start()
-        self.after(5 * 60 * 1000, self._check_update)
+        self.after(30 * 1000, self._check_update)
 
     def _update_worker(self):
         try:
