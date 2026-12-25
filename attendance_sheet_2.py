@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.35"
+EDITION2_VERSION = "2.36"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE"]
 
@@ -965,6 +965,18 @@ class Bot:
                 value = 2 if text == "شفتان" else 1
                 self.data.set_shifts(state["idx"], value)
                 self.on_change()
+                if state.get("kind") == "status":
+                    emp = self.data.employees[state["idx"]]
+                    self.states[chat_id] = {
+                        "step": "pick_status", "emp": emp,
+                        "number": state["number"],
+                        "mode": state.get("mode", "")}
+                    self.send(chat_id,
+                              "رقم %d — %s (%s)\nاختر الحالة:"
+                              % (state["number"], emp["name"],
+                                 self.data.shift_label(state["idx"])),
+                              buttons=self.status_buttons())
+                    return
                 punch_state = {"step": "punch", "kind": state["kind"],
                                "count": state.get("count", 0)}
                 self.states[chat_id] = punch_state
@@ -1293,12 +1305,28 @@ class Bot:
             for i, emp in named:
                 if emp_number(i) == number:
                     mode = (state or {}).get("mode", "")
+                    if self.data.shift_of(i) is None:
+                        self.states[chat_id] = {
+                            "step": "choose_shift", "idx": i,
+                            "number": number, "kind": "status",
+                            "mode": mode, "time_text": time_text,
+                            "count": 0}
+                        self.send(
+                            chat_id,
+                            "%d — %s: لم يُضبط شفته بعد. "
+                            "كم شفت هذا العامل؟ اختر:"
+                            % (number, emp["name"]),
+                            buttons=[[("شفت واحد", "shift1"),
+                                      ("شفتان", "shift2")],
+                                     [("✖ إلغاء", "cancel")]])
+                        return
                     self.states[chat_id] = {"step": "pick_status",
                                             "emp": emp, "number": number,
                                             "mode": mode}
                     self.send(chat_id,
-                              "رقم %d — %s\nاختر الحالة:"
-                              % (number, emp["name"]),
+                              "رقم %d — %s (%s)\nاختر الحالة:"
+                              % (number, emp["name"],
+                                 self.data.shift_label(i)),
                               buttons=self.status_buttons())
                     return
             self.send(chat_id, "لا يوجد عامل برقم %d في كشف الأجانب."
