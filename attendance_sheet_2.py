@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.44"
+EDITION2_VERSION = "2.45"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE"]
 
@@ -901,6 +901,8 @@ class Bot:
             "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"))
         if not time_text:
             time_text = datetime.datetime.now().strftime("%H:%M")
+        if "القائمة الرئيسية" in text:
+            text = "الرئيسية"
         text = {"/list": "قائمة", "/summary": "ملخص",
                 "📋 قائمة العمال": "قائمة", "📊 ملخص اليوم": "ملخص",
                 "🏠 القائمة الرئيسية": "الرئيسية",
@@ -937,6 +939,11 @@ class Bot:
                                    "أرسل كود المشرفين للربط.")
             return
         state = self.states.get(chat_id)
+        if text == "الرئيسية":
+            self.states.pop(chat_id, None)
+            self.send(chat_id, "القائمة الرئيسية:",
+                      buttons=self.main_buttons())
+            return
         if state and state.get("step") == "assign_shift":
             if text in ("شفت واحد", "شفتان"):
                 value = 2 if text == "شفتان" else 1
