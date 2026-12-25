@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.36"
+EDITION2_VERSION = "2.37"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE"]
 
@@ -1601,14 +1601,25 @@ class App(tk.Tk):
 
         best = None
         errors = []
-        for base in UPDATE_SOURCES:
+        results = []
+
+        def probe(base):
             try:
-                remote = fetch(base, "version.txt").decode(
-                    "utf-8").strip()
-                if best is None or parts(remote) > parts(best[0]):
-                    best = (remote, base)
+                results.append((fetch(base, "version.txt").decode(
+                    "utf-8").strip(), base))
             except Exception as exc:
                 errors.append(str(exc))
+
+        threads = [threading.Thread(target=probe, args=(base,),
+                                     daemon=True)
+                   for base in UPDATE_SOURCES]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        for remote, base in results:
+            if best is None or parts(remote) > parts(best[0]):
+                best = (remote, base)
         if best is None:
             self._update_queue.put(("error", "؛ ".join(errors)))
             return
