@@ -41,7 +41,7 @@ STATUSES = ["حاضر", "غائب", "نصف دوام", "تأخير", "سكليف
 SYMBOL = {"حاضر": "✓", "غائب": "×", "نصف دوام": "½", "تأخير": "ت",
           "سكليف": "س/ك", "إجازة أسبوعية": "ا/ف", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.14"
+EDITION2_VERSION = "2.15"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE"]
 
@@ -529,6 +529,15 @@ class Data:
     def set_status(self, emp, day, status, source="البرنامج", number="",
                    time_text=""):
         emp.setdefault("days", {})[str(day)] = status
+        if status == "حاضر" and time_text:
+            # التحضير اليدوي حاضراً يُحسب تأخيره أيضاً من وقت الرسالة
+            shifts = int(emp.get("shifts", 1) or 1)
+            start = self.expected_start(shifts, "in1", int(day))
+            start_min = int(start[:2]) * 60 + int(start[3:]) + 10
+            now_min = int(time_text[:2]) * 60 + int(time_text[3:5])
+            punches = emp.setdefault("punches", {}).setdefault(
+                str(day), {})
+            punches["late1"] = now_min > start_min
         if status:
             emp.setdefault("marked_by", {})[str(day)] = source
         else:
