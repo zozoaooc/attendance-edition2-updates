@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.26"
+EDITION2_VERSION = "2.27"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE"]
 
@@ -1881,6 +1881,38 @@ class App(tk.Tk):
                 cell_bg = ("#FED7AA" if punches_cell.get("late1")
                            or punches_cell.get("late2")
                            else sup_color or STATUS_BG.get(status, band))
+                if not self.official and status:
+                    # تفاصيل التحضير: مربع اليوم مقسم على أجزاء الشفتات
+                    punches = emp.get("punches", {}).get(str(day), {})
+                    shifts = int(emp.get("shifts", 1) or 1)
+                    friday = self.data.expected_start(
+                        shifts, "in1", day) == "14:00"
+                    parts = ([("الشفت الأول", "in1", "out1", "late1"),
+                              ("الشفت الثاني", "in2", "out2", "late2")]
+                             if shifts == 2 and not friday else
+                             [("الدوام", "in1", "out1", "late1")])
+                    part_h = (y2 - y1) / len(parts)
+                    for pi, (pname, kin, kout, klate) in enumerate(parts):
+                        py1 = y1 + pi * part_h
+                        py2 = py1 + part_h
+                        bg = ("#FED7AA" if punches.get(klate)
+                              else sup_color or STATUS_BG.get(status, band)
+                              if punches.get(kin) else band)
+                        canvas.create_rectangle(
+                            x1, py1, x2, py2, outline="#9CA3AF", fill=bg)
+                        times = punches.get(kin, "—")
+                        if punches.get(kout):
+                            times += "←" + punches[kout]
+                        canvas.create_text(
+                            (x1 + x2) / 2, py1 + part_h / 2 - 7,
+                            text=pname, font=("Segoe UI", 8, "bold"))
+                        late_m = punches.get(klate + "_min", 0)
+                        canvas.create_text(
+                            (x1 + x2) / 2, py1 + part_h / 2 + 7,
+                            text=times + (" تأخر %dد" % late_m
+                                           if late_m else ""),
+                            font=("Segoe UI", 8), fill="#374151")
+                    continue
                 canvas.create_rectangle(
                     x1, y1, x2, y2, outline="#D1D5DB", fill=cell_bg)
                 if status:
@@ -2236,7 +2268,7 @@ class App(tk.Tk):
             self.ROW_H, self.DAY_W = 28, 36
             self.view_button.config(text="تفاصيل التحضير")
         else:
-            self.ROW_H, self.DAY_W = 46, 66
+            self.ROW_H, self.DAY_W = 64, 78
             self.view_button.config(text="الكشف الرسمي")
         self.refresh_grid()
 
