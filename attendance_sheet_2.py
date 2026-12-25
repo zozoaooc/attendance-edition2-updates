@@ -42,9 +42,11 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.45"
+EDITION2_VERSION = "2.46"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
-                     "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE"]
+                     "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
+                     "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
+                     "#BAE6FD", "#D9F99D", "#F5D0FE", "#FED7AA"]
 
 
 def supervisor_color(source):
@@ -52,6 +54,17 @@ def supervisor_color(source):
     name = str(source or "").split("—")[-1].strip()
     if not name or name in ("البوت", "البرنامج"):
         return None
+    # لون فريد لكل مشرف بترتيبه في قائمة المشرفين، لا يتكرر
+    try:
+        settings = json.loads(open(
+            os.path.join(BASE, "kashf2_bot.json"),
+            encoding="utf-8").read())
+        names = settings.get("names", {})
+        for index, chat_id in enumerate(settings.get("supervisors", [])):
+            if names.get(str(chat_id)) == name:
+                return SUPERVISOR_COLORS[index % len(SUPERVISOR_COLORS)]
+    except Exception:
+        pass
     return SUPERVISOR_COLORS[sum(name.encode("utf-8"))
                               % len(SUPERVISOR_COLORS)]
 
@@ -2932,6 +2945,45 @@ class App(tk.Tk):
             win.destroy()
             self._supervisors_window()
 
+        def edit_name():
+            selection = box.curselection()
+            if not selection or not supervisors:
+                messagebox.showwarning("المشرفون", "اختر مشرفاً من القائمة.")
+                return
+            chat_id = supervisors[selection[0]]
+            old = names.get(str(chat_id)) or ""
+            dialog = tk.Toplevel(win)
+            dialog.title("تحرير اسم المشرف")
+            dialog.geometry("360x170")
+            tk.Label(dialog, text="اسم المشرف:",
+                     font=("Segoe UI", 12, "bold")).pack(pady=10)
+            entry = tk.Entry(dialog, font=("Segoe UI", 13), width=28)
+            entry.insert(0, old)
+            entry.pack(pady=4)
+            entry.focus_set()
+
+            def save_name():
+                new = entry.get().strip()
+                if not new:
+                    return
+                self.bot.settings.setdefault("names", {})[str(chat_id)] = new
+                self.bot.save_settings()
+                self.data.log("تحرير اسم مشرف: %s ← %s" % (old, new))
+                dialog.destroy()
+                win.destroy()
+                self._supervisors_window()
+                self.refresh_grid()
+
+            tk.Button(dialog, text="حفظ الاسم", command=save_name,
+                      font=("Segoe UI", 12, "bold")).pack(pady=10)
+
+        actions = tk.Frame(win)
+        actions.pack(pady=6)
+        tk.Button(actions, text="✏️ تحرير الاسم", command=edit_name,
+                  font=("Segoe UI", 12, "bold")).pack(side="right", padx=6)
+        tk.Button(actions, text="إلغاء ربط المختار",
+                  command=remove_selected,
+                  font=("Segoe UI", 12)).pack(side="right", padx=6)
         pending = self.bot.settings.get("pending_supervisors", [])
         tk.Label(win, text="طلبات مشرفين بانتظار موافقتك: %d"
                  % len(pending),
