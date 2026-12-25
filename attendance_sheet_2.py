@@ -41,7 +41,7 @@ STATUSES = ["حاضر", "غائب", "نصف دوام", "تأخير", "سكليف
 SYMBOL = {"حاضر": "✓", "غائب": "×", "نصف دوام": "½", "تأخير": "ت",
           "سكليف": "س/ك", "إجازة أسبوعية": "ا/ف", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.21"
+EDITION2_VERSION = "2.22"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE"]
 
@@ -502,6 +502,16 @@ class Data:
                     and not punches.get("out2") else None)
             label = "خروج"
         if slot is None:
+            # خروج بعد منتصف الليل: دوامه انتهى 12 ودخل اليوم الجديد،
+            # فيُسجل خروجه على يوم دخوله أمس لا اليوم الجديد
+            if kind == "out" and int(time_text[:2]) < 6:
+                days = period_days(self.year, self.month)
+                if day in days and days.index(day) > 0:
+                    prev_day = days[days.index(day) - 1]
+                    label = self.punch(idx, kind, prev_day, time_text,
+                                       source=source)
+                    if label:
+                        return label + " ليوم %d" % prev_day
             return None
         punches[slot] = time_text
         late = False
