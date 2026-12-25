@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.30"
+EDITION2_VERSION = "2.31"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE"]
 
@@ -1914,7 +1914,8 @@ class App(tk.Tk):
                     sq_w = (x2 - x1) / cols
                     sq_h = (y2 - y1) / rows
                     for si, (sname, key, klate) in enumerate(squares):
-                        sx1 = x1 + (si % cols) * sq_w
+                        # الدخول يميناً دائماً والخروج يساراً
+                        sx1 = x2 - ((si % cols) + 1) * sq_w
                         sy1 = y1 + (si // cols) * sq_h
                         bg = ("#FED7AA" if klate and punches.get(klate)
                               else sup_color or STATUS_BG.get(status, band)
