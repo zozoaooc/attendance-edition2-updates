@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.41"
+EDITION2_VERSION = "2.42"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE"]
 
@@ -1793,6 +1793,9 @@ class App(tk.Tk):
         self.view_button = tk.Button(
             buttons, text="تفاصيل التحضير", command=self._details_window)
         self.view_button.pack(side="right", padx=3, pady=4)
+        tk.Button(buttons, text="مسح تفاصيل الشهر",
+                  command=self._clear_month).pack(
+                      side="right", padx=3, pady=4)
         tk.Button(buttons, text="فحص التحديث", command=self._manual_update
                    ).pack(side="right", padx=3, pady=4)
         tk.Button(buttons, text="ترتيب العمال", command=self._compact_workers
@@ -2472,6 +2475,30 @@ class App(tk.Tk):
             self.ROW_H, self.DAY_W = 64, 78
             self.view_button.config(text="الكشف الرسمي")
         self.refresh_grid()
+
+    def _clear_month(self):
+        period = "%d/%d" % (self.data.month, self.data.year)
+        if not messagebox.askyesno(
+                "مسح تفاصيل الشهر",
+                "سيُمسح تحضير الشهر %s كاملاً: الحالات والأوقات "
+                "والدخول والخروج والتأخيرات لكل العمال.\n"
+                "أسماء العمال وأرقامهم وشفتاتهم تبقى.\n"
+                "هل أنت متأكد؟" % period):
+            return
+        if not messagebox.askyesno(
+                "تأكيد أخير",
+                "تأكيد أخير: مسح تفاصيل شهر %s كاملة ولا يمكن "
+                "التراجع؟" % period):
+            return
+        for emp in self.data.employees:
+            emp["days"] = {}
+            emp["times"] = {}
+            emp["punches"] = {}
+            emp["marked_by"] = {}
+        self.data.save()
+        self.data.log("مسح تفاصيل الشهر %s كاملة بأمر المدير" % period)
+        self.refresh_grid()
+        self.bot_status.set("مُسحت تفاصيل شهر %s كاملة ✓" % period)
 
     def _manual_update(self):
         self._update_manual = True
