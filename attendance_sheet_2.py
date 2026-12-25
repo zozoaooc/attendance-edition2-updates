@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.33"
+EDITION2_VERSION = "2.34"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE"]
 
@@ -60,6 +60,8 @@ UPDATE_SOURCES = [
     "https://raw.githubusercontent.com/zozoaooc/attendance-edition2-updates/main/",
     "https://ghproxy.net/https://raw.githubusercontent.com/zozoaooc/attendance-edition2-updates/main/",
     "https://cdn.statically.io/gh/zozoaooc/attendance-edition2-updates/main/",
+    "https://fastly.jsdelivr.net/gh/zozoaooc/attendance-edition2-updates@main/",
+    "https://gh-proxy.com/https://raw.githubusercontent.com/zozoaooc/attendance-edition2-updates/main/",
 ]
 NUMBER_BASE = 1001
 
