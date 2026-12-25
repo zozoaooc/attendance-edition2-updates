@@ -41,7 +41,7 @@ STATUSES = ["حاضر", "غائب", "نصف دوام", "تأخير", "سكليف
 SYMBOL = {"حاضر": "✓", "غائب": "×", "نصف دوام": "½", "تأخير": "ت",
           "سكليف": "س/ك", "إجازة أسبوعية": "ا/ف", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.7"
+EDITION2_VERSION = "2.8"
 UPDATE_RAW = ("https://raw.githubusercontent.com/zozoaooc/"
               "attendance-edition2-updates/main/")
 NUMBER_BASE = 1001
@@ -305,6 +305,31 @@ class Data:
         self.save()
         self.log("تصفية رقم %d — %s" % (emp_number(idx), name))
         return record
+
+    def compact(self):
+        """ضغط الخانات الفارغة: العمال يصعدون بأرقام متسلسلة من 1001،
+        والفارغ كله في الأسفل. التحضير والشفتات تنتقل مع العامل."""
+        named = [(i, e) for i, e in enumerate(self.employees)
+                 if e.get("name", "").strip()]
+        empty = [e for e in self.employees
+                 if not e.get("name", "").strip()]
+        mapping = self.shifts_map()
+        new_mapping = {k: v for k, v in mapping.items()
+                       if k.startswith("_")}
+        for new_idx, (old_idx, _e) in enumerate(named):
+            value = mapping.get(str(emp_number(old_idx)))
+            if value:
+                new_mapping[str(emp_number(new_idx))] = value
+        tmp = SHIFTS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(new_mapping, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, SHIFTS_FILE)
+        self.employees = [e for _i, e in named] + empty
+        self.apply_shifts()
+        self.save()
+        self.log("ترتيب العمال وضغط الخانات الفارغة: %d عاملاً"
+                 % len(named))
+        return len(named)
 
     def removed_list(self):
         if os.path.exists(REMOVED_FILE):
@@ -1537,6 +1562,8 @@ class App(tk.Tk):
                    ).pack(side="right", padx=3, pady=4)
         tk.Button(buttons, text="🔄 تحديث", command=self._refresh_all
                    ).pack(side="right", padx=3, pady=4)
+        tk.Button(buttons, text="ترتيب العمال", command=self._compact_workers
+                   ).pack(side="right", padx=3, pady=4)
         tk.Button(buttons, text="السجل", command=self._log_window
                    ).pack(side="right", padx=3, pady=4)
         tk.Button(buttons, text="طباعة", command=self._print_pdf
@@ -2068,6 +2095,19 @@ class App(tk.Tk):
             box.insert("end", "%s — كان رقمه %s — صُفّي %s"
                        % (record.get("name", ""), record.get("number", ""),
                           record.get("date", "")))
+
+    def _compact_workers(self):
+        if not messagebox.askyesno(
+                "ترتيب العمال",
+                "سيصعد العمال وتُضغط الخانات الفارغة إلى الأسفل، "
+                "وأرقامهم تصير متسلسلة من 1001.\n"
+                "تنبيه: رقم العامل قد يتغير، فكرته المطبوعة برقمه "
+                "القديم لن تطابق رقمه الجديد.\nأكمل؟"):
+            return
+        count = self.data.compact()
+        self.refresh_grid()
+        self.bot_status.set("رُتّب العمال: %d عاملاً بأرقام متسلسلة ✓"
+                            % count)
 
     def _refresh_all(self):
         self.data.switch(self.data.year, self.data.month)
