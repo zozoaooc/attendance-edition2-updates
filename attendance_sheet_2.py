@@ -41,7 +41,7 @@ STATUSES = ["حاضر", "غائب", "نصف دوام", "تأخير", "سكليف
 SYMBOL = {"حاضر": "✓", "غائب": "×", "نصف دوام": "½", "تأخير": "ت",
           "سكليف": "س/ك", "إجازة أسبوعية": "ا/ف", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.17"
+EDITION2_VERSION = "2.18"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE"]
 
@@ -55,8 +55,8 @@ def supervisor_color(source):
                               % len(SUPERVISOR_COLORS)]
 
 
-UPDATE_RAW = ("https://raw.githubusercontent.com/zozoaooc/"
-              "attendance-edition2-updates/main/")
+UPDATE_RAW = ("https://api.github.com/repos/zozoaooc/"
+              "attendance-edition2-updates/contents/")
 NUMBER_BASE = 1001
 
 
@@ -1527,9 +1527,11 @@ class App(tk.Tk):
         try:
             def fetch(name):
                 request = urllib.request.Request(
-                    UPDATE_RAW + name + "?t=%d" % int(
+                    UPDATE_RAW + name + "?ref=main&t=%d" % int(
                         datetime.datetime.now().timestamp()),
-                    headers={"User-Agent": "attendance-edition2"})
+                    headers={"User-Agent": "attendance-edition2",
+                             "Accept": "application/vnd.github.raw+json",
+                             "Cache-Control": "no-cache"})
                 with urllib.request.urlopen(request, timeout=30) as resp:
                     return resp.read()
             remote = fetch("version.txt").decode("utf-8").strip()
