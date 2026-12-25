@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.24"
+EDITION2_VERSION = "2.25"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE"]
 
@@ -1524,6 +1524,8 @@ class App(tk.Tk):
         self.data = Data()
         self.bot = Bot(self.data, self.refresh_grid)
         self.mode = tk.StringVar(value="حاضر")
+        self.official = True  # الكشف الرسمي صغير، والتفاصيل خلفه بزر
+        self.ROW_H, self.DAY_W = 28, 36
         self.search_var = tk.StringVar()
         self.cells = {}      # (row_idx, day) -> label
         self.row_frames = []
@@ -1662,6 +1664,9 @@ class App(tk.Tk):
                    ).pack(side="right", padx=3, pady=4)
         tk.Button(buttons, text="🔄 تحديث", command=self._refresh_all
                    ).pack(side="right", padx=3, pady=4)
+        self.view_button = tk.Button(
+            buttons, text="تفاصيل التحضير", command=self._toggle_view)
+        self.view_button.pack(side="right", padx=3, pady=4)
         tk.Button(buttons, text="فحص التحديث", command=self._manual_update
                    ).pack(side="right", padx=3, pady=4)
         tk.Button(buttons, text="ترتيب العمال", command=self._compact_workers
@@ -1884,15 +1889,21 @@ class App(tk.Tk):
                         clock = emp.get("times", {}).get(str(day), "")
                     late_min = (punches.get("late1_min", 0)
                                 + punches.get("late2_min", 0))
-                    canvas.create_text((x1 + x2) / 2, y1 + 11,
-                                       text=SYMBOL.get(status, ""),
-                                       font=("Segoe UI", 10, "bold"))
-                    if clock:
+                    label = SYMBOL.get(status, "")
+                    if self.official:
+                        label = label.split(" ")[0]
+                    canvas.create_text(
+                        (x1 + x2) / 2,
+                        y1 + (14 if self.official else 11),
+                        text=label,
+                        font=("Segoe UI", 12 if self.official else 10,
+                              "bold"))
+                    if clock and not self.official:
                         canvas.create_text((x1 + x2) / 2, y1 + 26,
                                            text=clock,
                                            font=("Segoe UI", 8),
                                            fill="#374151")
-                    if late_min:
+                    if late_min and not self.official:
                         canvas.create_text(
                             (x1 + x2) / 2, y1 + 39,
                             text="تأخر %d دقيقة" % late_min,
@@ -2209,6 +2220,16 @@ class App(tk.Tk):
             box.insert("end", "%s — كان رقمه %s — صُفّي %s"
                        % (record.get("name", ""), record.get("number", ""),
                           record.get("date", "")))
+
+    def _toggle_view(self):
+        self.official = not self.official
+        if self.official:
+            self.ROW_H, self.DAY_W = 28, 36
+            self.view_button.config(text="تفاصيل التحضير")
+        else:
+            self.ROW_H, self.DAY_W = 46, 66
+            self.view_button.config(text="الكشف الرسمي")
+        self.refresh_grid()
 
     def _manual_update(self):
         self._update_manual = True
