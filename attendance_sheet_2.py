@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.27"
+EDITION2_VERSION = "2.28"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE"]
 
@@ -1887,30 +1887,35 @@ class App(tk.Tk):
                     shifts = int(emp.get("shifts", 1) or 1)
                     friday = self.data.expected_start(
                         shifts, "in1", day) == "14:00"
-                    parts = ([("الشفت الأول", "in1", "out1", "late1"),
-                              ("الشفت الثاني", "in2", "out2", "late2")]
-                             if shifts == 2 and not friday else
-                             [("الدوام", "in1", "out1", "late1")])
-                    part_h = (y2 - y1) / len(parts)
-                    for pi, (pname, kin, kout, klate) in enumerate(parts):
-                        py1 = y1 + pi * part_h
-                        py2 = py1 + part_h
-                        bg = ("#FED7AA" if punches.get(klate)
+                    squares = ([("دخول", "in1", "late1"),
+                                 ("خروج", "out1", None),
+                                 ("دخول", "in2", "late2"),
+                                 ("خروج", "out2", None)]
+                               if shifts == 2 and not friday else
+                               [("دخول", "in1", "late1"),
+                                ("خروج", "out1", None)])
+                    cols = 2
+                    rows = (len(squares) + 1) // 2
+                    sq_w = (x2 - x1) / cols
+                    sq_h = (y2 - y1) / rows
+                    for si, (sname, key, klate) in enumerate(squares):
+                        sx1 = x1 + (si % cols) * sq_w
+                        sy1 = y1 + (si // cols) * sq_h
+                        bg = ("#FED7AA" if klate and punches.get(klate)
                               else sup_color or STATUS_BG.get(status, band)
-                              if punches.get(kin) else band)
+                              if punches.get(key) else band)
                         canvas.create_rectangle(
-                            x1, py1, x2, py2, outline="#9CA3AF", fill=bg)
-                        times = punches.get(kin, "—")
-                        if punches.get(kout):
-                            times += "←" + punches[kout]
+                            sx1, sy1, sx1 + sq_w, sy1 + sq_h,
+                            outline="#9CA3AF", fill=bg)
                         canvas.create_text(
-                            (x1 + x2) / 2, py1 + part_h / 2 - 7,
-                            text=pname, font=("Segoe UI", 8, "bold"))
-                        late_m = punches.get(klate + "_min", 0)
+                            sx1 + sq_w / 2, sy1 + sq_h / 2 - 7,
+                            text=sname, font=("Segoe UI", 8, "bold"))
+                        late_m = (punches.get(klate + "_min", 0)
+                                  if klate else 0)
                         canvas.create_text(
-                            (x1 + x2) / 2, py1 + part_h / 2 + 7,
-                            text=times + (" تأخر %dد" % late_m
-                                           if late_m else ""),
+                            sx1 + sq_w / 2, sy1 + sq_h / 2 + 7,
+                            text=(punches.get(key, "—")
+                                  + (" تأخر %dد" % late_m if late_m else "")),
                             font=("Segoe UI", 8), fill="#374151")
                     continue
                 canvas.create_rectangle(
