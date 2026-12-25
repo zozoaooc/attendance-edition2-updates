@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.40"
+EDITION2_VERSION = "2.41"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE"]
 
@@ -2420,12 +2420,17 @@ class App(tk.Tk):
             tree.heading(col, text=headings[col])
             tree.column(col, width=widths[col], anchor="center")
         tree.pack(fill="both", expand=True, padx=10, pady=6)
+        totals = tk.Label(win, text="", font=("Segoe UI", 12, "bold"),
+                          fg="#B45309")
+        totals.pack(pady=6)
         tree.tag_configure("late", background="#FED7AA")
         tree.tag_configure("half", background="#FEF3C7")
         tree.tag_configure("full", background="#BBF7D0")
 
         def fill():
             day = str(day_var.get())
+            late_count = 0
+            late_minutes = 0
             for row in tree.get_children():
                 tree.delete(row)
             for i, emp in enumerate(self.data.employees):
@@ -2436,6 +2441,9 @@ class App(tk.Tk):
                 status = emp.get("days", {}).get(day, "")
                 late = (punches.get("late1_min", 0)
                         + punches.get("late2_min", 0))
+                if late:
+                    late_count += 1
+                    late_minutes += late
                 result = ("✓ حاضر كامل" if status == "حاضر" else
                           "½ نصف دوام" if status == "نصف دوام" else
                           status or "—")
@@ -2449,6 +2457,9 @@ class App(tk.Tk):
                     punches.get("in2", "—"), punches.get("out2", "—"),
                     result, ("%d دقيقة" % late) if late else "—",
                     supervisor or "—"))
+            totals.config(
+                text="إجمالي التأخيرات يوم %s: %d عاملاً — "
+                     "مجموعها %d دقيقة" % (day, late_count, late_minutes))
 
         fill()
 
