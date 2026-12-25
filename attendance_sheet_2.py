@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.47"
+EDITION2_VERSION = "2.48"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
                      "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
@@ -498,6 +498,27 @@ class Data:
         if shifts == 2:
             return "16:00" if slot == "in2" else "09:00"
         return "12:00"
+
+    def early_exit(self, idx, day, time_text):
+        """خرج قبل انتهاء دوامه؟ النهاية 12 ليلاً، وخروج الشفت
+        الأول لعامل الشفتين نهايته 12 ظهراً."""
+        emp = self.employees[idx]
+        shifts = int(emp.get("shifts", 1) or 1)
+        punches = emp.get("punches", {}).get(str(day), {})
+        now = int(time_text[:2]) * 60 + int(time_text[3:])
+        friday = self.expected_start(shifts, "in1", day) == "14:00"
+        if (shifts == 2 and not friday and punches.get("out1")
+                and not punches.get("in2")):
+            return now < 11 * 60 + 50
+        return now < 23 * 60 + 50 and now >= 6 * 60
+
+    def save_exit_reason(self, idx, day, reason, supervisor):
+        emp = self.employees[idx]
+        emp.setdefault("exit_reasons", {})[str(day)] = reason
+        self.save()
+        self.log("سبب خروج مبكر رقم %d — %s يوم %d: %s"
+                 % (emp_number(idx), emp.get("name", ""), day, reason),
+                 source="البوت — %s" % supervisor)
 
     def punch(self, idx, kind, day, time_text, source="البوت"):
         """دخول أو خروج: شفت واحد أو شفتان حسب ضبط العامل."""
@@ -1073,6 +1094,43 @@ class Bot:
                                "«✔ انتهاء».",
                       buttons=[[("✔ انتهاء", "finish")]])
             return
+        if state and state.get("step") == "exit_reason":
+            queue = state.get("queue", [])
+            idx, number, day = queue.pop(0)
+            supervisor = self.settings.get("names", {}).get(
+                str(chat_id), "مشرف")
+            self.data.save_exit_reason(idx, day, text, supervisor)
+            self.on_change()
+            if queue:
+                self.states[chat_id] = {"step": "exit_reason",
+                                        "queue": queue,
+                                        "back": state.get("back")}
+                nidx, nnumber, nday = queue[0]
+                self.send(chat_id,
+                          "حُفظ السبب ✓\n%d — %s خرج قبل انتهاء دوامه، "
+                          "ما السبب؟ اكتبه:"
+                          % (nnumber,
+                             self.data.employees[nidx].get("name", "")))
+                return
+            back = state.get("back")
+            if back == "bulk_exit":
+                self.states[chat_id] = {"step": "bulk_exit",
+                                        "count": state.get("count", 0)}
+                self.send(chat_id,
+                          "حُفظ السبب في ملف العامل ✓ أرسل أرقاماً أخرى "
+                          "أو «✔ انتهاء».",
+                          buttons=[[("✔ انتهاء", "finish")]])
+            elif back == "punch":
+                self.states[chat_id] = {"step": "punch", "kind": "out",
+                                        "count": state.get("count", 0)}
+                self.send(chat_id,
+                          "حُفظ السبب في ملف العامل ✓ التالي أو «✔ انتهاء».",
+                          buttons=[[("✔ انتهاء", "finish")]])
+            else:
+                self.states.pop(chat_id, None)
+                self.send(chat_id, "حُفظ السبب في ملف العامل ✓",
+                          buttons=self.main_buttons())
+            return
         if text == "خروج جماعي":
             self.states[chat_id] = {"step": "bulk_exit", "count": 0}
             self.send(chat_id,
@@ -1090,7 +1148,7 @@ class Bot:
                 return
             numbers = [int(n) for n in re.findall(r"\d{4}", text)]
             if numbers:
-                done, skipped = [], []
+                done, skipped, early = [], [], []
                 supervisor = self.settings.get("names", {}).get(
                     str(chat_id), "مشرف")
                 day = datetime.date.today().day
@@ -1111,6 +1169,8 @@ class Bot:
                                 state["count"] = state.get("count", 0) + 1
                                 done.append("%d %s %s"
                                             % (number, emp["name"], label))
+                                if self.data.early_exit(i, day, time_text):
+                                    early.append((i, number, day))
                             break
                     if not found:
                         skipped.append("%d (لا يوجد عامل)" % number)
@@ -1121,8 +1181,21 @@ class Bot:
                                  % (time_text, "\n".join(done)))
                 if skipped:
                     lines.append("⚠️ لم يُسجل:\n%s" % "\n".join(skipped))
-                lines.append("المجموع %d. أرسل أرقاماً أخرى أو "
-                             "«✔ انتهاء»." % state.get("count", 0))
+                lines.append("المجموع %d." % state.get("count", 0))
+                if early:
+                    self.states[chat_id] = {
+                        "step": "exit_reason", "queue": early,
+                        "back": "bulk_exit",
+                        "count": state.get("count", 0)}
+                    idx, number, eday = early[0]
+                    lines.append(
+                        "%d — %s خرج قبل انتهاء دوامه، ما السبب؟ "
+                        "اكتبه وسيُحفظ في ملف العامل:"
+                        % (number,
+                           self.data.employees[idx].get("name", "")))
+                    self.send(chat_id, "\n".join(lines))
+                    return
+                lines.append("أرسل أرقاماً أخرى أو «✔ انتهاء».")
                 self.send(chat_id, "\n".join(lines),
                           buttons=[[("✔ انتهاء", "finish")]])
                 return
@@ -1535,6 +1608,18 @@ class Bot:
                     return
                 state["count"] = state.get("count", 0) + 1
                 self.on_change()
+                if (state["kind"] == "out"
+                        and self.data.early_exit(i, day, time_text)):
+                    self.states[chat_id] = {
+                        "step": "exit_reason",
+                        "queue": [(i, number, day)], "back": "punch",
+                        "count": state["count"]}
+                    self.send(chat_id,
+                              "✓ %d — %s %s الساعة %s، لكنه خرج قبل "
+                              "انتهاء دوامه. ما السبب؟ اكتبه وسيُحفظ "
+                              "في ملف العامل:"
+                              % (number, emp["name"], label, time_text))
+                    return
                 self.send(chat_id,
                           "✓ %d — %s (%s) %s الساعة %s (المجموع %d). "
                           "التالي أو «✔ انتهاء»."
@@ -2520,17 +2605,18 @@ class App(tk.Tk):
                            command=lambda: fill(),
                            font=("Segoe UI", 10)).pack(side="right")
         columns = ("number", "name", "in1", "out1", "in2", "out2",
-                   "result", "late", "supervisor")
+                   "result", "late", "reason", "supervisor")
         tree = ttk.Treeview(win, columns=columns, show="headings",
                             height=24)
         headings = {"number": "الرقم", "name": "الاسم",
                     "in1": "دخول 1", "out1": "خروج 1",
                     "in2": "دخول 2", "out2": "خروج 2",
                     "result": "النتيجة", "late": "التأخير",
+                    "reason": "سبب الخروج المبكر",
                     "supervisor": "المشرف"}
         widths = {"number": 70, "name": 240, "in1": 90, "out1": 90,
                   "in2": 90, "out2": 90, "result": 120, "late": 110,
-                  "supervisor": 140}
+                  "reason": 220, "supervisor": 140}
         for col in reversed(columns):
             tree.heading(col, text=headings[col])
             tree.column(col, width=widths[col], anchor="center")
@@ -2571,6 +2657,7 @@ class App(tk.Tk):
                     punches.get("in1", "—"), punches.get("out1", "—"),
                     punches.get("in2", "—"), punches.get("out2", "—"),
                     result, ("%d دقيقة" % late) if late else "—",
+                    emp.get("exit_reasons", {}).get(day, "—"),
                     supervisor or "—"))
             totals.config(
                 text="إجمالي التأخيرات يوم %s: %d عاملاً — "
