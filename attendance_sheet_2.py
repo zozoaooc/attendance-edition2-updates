@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.31"
+EDITION2_VERSION = "2.32"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE"]
 
@@ -1689,7 +1689,7 @@ class App(tk.Tk):
         tk.Button(buttons, text="🔄 تحديث", command=self._refresh_all
                    ).pack(side="right", padx=3, pady=4)
         self.view_button = tk.Button(
-            buttons, text="تفاصيل التحضير", command=self._toggle_view)
+            buttons, text="تفاصيل التحضير", command=self._details_window)
         self.view_button.pack(side="right", padx=3, pady=4)
         tk.Button(buttons, text="فحص التحديث", command=self._manual_update
                    ).pack(side="right", padx=3, pady=4)
@@ -2282,6 +2282,73 @@ class App(tk.Tk):
             box.insert("end", "%s — كان رقمه %s — صُفّي %s"
                        % (record.get("name", ""), record.get("number", ""),
                           record.get("date", "")))
+
+    def _details_window(self):
+        """تفاصيل التحضير بشكل احترافي مبسط: جدول يوم واحد،
+        لكل عامل دخول وخروج كل شفت والنتيجة والتأخير والمشرف."""
+        win = self._single_window("details")
+        if win is None:
+            return
+        win.title("تفاصيل التحضير")
+        win.geometry("980x620")
+        days = period_days(self.data.year, self.data.month)
+        today = datetime.date.today().day
+        day_var = tk.IntVar(value=today if today in days else days[-1])
+        top = tk.Frame(win)
+        top.pack(fill="x", padx=10, pady=8)
+        tk.Label(top, text="اليوم:", font=("Segoe UI", 12, "bold")
+                 ).pack(side="right", padx=4)
+        for d in days:
+            tk.Radiobutton(top, text=str(d), value=d, variable=day_var,
+                           command=lambda: fill(),
+                           font=("Segoe UI", 10)).pack(side="right")
+        columns = ("number", "name", "in1", "out1", "in2", "out2",
+                   "result", "late", "supervisor")
+        tree = ttk.Treeview(win, columns=columns, show="headings",
+                            height=24)
+        headings = {"number": "الرقم", "name": "الاسم",
+                    "in1": "دخول 1", "out1": "خروج 1",
+                    "in2": "دخول 2", "out2": "خروج 2",
+                    "result": "النتيجة", "late": "التأخير",
+                    "supervisor": "المشرف"}
+        widths = {"number": 70, "name": 240, "in1": 90, "out1": 90,
+                  "in2": 90, "out2": 90, "result": 120, "late": 110,
+                  "supervisor": 140}
+        for col in reversed(columns):
+            tree.heading(col, text=headings[col])
+            tree.column(col, width=widths[col], anchor="center")
+        tree.pack(fill="both", expand=True, padx=10, pady=6)
+        tree.tag_configure("late", background="#FED7AA")
+        tree.tag_configure("half", background="#FEF3C7")
+        tree.tag_configure("full", background="#BBF7D0")
+
+        def fill():
+            day = str(day_var.get())
+            for row in tree.get_children():
+                tree.delete(row)
+            for i, emp in enumerate(self.data.employees):
+                name = emp.get("name", "").strip()
+                if not name:
+                    continue
+                punches = emp.get("punches", {}).get(day, {})
+                status = emp.get("days", {}).get(day, "")
+                late = (punches.get("late1_min", 0)
+                        + punches.get("late2_min", 0))
+                result = ("✓ حاضر كامل" if status == "حاضر" else
+                          "½ نصف دوام" if status == "نصف دوام" else
+                          status or "—")
+                supervisor = str(emp.get("marked_by", {}).get(
+                    day, "")).split("—")[-1].strip()
+                tag = ("late" if late else "full" if status == "حاضر"
+                       else "half" if status == "نصف دوام" else "")
+                tree.insert("", "end", tags=(tag,), values=(
+                    emp_number(i), name,
+                    punches.get("in1", "—"), punches.get("out1", "—"),
+                    punches.get("in2", "—"), punches.get("out2", "—"),
+                    result, ("%d دقيقة" % late) if late else "—",
+                    supervisor or "—"))
+
+        fill()
 
     def _toggle_view(self):
         self.official = not self.official
