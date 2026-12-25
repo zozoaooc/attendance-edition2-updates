@@ -41,7 +41,7 @@ STATUSES = ["حاضر", "غائب", "نصف دوام", "تأخير", "سكليف
 SYMBOL = {"حاضر": "✓", "غائب": "×", "نصف دوام": "½", "تأخير": "ت",
           "سكليف": "س/ك", "إجازة أسبوعية": "ا/ف", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.16"
+EDITION2_VERSION = "2.17"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE"]
 
@@ -509,13 +509,14 @@ class Data:
             punches["late" + slot[-1]] = late
             punches["late" + slot[-1] + "_min"] = (
                 now_min - (start_min - 10) if late else 0)
-        # شفتان: لا يظهر حاضراً كاملاً إلا بعد دخول الشفتين؛
-        # قبلها نصف دوام. والجمعة فترة واحدة للكل فحاضر كامل.
+        # لا يكتمل حاضر إلا بالخروج: شفت واحد يكتمل بخروجه،
+        # وشفتان يكتمل بخروج الشفت الثاني، وقبلها نصف دوام.
+        # والجمعة فترة واحدة للكل فيكتمل بالخروج الأول.
         friday = self.expected_start(shifts, "in1", day) == "14:00"
-        if shifts == 2 and not friday and not punches.get("in2"):
-            emp.setdefault("days", {})[str(day)] = "نصف دوام"
-        else:
-            emp.setdefault("days", {})[str(day)] = "حاضر"
+        complete = (punches.get("out2") if shifts == 2 and not friday
+                    else punches.get("out1"))
+        emp.setdefault("days", {})[str(day)] = (
+            "حاضر" if complete else "نصف دوام")
         emp.setdefault("marked_by", {})[str(day)] = source
         if punches.get("in1"):
             emp.setdefault("times", {})[str(day)] = punches["in1"]
