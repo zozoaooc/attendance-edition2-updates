@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.42"
+EDITION2_VERSION = "2.43"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE"]
 
@@ -1236,6 +1236,18 @@ class Bot:
                 for i, emp in enumerate(self.data.employees):
                     if emp_number(i) == number and emp.get(
                             "name", "").strip():
+                        existing = emp.get("days", {}).get(
+                            str(state["day"]), "")
+                        if existing:
+                            self.send(
+                                chat_id,
+                                "⚠️ %d — %s محضّر من قبل يوم %d: %s، "
+                                "ولن يتكرر تحضيره. أرسل الرقم التالي "
+                                "أو «✔ انتهاء»."
+                                % (number, emp["name"], state["day"],
+                                   existing),
+                                buttons=[[("✔ انتهاء", "finish")]])
+                            return
                         supervisor = self.settings.get("names", {}).get(
                             str(chat_id), "مشرف")
                         self.data.set_status(
@@ -1327,6 +1339,20 @@ class Bot:
                                    "(26 إلى 25).")
                 return
             emp, status = state["emp"], state["status"]
+            existing = emp.get("days", {}).get(str(day), "")
+            if existing:
+                self.states.pop(chat_id, None)
+                clock = emp.get("times", {}).get(str(day), "")
+                self.send(
+                    chat_id,
+                    "⚠️ رقم %s — %s محضّر من قبل يوم %d: %s%s، "
+                    "ولن يتكرر تحضيره. لتغييره استخدم «✏️ تعديل "
+                    "تحضير عامل»."
+                    % (state.get("number", ""), emp["name"], day,
+                       existing,
+                       " الساعة " + clock if clock else ""),
+                    buttons=self.main_buttons())
+                return
             supervisor = self.settings.get("names", {}).get(
                 str(chat_id), "مشرف")
             self.data.set_status(emp, day, status,
