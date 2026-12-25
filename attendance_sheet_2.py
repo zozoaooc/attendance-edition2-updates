@@ -41,7 +41,7 @@ STATUSES = ["حاضر", "غائب", "نصف دوام", "تأخير", "سكليف
 SYMBOL = {"حاضر": "✓", "غائب": "×", "نصف دوام": "½", "تأخير": "ت",
           "سكليف": "س/ك", "إجازة أسبوعية": "ا/ف", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.12"
+EDITION2_VERSION = "2.13"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE"]
 
@@ -1557,11 +1557,22 @@ class App(tk.Tk):
             self.update_idletasks()
             exe = (sys.executable or shutil.which("pythonw")
                    or shutil.which("python"))
-            subprocess.Popen([exe, target],
-                             cwd=os.path.dirname(target))
+            try:
+                subprocess.Popen([exe, target],
+                                 cwd=os.path.dirname(target))
+            except Exception:
+                try:
+                    os.startfile(target)  # ويندوز: فتح بالبرنامج المرتبط
+                except Exception:
+                    self.bot_status.set(
+                        "تم التحديث إلى %s ✓ أغلق البرنامج وافتحه من جديد"
+                        % remote)
+                    self.after(1000, self._drain_update_queue)
+                    return
             self.destroy()
         except Exception as exc:
             self.bot_status.set("تعذر التحديث التلقائي: %s" % exc)
+            self.data.log("تعذر التحديث التلقائي: %r" % (exc,))
             self.after(1000, self._drain_update_queue)
 
     def _build(self):
