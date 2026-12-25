@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.29"
+EDITION2_VERSION = "2.30"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE"]
 
@@ -1551,7 +1551,7 @@ class App(tk.Tk):
     # ولا إعدادات البوت ولا الشفتات) ثم يعيد التشغيل ----
     def _check_update(self):
         threading.Thread(target=self._update_worker, daemon=True).start()
-        self.after(30 * 1000, self._check_update)
+        self.after(2000, self._check_update)
 
     def _update_worker(self):
         # حل جذري: نسأل كل المصادر ونأخذ أعلى نسخة، فلا يخدعنا
