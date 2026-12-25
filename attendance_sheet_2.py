@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.28"
+EDITION2_VERSION = "2.29"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE"]
 
@@ -57,8 +57,9 @@ def supervisor_color(source):
 
 
 UPDATE_SOURCES = [
-    "https://cdn.statically.io/gh/zozoaooc/attendance-edition2-updates/main/",
     "https://raw.githubusercontent.com/zozoaooc/attendance-edition2-updates/main/",
+    "https://ghproxy.net/https://raw.githubusercontent.com/zozoaooc/attendance-edition2-updates/main/",
+    "https://cdn.statically.io/gh/zozoaooc/attendance-edition2-updates/main/",
 ]
 NUMBER_BASE = 1001
 
@@ -1553,37 +1554,50 @@ class App(tk.Tk):
         self.after(30 * 1000, self._check_update)
 
     def _update_worker(self):
-        try:
-            def fetch(name):
-                last = None
-                for base in UPDATE_SOURCES:
-                    try:
-                        request = urllib.request.Request(
-                            base + name + "?t=%d" % int(
-                                datetime.datetime.now().timestamp()),
-                            headers={"User-Agent": "attendance-edition2",
-                                     "Cache-Control": "no-cache",
-                                     "Pragma": "no-cache"})
-                        with urllib.request.urlopen(
-                                request, timeout=30) as resp:
-                            return resp.read()
-                    except Exception as exc:
-                        last = exc
-                raise last
-            remote = fetch("version.txt").decode("utf-8").strip()
-            def parts(v):
-                return tuple(int(x) for x in v.split(".") if x.isdigit())
-            if parts(remote) <= parts(EDITION2_VERSION):
-                self._update_queue.put(("uptodate", remote))
+        # حل جذري: نسأل كل المصادر ونأخذ أعلى نسخة، فلا يخدعنا
+        # تخزين مؤقت قديم عند مصدر واحد
+        def parts(v):
+            return tuple(int(x) for x in str(v).split(".") if x.isdigit())
+
+        def fetch(base, name):
+            request = urllib.request.Request(
+                base + name + "?t=%d" % int(
+                    datetime.datetime.now().timestamp()),
+                headers={"User-Agent": "attendance-edition2",
+                         "Cache-Control": "no-cache",
+                         "Pragma": "no-cache"})
+            with urllib.request.urlopen(request, timeout=20) as resp:
+                return resp.read()
+
+        best = None
+        errors = []
+        for base in UPDATE_SOURCES:
+            try:
+                remote = fetch(base, "version.txt").decode(
+                    "utf-8").strip()
+                if best is None or parts(remote) > parts(best[0]):
+                    best = (remote, base)
+            except Exception as exc:
+                errors.append(str(exc))
+        if best is None:
+            self._update_queue.put(("error", "؛ ".join(errors)))
+            return
+        remote, base = best
+        if parts(remote) <= parts(EDITION2_VERSION):
+            self._update_queue.put(("uptodate", remote))
+            return
+        for candidate in [base] + [b for b in UPDATE_SOURCES if b != base]:
+            try:
+                code = fetch(candidate, "attendance_sheet_2.py")
+                text = code.decode("utf-8")
+                if 'EDITION2_VERSION = "%s"' % remote not in text:
+                    continue
+                compile(text, "attendance_sheet_2.py", "exec")
+                self._update_queue.put((remote, code))
                 return
-            code = fetch("attendance_sheet_2.py")
-            text = code.decode("utf-8")
-            if 'EDITION2_VERSION = "%s"' % remote not in text:
-                return
-            compile(text, "attendance_sheet_2.py", "exec")
-            self._update_queue.put((remote, code))
-        except Exception as exc:
-            self._update_queue.put(("error", str(exc)))
+            except Exception as exc:
+                errors.append(str(exc))
+        self._update_queue.put(("error", "؛ ".join(errors)))
 
     def _drain_update_queue(self):
         try:
@@ -1594,7 +1608,8 @@ class App(tk.Tk):
         if remote == "uptodate":
             if getattr(self, "_update_manual", False):
                 self.bot_status.set(
-                    "نسختك %s هي الأحدث ✓" % EDITION2_VERSION)
+                    "نسختك %s، وأحدث نسخة على GitHub %s ✓"
+                    % (EDITION2_VERSION, code))
                 self._update_manual = False
             self.after(1000, self._drain_update_queue)
             return
