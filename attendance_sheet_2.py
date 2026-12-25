@@ -41,7 +41,7 @@ STATUSES = ["حاضر", "غائب", "نصف دوام", "تأخير", "سكليف
 SYMBOL = {"حاضر": "✓", "غائب": "×", "نصف دوام": "½", "تأخير": "ت",
           "سكليف": "س/ك", "إجازة أسبوعية": "ا/ف", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.10"
+EDITION2_VERSION = "2.11"
 UPDATE_RAW = ("https://raw.githubusercontent.com/zozoaooc/"
               "attendance-edition2-updates/main/")
 NUMBER_BASE = 1001
@@ -2145,6 +2145,15 @@ class App(tk.Tk):
         self._assign_dialog(idx)
 
     def _edit_dialog(self, idx=None):
+        # الضغط على اسم آخر يلغي صفحة العامل الأول ويظهر الثاني مكانه
+        old = getattr(self, "_open_windows", {}).get("edit")
+        if old is not None:
+            try:
+                if old.winfo_exists():
+                    old.destroy()
+            except Exception:
+                pass
+            self._open_windows.pop("edit", None)
         win = self._single_window("edit")
         if win is None:
             return
