@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.37"
+EDITION2_VERSION = "2.38"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE"]
 
@@ -956,7 +956,7 @@ class Bot:
                                 ("شفتان", "shift2")]])
             return
         if state and state.get("step") == "choose_shift":
-            if text == "✖ إلغاء":
+            if "إلغاء" in text:
                 self.states.pop(chat_id, None)
                 self.send(chat_id, "أُلغي التسجيل.",
                           buttons=self.main_buttons())
@@ -989,7 +989,7 @@ class Bot:
                                [("✖ إلغاء", "cancel")]])
             return
         if state and state.get("step") == "photo_shift":
-            if text == "✖ إلغاء":
+            if "إلغاء" in text:
                 self.states.pop(chat_id, None)
                 self.send(chat_id, "أُلغي تسجيل الكرت.",
                           buttons=self.main_buttons())
