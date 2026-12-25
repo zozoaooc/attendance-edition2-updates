@@ -41,7 +41,7 @@ STATUSES = ["حاضر", "غائب", "نصف دوام", "تأخير", "سكليف
 SYMBOL = {"حاضر": "✓", "غائب": "×", "نصف دوام": "½", "تأخير": "ت",
           "سكليف": "س/ك", "إجازة أسبوعية": "ا/ف", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.6"
+EDITION2_VERSION = "2.7"
 UPDATE_RAW = ("https://raw.githubusercontent.com/zozoaooc/"
               "attendance-edition2-updates/main/")
 NUMBER_BASE = 1001
@@ -2207,6 +2207,30 @@ class App(tk.Tk):
             messagebox.showinfo("حذف الاسم", "تم حذف الاسم.")
             win.destroy()
 
+        def remove_from_sheet():
+            pos = current_idx()
+            if pos is None:
+                return
+            name = self.data.employees[pos].get("name", "").strip()
+            if not name:
+                messagebox.showwarning("إزالة من الكشف",
+                                       "الخانة فارغة أصلاً.")
+                return
+            if not messagebox.askyesno(
+                    "إزالة من الكشف",
+                    "إزالة رقم %d — %s من الكشف؟\nسيوضع في قائمة "
+                    "المزالين إلى أن ترجعه، ورقمه يصير فارغاً."
+                    % (emp_number(pos), name)):
+                return
+            self.data.remove_worker(pos)
+            self.refresh_grid()
+            messagebox.showinfo("إزالة من الكشف",
+                                "أُزيل %s ووُضع في قائمة المزالين." % name)
+            win.destroy()
+
+        tk.Button(win, text="إزالة من الكشف", fg="#B45309",
+                  font=("Segoe UI", 12, "bold"),
+                  command=remove_from_sheet).pack(pady=6)
         tk.Button(win, text="🗑 حذف الاسم", fg="#B91C1C",
                   font=("Segoe UI", 12, "bold"),
                   command=delete_name).pack(pady=6)
