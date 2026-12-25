@@ -41,7 +41,7 @@ STATUSES = ["حاضر", "غائب", "نصف دوام", "تأخير", "سكليف
 SYMBOL = {"حاضر": "✓", "غائب": "×", "نصف دوام": "½", "تأخير": "ت",
           "سكليف": "س/ك", "إجازة أسبوعية": "ا/ف", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.20"
+EDITION2_VERSION = "2.21"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE"]
 
@@ -486,6 +486,10 @@ class Data:
         emp = self.employees[idx]
         shifts = int(emp.get("shifts", 1) or 1)
         punches = emp.setdefault("punches", {}).setdefault(str(day), {})
+        if kind == "out" and not punches.get("in1") and emp.get(
+                "days", {}).get(str(day)) == "حاضر" and emp.get(
+                "times", {}).get(str(day)):
+            punches["in1"] = emp["times"][str(day)]
         if kind == "in":
             slot = ("in1" if not punches.get("in1") else
                     "in2" if shifts == 2 and punches.get("out1")
@@ -544,6 +548,8 @@ class Data:
             punches["late1"] = now_min > start_min
             punches["late1_min"] = (now_min - (start_min - 10)
                                     if now_min > start_min else 0)
+            # التحضير اليدوي حاضراً يُعد دخولاً بوقته، فيقبل الخروج بعده
+            punches.setdefault("in1", time_text)
         if status:
             emp.setdefault("marked_by", {})[str(day)] = source
         else:
