@@ -41,7 +41,7 @@ STATUSES = ["حاضر", "غائب", "نصف دوام", "تأخير", "سكليف
 SYMBOL = {"حاضر": "✓", "غائب": "×", "نصف دوام": "½", "تأخير": "ت",
           "سكليف": "س/ك", "إجازة أسبوعية": "ا/ف", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.8"
+EDITION2_VERSION = "2.9"
 UPDATE_RAW = ("https://raw.githubusercontent.com/zozoaooc/"
               "attendance-edition2-updates/main/")
 NUMBER_BASE = 1001
@@ -1484,7 +1484,8 @@ class App(tk.Tk):
         try:
             def fetch(name):
                 request = urllib.request.Request(
-                    UPDATE_RAW + name,
+                    UPDATE_RAW + name + "?t=%d" % int(
+                        datetime.datetime.now().timestamp()),
                     headers={"User-Agent": "attendance-edition2"})
                 with urllib.request.urlopen(request, timeout=30) as resp:
                     return resp.read()
@@ -1492,6 +1493,7 @@ class App(tk.Tk):
             def parts(v):
                 return tuple(int(x) for x in v.split(".") if x.isdigit())
             if parts(remote) <= parts(EDITION2_VERSION):
+                self._update_queue.put(("uptodate", remote))
                 return
             code = fetch("attendance_sheet_2.py")
             text = code.decode("utf-8")
@@ -1499,13 +1501,26 @@ class App(tk.Tk):
                 return
             compile(text, "attendance_sheet_2.py", "exec")
             self._update_queue.put((remote, code))
-        except Exception:
-            pass  # لا إنترنت أو لا تحديث: صمت، والفحص القادم بعد 5 دقائق
+        except Exception as exc:
+            self._update_queue.put(("error", str(exc)))
 
     def _drain_update_queue(self):
         try:
             remote, code = self._update_queue.get_nowait()
         except queue.Empty:
+            self.after(1000, self._drain_update_queue)
+            return
+        if remote == "uptodate":
+            if getattr(self, "_update_manual", False):
+                self.bot_status.set(
+                    "نسختك %s هي الأحدث ✓" % EDITION2_VERSION)
+                self._update_manual = False
+            self.after(1000, self._drain_update_queue)
+            return
+        if remote == "error":
+            if getattr(self, "_update_manual", False):
+                self.bot_status.set("تعذر فحص التحديث: %s" % code)
+                self._update_manual = False
             self.after(1000, self._drain_update_queue)
             return
         try:
@@ -1561,6 +1576,8 @@ class App(tk.Tk):
         tk.Button(buttons, text="حفظ PDF", command=self._save_pdf
                    ).pack(side="right", padx=3, pady=4)
         tk.Button(buttons, text="🔄 تحديث", command=self._refresh_all
+                   ).pack(side="right", padx=3, pady=4)
+        tk.Button(buttons, text="فحص التحديث", command=self._manual_update
                    ).pack(side="right", padx=3, pady=4)
         tk.Button(buttons, text="ترتيب العمال", command=self._compact_workers
                    ).pack(side="right", padx=3, pady=4)
@@ -2095,6 +2112,11 @@ class App(tk.Tk):
             box.insert("end", "%s — كان رقمه %s — صُفّي %s"
                        % (record.get("name", ""), record.get("number", ""),
                           record.get("date", "")))
+
+    def _manual_update(self):
+        self._update_manual = True
+        self.bot_status.set("جارٍ فحص التحديث من GitHub...")
+        threading.Thread(target=self._update_worker, daemon=True).start()
 
     def _compact_workers(self):
         if not messagebox.askyesno(
