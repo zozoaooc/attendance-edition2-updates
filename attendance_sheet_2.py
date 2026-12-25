@@ -1,0 +1,2509 @@
+# -*- coding: utf-8 -*-
+"""
+كشف تحضير — الإصدار الثاني (المبسط) — خاص بالأجانب
+====================================================
+نسخة مبسطة جداً من برنامج كشف التحضير، للكشف الثاني (الأجانب) فقط:
+تحضير شهري بنفس ترتيب الإصدار الأول (من 26 إلى 25، الأسماء بنفس
+الترتيب)، ولا شيء غير التحضير: لا أوراق ولا إنذارات ولا إجازات.
+
+- بيانات العمال نفسها: يقرأ ويكتب في kashf_data.json نفسه بجانب
+  الملف، في قسم الكشف الثاني فقط، ولا يمس بيانات الإصدار الأول
+  (الكشف الأول والأوراق وبوت الإصدار الأول تبقى كما هي).
+- له بوت تلقرام خاص به وحده، إعداداته في kashf2_bot.json بجانب
+  الملف (توكن بوت جديد من BotFather + كود المشرفين).
+- الحفظ تلقائي مع كل ضغطة.
+
+ملاحظة: لا تشغّل الإصدارين معاً في نفس الوقت على نفس البيانات،
+حتى لا يكتب أحدهما فوق تعديل الآخر.
+"""
+import calendar
+import datetime
+import json
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import tkinter as tk
+import urllib.error
+import urllib.request
+import webbrowser
+from tkinter import filedialog, messagebox, ttk
+
+# أسماء الأجانب (الكشف الثاني) بنفس ترتيب الإصدار الأول تماماً،
+# تُستخدم فقط إن لم يوجد ملف البيانات أصلاً.
+DEFAULT_NAMES = ['احمد احمد حسن عبده', 'اسامه عبدالله قايد عقيل', 'اصيل محمد شوقي المغوري', 'امجد عبدالله عمر', 'ايمن ناظم عبدالحبيب', 'إسماعيل حسين سوهج هاني', 'إسماعيل عبده ناجي إسماعيل', 'إسماعيل علي حمود إسماعيل', 'بدر محمد حسن سبلل', 'بديع عيظة عوض باحميش', 'بياش', 'حسن نشوان حسن إسماعيل', 'حسين صالح راشد', 'حسين فارس عبده احمد شمسان', 'زيد عبده احمد يحي عمار', 'سراج مياه سلطان احمد', 'سعد صابر  سعد باعياش', 'سعد عبده مارش احمد', 'سعد محمد سعد الوصابي', 'سلطان ماهر عبيد ناصر', 'شومان', 'صالح محمد صالح النهدي', 'صدام عبدالله محمد المخلافي', 'صديق صادق جسار سعيد', 'صلاح عبد علي شريان', 'صلاح محمد عبده  ناجي الكامل', 'عادل يحيى علي يحيى', 'عبد الخالق عبدالله حسين البحري', 'عبدالباسط منصور قائد', 'عبدالقدوس دولال', 'عبدالقوي احمد صالح عبدالقوي', 'عبدالله حسين قائد مردم', 'عبدالله عبدالعزيز علي عمر', 'عبده علي خالد حسن', 'عدنان عمر سالم بن بشر', 'علي عادل علي عادل', 'علي محمد سلمان بلجذم', 'عماد عبده مارش احمد', 'عمرو صالح احمد عمر', 'عواد علي حمدو اسماعيل', 'عيسى عبده مهيوب الحبيشي', 'قصي محمد شوعي المغوري', 'كمال الدين', 'ماجد صالح محمد سعيد', 'مازن عبدالفتاح ثابت الجمل', 'مالك احمد احمد الناصري', 'محمد اريفال اسلام', 'محمد إبراهيم سعد علي', 'محمد حسين حسين محمد', 'محمد راجو مياه', 'محمد رياض محمد ناشر', 'محمد عبدالله محمد خالد', 'محمد فاضل علي احمد', 'محمد مقبل عبدالله محمد', 'محمد ياسر عبدالله مقبل', 'محمود مسعد إبراهيم السيد', 'مد سجون ميا ابوبكار', 'مد مامون حسين حسين', 'مفتاح محمد سنان حمود', 'مكرم حميد محمد العواضي', 'مينت علي', 'نايف عمر المهري', 'نصر سمير الدبعي', 'هشام محسن احمد العواضي', 'يعقوب عبدالله حمود', 'يلياس علي رشيد علي', 'يوسف عبدالله محمد قائد']
+
+STATUSES = ["حاضر", "غائب", "نصف دوام", "تأخير", "سكليف", "إجازة أسبوعية"]
+SYMBOL = {"حاضر": "✓", "غائب": "×", "نصف دوام": "½", "تأخير": "ت",
+          "سكليف": "س/ك", "إجازة أسبوعية": "ا/ف", "": ""}
+# أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
+EDITION2_VERSION = "2.6"
+UPDATE_RAW = ("https://raw.githubusercontent.com/zozoaooc/"
+              "attendance-edition2-updates/main/")
+NUMBER_BASE = 1001
+
+
+def emp_number(idx):
+    return NUMBER_BASE + idx
+
+
+STATUS_BG = {"حاضر": "#C6EFCE", "غائب": "#FFC7CE", "نصف دوام": "#DDEBF7",
+             "تأخير": "#FFE699", "سكليف": "#FFEB9C", "إجازة أسبوعية": "#D9D9D9"}
+
+
+def script_dir():
+    try:
+        return os.path.dirname(os.path.abspath(__file__))
+    except NameError:
+        return os.getcwd()
+
+
+DATA_FILE = os.path.join(script_dir(), "kashf_data.json")
+BOT_FILE = os.path.join(script_dir(), "kashf2_bot.json")
+SETTLED_FILE = os.path.join(script_dir(), "kashf2_settled.json")
+REMOVED_FILE = os.path.join(script_dir(), "kashf2_removed.json")
+SHIFTS_FILE = os.path.join(script_dir(), "kashf2_shifts.json")
+LOG_FILE = os.path.join(script_dir(), "kashf2_log.json")
+
+
+def period_days(year, month):
+    last = calendar.monthrange(year, month)[1]
+    return list(range(26, last + 1)) + list(range(1, 26))
+
+
+def period_key(year, month):
+    return "%d-%02d" % (year, month)
+
+
+def today_period():
+    t = datetime.date.today()
+    if t.day >= 26:
+        return t.year, t.month
+    if t.month == 1:
+        return t.year - 1, 12
+    return t.year, t.month - 1
+
+
+def normalize(text):
+    text = (text or "").strip()
+    for a, b in (("أ", "ا"), ("إ", "ا"), ("آ", "ا"), ("ة", "ه"),
+                 ("ى", "ي"), ("ئ", "ي"), ("ؤ", "و")):
+        text = text.replace(a, b)
+    text = re.sub(r"[ً-ٰٟـ]", "", text)
+    return re.sub(r"\s+", " ", text)
+
+
+def find_matches(query, employees):
+    """أسماء تطابق البحث: الاسم الأول أولاً ثم أي جزء من الاسم."""
+    q = normalize(query)
+    if not q:
+        return []
+    named = [e for e in employees if e.get("name", "").strip()]
+    first = [e for e in named
+             if normalize(e["name"]).split(" ")[0].startswith(q)]
+    if first:
+        return first
+    return [e for e in named if q in normalize(e["name"])]
+
+
+class Data:
+    """بيانات الأجانب من ملف الإصدار الأول نفسه، قسم الكشف الثاني فقط."""
+
+    def __init__(self):
+        self.year, self.month = today_period()
+        self.employees = []
+        self.load()
+
+    def _read_file(self):
+        if os.path.exists(DATA_FILE):
+            with open(DATA_FILE, encoding="utf-8") as f:
+                return json.load(f)
+        return {}
+
+    def _sheet2(self, data):
+        sheets = data.setdefault("sheets", {})
+        return sheets.setdefault("sheet2", {"current_period": None, "periods": {}})
+
+    def _roster(self, sheet2):
+        periods = sheet2.get("periods", {})
+        if periods:
+            latest = periods[sorted(periods)[-1]]
+            return [{"name": e.get("name", ""), "off": e.get("off", ""),
+                     "section": e.get("section", "الرجال"), "days": {},
+                     "shifts": e.get("shifts", 1)}
+                    for e in latest.get("employees", [])]
+        return ([{"name": n, "off": "", "section": "الرجال", "days": {}}
+                 for n in DEFAULT_NAMES]
+                + [{"name": "", "off": "", "section": "الرجال", "days": {}}
+                   for _ in range(6)])
+
+    def reset_shifts_once(self):
+        mapping = self.shifts_map()
+        if mapping.get("_reset_2026_12_25"):
+            return
+        tmp = SHIFTS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"_reset_2026_12_25": 1}, f)
+        os.replace(tmp, SHIFTS_FILE)
+        for emp in self.employees:
+            emp["shifts"] = 1
+        self.log("تصفير شفتات كل العمال بأمر المدير")
+
+    def shifts_map(self):
+        if os.path.exists(SHIFTS_FILE):
+            try:
+                with open(SHIFTS_FILE, encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                return {}
+        return {}
+
+    def set_shifts(self, idx, value):
+        """حفظ شفتات العامل في ملف خاص بها حتى لا تضيع بأي حفظ آخر."""
+        mapping = self.shifts_map()
+        mapping[str(emp_number(idx))] = int(value)
+        tmp = SHIFTS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(mapping, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, SHIFTS_FILE)
+        self.employees[idx]["shifts"] = int(value)
+        self.save()
+
+    def shift_of(self, idx):
+        """شفت العامل المضبوط له، أو None إن لم يُضبط بعد."""
+        value = self.shifts_map().get(str(emp_number(idx)))
+        return int(value) if value else None
+
+    def shift_label(self, idx):
+        value = self.shift_of(idx)
+        return ("شفتان" if value == 2 else "شفت واحد" if value == 1
+                else "لم يُضبط شفته")
+
+    def apply_shifts(self):
+        mapping = self.shifts_map()
+        for i, emp in enumerate(self.employees):
+            if str(emp_number(i)) in mapping:
+                emp["shifts"] = int(mapping[str(emp_number(i))])
+
+    def load(self):
+        data = self._read_file()
+        sheet2 = self._sheet2(data)
+        # يفتح دائماً على فترة اليوم (26 من الشهر الماضي إلى 25 الحالي
+        # أو العكس)، والتنقل بين الشهور بالأزرار.
+        self.year, self.month = today_period()
+        self._ensure_period(sheet2)
+        period = sheet2["periods"][period_key(self.year, self.month)]
+        self.employees = period["employees"]
+        self.reset_shifts_once()
+        self.apply_shifts()
+
+    def _ensure_period(self, sheet2):
+        key = period_key(self.year, self.month)
+        periods = sheet2.setdefault("periods", {})
+        if key not in periods:
+            periods[key] = {"year": self.year, "month": self.month,
+                            "employees": self._roster(sheet2)}
+        days = [str(d) for d in period_days(self.year, self.month)]
+        # خانات الأرقام من 1001 إلى 1100 كاملة (100 خانة)
+        while len(periods[key]["employees"]) < 100:
+            periods[key]["employees"].append(
+                {"name": "", "off": "", "section": "الرجال", "days": {}})
+        if (len(periods[key]["employees"]) > 100
+                and not periods[key]["employees"][100].get(
+                    "name", "").strip()):
+            periods[key]["employees"] = periods[key]["employees"][:100]
+        for emp in periods[key]["employees"]:
+            emp.setdefault("name", "")
+            emp.setdefault("off", "")
+            emp.setdefault("section", "الرجال")
+            emp.setdefault("days", {})
+            for d in days:
+                emp["days"].setdefault(d, "")
+
+    def switch(self, year, month):
+        self.year, self.month = year, month
+        data = self._read_file()
+        sheet2 = self._sheet2(data)
+        self._ensure_period(sheet2)
+        self.employees = sheet2["periods"][period_key(year, month)]["employees"]
+        self.apply_shifts()
+        self.save()
+
+    def save(self):
+        """يكتب قسم الأجانب فقط، ويعيد قراءة الملف قبل الكتابة حتى
+        لا يمس أي شيء آخر من بيانات الإصدار الأول."""
+        data = self._read_file()
+        sheet2 = self._sheet2(data)
+        key = period_key(self.year, self.month)
+        sheet2.setdefault("periods", {})[key] = {
+            "year": self.year, "month": self.month,
+            "employees": self.employees}
+        # لا نغيّر فترة فتح الإصدار الأول؛ نضعها فقط إن لم توجد.
+        sheet2.setdefault("current_period", key)
+        tmp = DATA_FILE + ".tmp2"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, DATA_FILE)
+        try:
+            shutil.copy(DATA_FILE,
+                        os.path.join(script_dir(), "kashf_data_backup.json"))
+        except Exception:
+            pass
+
+    def log_list(self):
+        if os.path.exists(LOG_FILE):
+            try:
+                with open(LOG_FILE, encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                return []
+        return []
+
+    def log(self, action, source="البرنامج"):
+        entries = self.log_list()
+        entries.append({
+            "time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "source": source, "action": action})
+        tmp = LOG_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(entries, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, LOG_FILE)
+
+    def settled_list(self):
+        if os.path.exists(SETTLED_FILE):
+            try:
+                with open(SETTLED_FILE, encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                return []
+        return []
+
+    def settle(self, idx):
+        """تصفية عامل: اسمه ينتقل إلى خانة التصفية، ورقمه يبقى فارغاً
+        متاحاً لإعطائه لعامل آخر."""
+        emp = self.employees[idx]
+        name = emp.get("name", "").strip()
+        if not name:
+            return None
+        record = {"name": name, "number": emp_number(idx),
+                  "date": datetime.date.today().isoformat(),
+                  "period": period_key(self.year, self.month),
+                  "days": dict(emp.get("days", {}))}
+        settled = self.settled_list()
+        settled.append(record)
+        tmp = SETTLED_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(settled, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, SETTLED_FILE)
+        emp["name"] = ""
+        emp["off"] = ""
+        emp["days"] = {str(d): "" for d in period_days(self.year, self.month)}
+        self.save()
+        self.log("تصفية رقم %d — %s" % (emp_number(idx), name))
+        return record
+
+    def removed_list(self):
+        if os.path.exists(REMOVED_FILE):
+            try:
+                with open(REMOVED_FILE, encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                return []
+        return []
+
+    def _save_removed(self, removed):
+        tmp = REMOVED_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(removed, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, REMOVED_FILE)
+
+    def remove_worker(self, idx):
+        """إزالة عامل من الكشف إلى قائمة المزالين حتى إرجاعه."""
+        emp = self.employees[idx]
+        name = emp.get("name", "").strip()
+        if not name:
+            return None
+        record = {"name": name, "number": emp_number(idx),
+                  "date": datetime.date.today().isoformat(),
+                  "period": period_key(self.year, self.month),
+                  "off": emp.get("off", ""),
+                  "shifts": emp.get("shifts", 1),
+                  "days": dict(emp.get("days", {})),
+                  "times": dict(emp.get("times", {})),
+                  "punches": dict(emp.get("punches", {}))}
+        removed = self.removed_list()
+        removed.append(record)
+        self._save_removed(removed)
+        emp["name"] = ""
+        emp["off"] = ""
+        emp["days"] = {str(d): "" for d in period_days(self.year, self.month)}
+        emp["times"] = {}
+        emp["punches"] = {}
+        self.save()
+        self.log("إزالة من الكشف رقم %d — %s" % (emp_number(idx), name))
+        return record
+
+    def restore_worker(self, pos):
+        """إرجاع عامل مزال إلى الكشف: رقمه القديم إن كان فارغاً،
+        وإلا أول رقم فارغ، بتحضيره المحفوظ إن كان الشهر نفسه."""
+        removed = self.removed_list()
+        if not (0 <= pos < len(removed)):
+            return None
+        record = removed[pos]
+        idx = int(record.get("number", NUMBER_BASE)) - NUMBER_BASE
+        if not (0 <= idx < len(self.employees)) or self.employees[
+                idx].get("name", "").strip():
+            idx = self.first_empty()
+        if idx is None:
+            return None
+        emp = self.employees[idx]
+        emp["name"] = record.get("name", "")
+        emp["off"] = record.get("off", "")
+        emp["shifts"] = record.get("shifts", 1)
+        if record.get("period") == period_key(self.year, self.month):
+            emp["days"] = dict(record.get("days", {}))
+            emp["times"] = dict(record.get("times", {}))
+            emp["punches"] = dict(record.get("punches", {}))
+        else:
+            emp["days"] = {str(d): "" for d in period_days(
+                self.year, self.month)}
+            emp["times"] = {}
+            emp["punches"] = {}
+        removed.pop(pos)
+        self._save_removed(removed)
+        self.save()
+        self.log("إرجاع إلى الكشف رقم %d — %s"
+                 % (emp_number(idx), emp["name"]))
+        return emp_number(idx)
+
+    def assign(self, idx, name):
+        """إعطاء رقم فارغ لعامل جديد."""
+        emp = self.employees[idx]
+        emp["name"] = name.strip()
+        emp["off"] = ""
+        emp["days"] = {str(d): "" for d in period_days(self.year, self.month)}
+        self.save()
+        self.log("إضافة عامل على رقم %d — %s" % (emp_number(idx), emp["name"]))
+        return emp
+
+    def delete_name(self, idx):
+        name = self.employees[idx].get("name", "")
+        self.employees[idx]["name"] = ""
+        self.employees[idx]["off"] = ""
+        self.employees[idx]["days"] = {
+            str(d): "" for d in period_days(self.year, self.month)}
+        self.save()
+        self.log("حذف اسم رقم %d — %s" % (emp_number(idx), name))
+
+    def rename(self, idx, name):
+        old = self.employees[idx].get("name", "")
+        self.employees[idx]["name"] = name.strip()
+        self.save()
+        self.log("تعديل اسم رقم %d: %s ← %s"
+                 % (emp_number(idx), old, name.strip()))
+
+    def swap(self, idx, other):
+        """تحريك عامل: يتبادل مكانه ورقمه مع خانة أخرى."""
+        if 0 <= idx < len(self.employees) and 0 <= other < len(self.employees):
+            name = self.employees[idx].get("name", "")
+            self.employees[idx], self.employees[other] = (
+                self.employees[other], self.employees[idx])
+            self.save()
+            self.log("تحريك %s من رقم %d إلى رقم %d"
+                     % (name, emp_number(idx), emp_number(other)))
+            return True
+        return False
+
+    def first_empty(self):
+        for i, emp in enumerate(self.employees):
+            if not emp.get("name", "").strip():
+                return i
+        return None
+
+    def expected_start(self, shifts, slot, day):
+        """بداية الدوام: شفت واحد 12 ظهراً، شفتان 9 صباحاً و4 عصراً،
+        والجمعة للكل 2 ظهراً. السماح 10 دقائق بعد البداية."""
+        year, month = self.year, self.month
+        if day < 26:
+            month += 1
+            if month > 12:
+                month, year = 1, year + 1
+        try:
+            weekday = datetime.date(year, month, day).weekday()
+        except ValueError:
+            weekday = -1
+        if weekday == 4:  # الجمعة
+            return "14:00"
+        if shifts == 2:
+            return "16:00" if slot == "in2" else "09:00"
+        return "12:00"
+
+    def punch(self, idx, kind, day, time_text, source="البوت"):
+        """دخول أو خروج: شفت واحد أو شفتان حسب ضبط العامل."""
+        self.apply_shifts()
+        emp = self.employees[idx]
+        shifts = int(emp.get("shifts", 1) or 1)
+        punches = emp.setdefault("punches", {}).setdefault(str(day), {})
+        if kind == "in":
+            slot = ("in1" if not punches.get("in1") else
+                    "in2" if shifts == 2 and punches.get("out1")
+                    and not punches.get("in2") else None)
+            label = "دخول"
+        else:
+            slot = ("out1" if punches.get("in1")
+                    and not punches.get("out1") else
+                    "out2" if shifts == 2 and punches.get("in2")
+                    and not punches.get("out2") else None)
+            label = "خروج"
+        if slot is None:
+            return None
+        punches[slot] = time_text
+        late = False
+        if kind == "in":
+            start = self.expected_start(shifts, slot, day)
+            start_min = int(start[:2]) * 60 + int(start[3:]) + 10
+            now_min = int(time_text[:2]) * 60 + int(time_text[3:])
+            late = now_min > start_min
+            punches["late" + slot[-1]] = late
+        emp.setdefault("days", {})[str(day)] = "حاضر"
+        if punches.get("in1"):
+            emp.setdefault("times", {})[str(day)] = punches["in1"]
+        self.save()
+        shift_no = " الشفت الثاني" if slot.endswith("2") else ""
+        if late:
+            label += " متأخر"
+        self.log("%s%s رقم %d — %s — يوم %s (%d/%d) — الساعة %s"
+                 % (label, shift_no, emp_number(idx), emp.get("name", ""),
+                    day, self.month, self.year, time_text), source=source)
+        return label + shift_no
+
+    def set_status(self, emp, day, status, source="البرنامج", number="",
+                   time_text=""):
+        emp.setdefault("days", {})[str(day)] = status
+        times = emp.setdefault("times", {})
+        if status and time_text:
+            times[str(day)] = time_text
+        elif not status:
+            times.pop(str(day), None)
+            emp.setdefault("punches", {}).pop(str(day), None)
+        self.save()
+        self.log("تحضير رقم %s — %s: %s — يوم %s (%d/%d)%s"
+                 % (number, emp.get("name", ""), status or "مسح", day,
+                    self.month, self.year,
+                    " — الساعة " + time_text if time_text and status else ""),
+                 source=source)
+
+
+def export_excel(employees, year, month, path):
+    """حفظ الكشف Excel بشكل الكشف الثاني نفسه: الرقم | الاسم | الأيام."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+    days = period_days(year, month)
+    end_month = month % 12 + 1
+    end_year = year + (1 if month == 12 else 0)
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "كشف حضور"
+    ws.sheet_view.rightToLeft = True
+    thin = Side(style="thin", color="B0B0B0")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    last_col = 2 + len(days)
+    ws.merge_cells(start_row=1, start_column=1, end_row=1,
+                   end_column=last_col)
+    title = ws.cell(row=1, column=1,
+                    value="كشف حضور شهر ((%d)) — من 26/%d/%d إلى 25/%d/%d"
+                    % (month, month, year, end_month, end_year))
+    title.font = Font(name="Arial", size=16, bold=True)
+    title.alignment = Alignment(horizontal="center", vertical="center")
+    ws.row_dimensions[1].height = 30
+    headers = ["الرقم", "الاسم"] + [str(d) for d in days]
+    for col, text in enumerate(headers, start=1):
+        cell = ws.cell(row=2, column=col, value=text)
+        cell.font = Font(name="Arial", size=12, bold=True, color="FFFFFF")
+        cell.fill = PatternFill("solid", fgColor="000000")
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+        cell.border = border
+    ws.column_dimensions["A"].width = 10
+    ws.column_dimensions["B"].width = 36
+    for col in range(3, last_col + 1):
+        ws.column_dimensions[get_column_letter(col)].width = 5
+    row = 3
+    for idx, emp in enumerate(employees):
+        name = emp.get("name", "").strip()
+        if not name:
+            continue
+        band = "DBEAFE" if (idx + 1) % 2 == 0 else "FFFFFF"
+        values = [emp_number(idx), name] + [
+            (SYMBOL.get(emp.get("days", {}).get(str(d), ""), "")
+             + ("\n" + " ".join(
+                 emp.get("punches", {}).get(str(d), {}).get(k, "")
+                 for k in ("in1", "out1", "in2", "out2")
+                 if emp.get("punches", {}).get(str(d), {}).get(k))
+                if emp.get("punches", {}).get(str(d)) else
+                "\n" + emp.get("times", {}).get(str(d), "")
+                if emp.get("times", {}).get(str(d), "") else ""))
+            for d in days]
+        for col, value in enumerate(values, start=1):
+            cell = ws.cell(row=row, column=col, value=value)
+            if col > 2:
+                punches_x = emp.get("punches", {}).get(
+                    str(days[col - 3]), {})
+                if punches_x.get("late1") or punches_x.get("late2"):
+                    from openpyxl.styles import PatternFill
+                    cell.fill = PatternFill("solid", fgColor="FED7AA")
+            cell.font = Font(name="Arial", size=12,
+                             bold=(col == 1))
+            cell.fill = PatternFill("solid", fgColor=band)
+            cell.alignment = Alignment(
+                horizontal="right" if col == 2 else "center",
+                vertical="center")
+            cell.border = border
+        ws.row_dimensions[row].height = 23.25
+        row += 1
+    ws.page_setup.orientation = "landscape"
+    ws.page_setup.paperSize = ws.PAPERSIZE_A4
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.print_title_rows = "1:2"
+    wb.save(path)
+    return path
+
+
+def find_tesseract():
+    found = shutil.which("tesseract")
+    if found:
+        return found
+    for path in (r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+                 r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe"):
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def read_card_number(image_path):
+    """يقرأ رقم العامل فقط من صورة الكرت، لا الحروف.
+
+    الشرطة قبل الرقم تُقرأ أحياناً 7 فيصير 1100 مثلاً 71100،
+    لذلك تُفحص كل نوافذ الأربعة أرقام داخل أي سلسلة أرقام.
+    """
+    exe = find_tesseract()
+    if not exe:
+        raise RuntimeError("برنامج قراءة الصور Tesseract غير موجود "
+                           "على الجهاز.")
+    for psm in ("11", "4", "6", "3"):
+        result = subprocess.run(
+            [exe, image_path, "stdout", "--psm", psm, "-c",
+             "tessedit_char_whitelist=0123456789"],
+            capture_output=True, text=True, timeout=60)
+        for run in re.findall(r"\d{4,}", result.stdout or ""):
+            for pos in range(len(run) - 3):
+                number = int(run[pos:pos + 4])
+                if NUMBER_BASE <= number <= NUMBER_BASE + 99:
+                    return number
+    return None
+
+
+def enhanced_card_crops(image_path):
+    """قصّ أسفل الكرت حيث الرقم وتكبيره ورفع تباينه قبل القراءة."""
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        return []
+    paths = []
+    try:
+        image = Image.open(image_path).convert("L")
+        width, height = image.size
+        for top_ratio in (0.55, 0.35):
+            crop = image.crop((0, int(height * top_ratio), width, height))
+            crop = crop.resize((crop.width * 2, crop.height * 2))
+            crop = ImageOps.autocontrast(crop)
+            crop = crop.point(lambda p: 255 if p > 160 else 0)
+            tmp = tempfile.NamedTemporaryFile(
+                suffix=".png", delete=False)
+            crop.save(tmp.name)
+            tmp.close()
+            paths.append(tmp.name)
+    except Exception:
+        pass
+    return paths
+
+
+def find_soffice():
+    found = shutil.which("soffice") or shutil.which("libreoffice")
+    if found:
+        return found
+    for path in (r"C:\Program Files\LibreOffice\program\soffice.exe",
+                 r"C:\Program Files (x86)\LibreOffice\program\soffice.exe"):
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def export_pdf(employees, year, month, path):
+    """حفظ الكشف PDF عبر LibreOffice من نفس ملف Excel."""
+    soffice = find_soffice()
+    if not soffice:
+        raise RuntimeError("LibreOffice غير موجود على الجهاز، وهو اللازم "
+                           "لإنتاج PDF.")
+    with tempfile.TemporaryDirectory() as tmp:
+        xlsx = os.path.join(tmp, "kashf2.xlsx")
+        export_excel(employees, year, month, xlsx)
+        subprocess.run([soffice, "--headless", "--convert-to", "pdf",
+                        "--outdir", tmp, xlsx],
+                       check=True, timeout=90,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        produced = os.path.join(tmp, "kashf2.pdf")
+        if not os.path.exists(produced):
+            raise RuntimeError("لم يُنتج ملف PDF.")
+        shutil.copy(produced, path)
+    return path
+
+
+# ---------------------------------------------------------------------------
+# بوت الإصدار الثاني الخاص (تلقرام) — تحضير الأجانب فقط
+# ---------------------------------------------------------------------------
+class Bot:
+    def __init__(self, data, on_change):
+        self.data = data
+        self.on_change = on_change
+        self.settings = {"token": "", "code": "", "supervisors": [],
+                         "names": {}, "offset": 0}
+        if os.path.exists(BOT_FILE):
+            try:
+                with open(BOT_FILE, encoding="utf-8") as f:
+                    self.settings.update(json.load(f))
+            except Exception:
+                pass
+        self.running = False
+        self.queue = queue.Queue()
+        self.states = {}   # chat_id -> حالة المحادثة
+
+    def save_settings(self):
+        tmp = BOT_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.settings, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, BOT_FILE)
+
+    def api(self, method, payload=None, timeout=30):
+        token = self.settings.get("token", "").strip()
+        if not token:
+            raise RuntimeError("لا يوجد توكن")
+        url = "https://api.telegram.org/bot%s/%s" % (token, method)
+        body = json.dumps(payload or {}).encode("utf-8")
+        req = urllib.request.Request(
+            url, data=body, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def send(self, chat_id, text, buttons=None):
+        payload = {"chat_id": chat_id, "text": text}
+        if buttons:
+            # أزرار في كيبورد تلقرام نفسه، لا داخل الرسالة
+            payload["reply_markup"] = {
+                "keyboard": [[{"text": label} for label, _ in row]
+                             for row in buttons],
+                "resize_keyboard": True, "is_persistent": True}
+        try:
+            self.api("sendMessage", payload, timeout=15)
+        except Exception:
+            pass
+
+    def main_buttons(self):
+        return [[("🟢 دخول", "punch:in"), ("🔴 خروج", "punch:out")],
+                [("✅ تحضير يومي", "mode:today"),
+                 ("📅 تحضير يوم معين", "mode:day")],
+                [("📋 قائمة العمال", "list"),
+                 ("📊 ملخص اليوم", "summary")],
+                [("📝 تحضير جماعي ليوم", "bulk"),
+                 ("✏️ تعديل تحضير عامل", "edit")],
+                [("🔄 تحديث", "refresh")]]
+
+    def status_buttons(self, edit=False):
+        rows = []
+        for i in range(0, len(STATUSES), 2):
+            rows.append([(STATUSES[j], "status:%d" % j)
+                         for j in range(i, min(i + 2, len(STATUSES)))])
+        if edit:
+            rows.append([("🗑 إلغاء التحضير", "cancel_attendance")])
+        rows.append([("🏠 القائمة الرئيسية", "home")])
+        return rows
+
+    def day_buttons(self):
+        days = period_days(self.data.year, self.data.month)
+        rows = [[("📅 اليوم", "day:today")]]
+        for i in range(0, len(days), 6):
+            rows.append([(str(d), "day:%d" % d) for d in days[i:i + 6]])
+        rows.append([("🏠 القائمة الرئيسية", "home")])
+        return rows
+
+    def start(self):
+        if self.running:
+            return
+        self.running = True
+        threading.Thread(target=self._poll, daemon=True).start()
+
+    def stop(self):
+        self.running = False
+
+    def _poll(self):
+        while self.running:
+            try:
+                result = self.api("getUpdates", {
+                    "offset": self.settings.get("offset", 0),
+                    "timeout": 25}, timeout=35)
+                for update in result.get("result", []):
+                    self.settings["offset"] = update["update_id"] + 1
+                    callback = update.get("callback_query") or {}
+                    if callback:
+                        chat = ((callback.get("message") or {})
+                                .get("chat") or {}).get("id")
+                        if chat:
+                            self.queue.put(("cb", chat,
+                                            callback.get("data", ""),
+                                            callback.get("id", "")))
+                        continue
+                    msg = update.get("message") or {}
+                    photos = msg.get("photo") or []
+                    if photos:
+                        chat = (msg.get("chat") or {}).get("id")
+                        stamp = msg.get("date") or 0
+                        time_text = (datetime.datetime.fromtimestamp(
+                            stamp).strftime("%H:%M") if stamp else
+                            datetime.datetime.now().strftime("%H:%M"))
+                        if chat:
+                            self.queue.put(("photo", chat,
+                                            photos[-1].get("file_id", ""),
+                                            time_text))
+                        continue
+                    text = (msg.get("text") or "").strip()
+                    chat = (msg.get("chat") or {}).get("id")
+                    if chat and text:
+                        name = ((msg.get("from") or {}).get("first_name")
+                                or "")
+                        stamp = msg.get("date") or 0
+                        time_text = (datetime.datetime.fromtimestamp(
+                            stamp).strftime("%H:%M") if stamp else
+                            datetime.datetime.now().strftime("%H:%M"))
+                        self.queue.put((chat, text, name, time_text))
+                self.save_settings()
+            except Exception:
+                threading.Event().wait(3)
+
+    # ---- منطق المحادثة (يُستدعى من الخيط الرئيسي فقط) ----
+    def handle(self, chat_id, text, sender_name="", time_text=""):
+        # الأرقام العربية ٠١٢٣ تُقرأ مثل 0123 في الكود وأرقام العمال
+        text = text.translate(str.maketrans(
+            "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"))
+        if not time_text:
+            time_text = datetime.datetime.now().strftime("%H:%M")
+        text = {"/list": "قائمة", "/summary": "ملخص",
+                "📋 قائمة العمال": "قائمة", "📊 ملخص اليوم": "ملخص",
+                "🏠 القائمة الرئيسية": "الرئيسية",
+                "🔄 تحديث": "تحديث",
+                "📝 تحضير جماعي ليوم": "جماعي",
+                "✏️ تعديل تحضير عامل": "تعديل",
+                "🟢 دخول": "دخول", "🔴 خروج": "خروج",
+                "🟢 اعتماد دخول": "اعتماد دخول",
+                "🔴 اعتماد خروج": "اعتماد خروج",
+                "✖ إلغاء": "إلغاء",
+                "✔ انتهاء": "انتهاء",
+                "📅 اليوم": "اليوم"}.get(text, text)
+        supervisors = self.settings.setdefault("supervisors", [])
+        code = self.settings.get("code", "").strip()
+        if chat_id not in supervisors:
+            pending = self.settings.setdefault("pending_supervisors", [])
+            if code and text == code:
+                if chat_id not in [p.get("chat_id") for p in pending]:
+                    pending.append({"chat_id": chat_id,
+                                    "name": sender_name or "مشرف",
+                                    "date": datetime.datetime.now(
+                                    ).strftime("%Y-%m-%d %H:%M")})
+                    self.save_settings()
+                    self.data.log("طلب ربط مشرف جديد: %s"
+                                  % (sender_name or chat_id))
+                self.send(chat_id,
+                          "وصل طلبك. ربطك مشرفاً بانتظار موافقة المدير "
+                          "من خانة المشرفين في البرنامج.")
+            elif chat_id in [p.get("chat_id") for p in pending]:
+                self.send(chat_id, "طلبك ما زال بانتظار موافقة المدير.")
+            else:
+                self.send(chat_id, "هذا بوت كشف الأجانب للمشرفين فقط.\n"
+                                   "أرسل كود المشرفين للربط.")
+            return
+        state = self.states.get(chat_id)
+        if state and state.get("step") == "assign_shift":
+            if text in ("شفت واحد", "شفتان"):
+                value = 2 if text == "شفتان" else 1
+                self.data.set_shifts(state["idx"], value)
+                supervisor = self.settings.get("names", {}).get(
+                    str(chat_id), "مشرف")
+                self.data.log("اعتماد شفت رقم %d — %s: %s"
+                              % (state["number"], state["name"], text),
+                              source="البوت — %s" % supervisor)
+                self.states.pop(chat_id, None)
+                self.on_change()
+                self.send(chat_id,
+                          "حُفظ شفت رقم %d — %s: %s ✓"
+                          % (state["number"], state["name"], text),
+                          buttons=self.main_buttons())
+                return
+            self.send(chat_id, "كم شفت هذا العامل؟ اختر:",
+                      buttons=[[("شفت واحد", "shift1"),
+                                ("شفتان", "shift2")]])
+            return
+        if state and state.get("step") == "choose_shift":
+            if text == "✖ إلغاء":
+                self.states.pop(chat_id, None)
+                self.send(chat_id, "أُلغي التسجيل.",
+                          buttons=self.main_buttons())
+                return
+            if text in ("شفت واحد", "شفتان"):
+                value = 2 if text == "شفتان" else 1
+                self.data.set_shifts(state["idx"], value)
+                self.on_change()
+                punch_state = {"step": "punch", "kind": state["kind"],
+                               "count": state.get("count", 0)}
+                self.states[chat_id] = punch_state
+                self._punch_number(chat_id, punch_state, state["number"],
+                                   state["time_text"])
+                return
+            self.send(chat_id, "اختر شفت العامل:",
+                      buttons=[[("شفت واحد", "shift1"),
+                                ("شفتان", "shift2")],
+                               [("✖ إلغاء", "cancel")]])
+            return
+        if state and state.get("step") == "photo_shift":
+            if text == "✖ إلغاء":
+                self.states.pop(chat_id, None)
+                self.send(chat_id, "أُلغي تسجيل الكرت.",
+                          buttons=self.main_buttons())
+                return
+            if text in ("شفت واحد", "شفتان"):
+                value = 2 if text == "شفتان" else 1
+                self.data.set_shifts(state["idx"], value)
+                self.on_change()
+                self._photo_prompt(chat_id, state["number"],
+                                   state["time_text"],
+                                   state.get("pending", []))
+                return
+            self.send(chat_id, "اختر شفت العامل:",
+                      buttons=[[("شفت واحد", "shift1"),
+                                ("شفتان", "shift2")],
+                               [("✖ إلغاء", "cancel")]])
+            return
+        if text in ("اعتماد دخول", "اعتماد خروج", "إلغاء") and state \
+                and state.get("step") == "photo_confirm":
+            pending = state.get("pending", [])
+            if text == "إلغاء":
+                self.send(chat_id, "أُلغي تسجيل الكرت %d."
+                          % state["number"],
+                          buttons=self.main_buttons())
+            else:
+                kind = "in" if text == "اعتماد دخول" else "out"
+                punch_state = {"step": "punch", "kind": kind, "count": 0}
+                self.states[chat_id] = punch_state
+                self._punch_number(chat_id, punch_state, state["number"],
+                                   state.get("time_text", time_text))
+            if pending:
+                number, stamp = pending.pop(0)
+                self._photo_prompt(chat_id, number, stamp, pending)
+            return
+        if text in ("دخول", "خروج"):
+            kind = "in" if text == "دخول" else "out"
+            self.states[chat_id] = {"step": "punch", "kind": kind,
+                                    "count": 0}
+            self.send(chat_id,
+                      "%s اليوم: اكتب رقم العامل أو صوّر كرته، رقماً "
+                      "ورا رقم أو كرتاً ورا كرت، ثم «✔ انتهاء»." % text,
+                      buttons=[[("✔ انتهاء", "finish")]])
+            return
+        if state and state.get("step") == "punch":
+            if text == "انتهاء":
+                count = state.get("count", 0)
+                label = "الدخول" if state["kind"] == "in" else "الخروج"
+                self.states.pop(chat_id, None)
+                self.send(chat_id, "انتهى تسجيل %s: %d عاملاً ✓"
+                          % (label, count), buttons=self.main_buttons())
+                return
+            if text.isdigit():
+                self._punch_number(chat_id, state, int(text), time_text)
+                return
+            self.send(chat_id, "اكتب رقم العامل أو صوّر كرته، أو "
+                               "«✔ انتهاء».",
+                      buttons=[[("✔ انتهاء", "finish")]])
+            return
+        if text == "تعديل":
+            self.states[chat_id] = {"step": "edit_number"}
+            self.send(chat_id, "تعديل تحضير: أرسل رقم العامل الذي أخطأت "
+                               "في تحضيره.",
+                      buttons=[[("🏠 القائمة الرئيسية", "home")]])
+            return
+        if state and state.get("step") == "edit_number":
+            if text.isdigit():
+                number = int(text)
+                for i, emp in enumerate(self.data.employees):
+                    if emp_number(i) == number and emp.get(
+                            "name", "").strip():
+                        self.states[chat_id] = {
+                            "step": "edit_day", "emp": emp,
+                            "number": number}
+                        self.send(chat_id,
+                                  "رقم %d — %s\nاختر اليوم المراد تعديله:"
+                                  % (number, emp["name"]),
+                                  buttons=self.day_buttons())
+                        return
+            self.send(chat_id, "لا يوجد عامل بهذا الرقم. أرسل رقماً صحيحاً.",
+                      buttons=[[("🏠 القائمة الرئيسية", "home")]])
+            return
+        if state and state.get("step") == "edit_day":
+            days = period_days(self.data.year, self.data.month)
+            if text == "اليوم":
+                day = datetime.date.today().day
+            elif text.isdigit() and int(text) in days:
+                day = int(text)
+            else:
+                self.send(chat_id, "اختر اليوم من الكيبورد:",
+                          buttons=self.day_buttons())
+                return
+            emp = state["emp"]
+            old = emp.get("days", {}).get(str(day), "") or "غير محضّر"
+            punches = emp.get("punches", {}).get(str(day), {})
+            clock = ""
+            if punches.get("in1"):
+                clock = "دخول " + punches["in1"]
+                if punches.get("out1"):
+                    clock += " وخروج " + punches["out1"]
+                if punches.get("in2"):
+                    clock += " ودخول الشفت الثاني " + punches["in2"]
+                if punches.get("out2"):
+                    clock += " وخروجه " + punches["out2"]
+            elif emp.get("times", {}).get(str(day), ""):
+                clock = "حُضّر الساعة " + emp["times"][str(day)]
+            self.states[chat_id] = {"step": "edit_status", "emp": emp,
+                                    "number": state["number"], "day": day,
+                                    "old": old}
+            self.send(chat_id,
+                      "رقم %d — %s — يوم %d: الحالي «%s»%s\n"
+                      "اختر الحالة الصحيحة:"
+                      % (state["number"], emp["name"], day, old,
+                         " — " + clock if clock else ""),
+                      buttons=self.status_buttons(edit=True))
+            return
+        if state and state.get("step") == "edit_status":
+            if text == "🗑 إلغاء التحضير":
+                emp, day = state["emp"], state["day"]
+                supervisor = self.settings.get("names", {}).get(
+                    str(chat_id), "مشرف")
+                self.data.set_status(
+                    emp, day, "", source="البوت — %s" % supervisor,
+                    number=state["number"])
+                self.states.pop(chat_id, None)
+                self.on_change()
+                self.send(chat_id,
+                          "أُلغي تحضير رقم %d — %s — يوم %d، وصارت "
+                          "خانته فارغة ✓"
+                          % (state["number"], emp["name"], day),
+                          buttons=self.main_buttons())
+                return
+            if text in STATUSES or (text.isdigit()
+                                    and 1 <= int(text) <= len(STATUSES)):
+                status = (text if text in STATUSES
+                          else STATUSES[int(text) - 1])
+                emp, day = state["emp"], state["day"]
+                supervisor = self.settings.get("names", {}).get(
+                    str(chat_id), "مشرف")
+                self.data.set_status(
+                    emp, day, status, source="البوت — %s" % supervisor,
+                    number=state["number"], time_text=time_text)
+                self.states.pop(chat_id, None)
+                self.on_change()
+                self.send(chat_id,
+                          "تم التعديل: رقم %d — %s — يوم %d: «%s» ← «%s» "
+                          "الساعة %s ✓"
+                          % (state["number"], emp["name"], day,
+                             state.get("old", ""), status, time_text),
+                          buttons=self.main_buttons())
+                return
+            self.send(chat_id, "اختر الحالة الصحيحة من الكيبورد:",
+                      buttons=self.status_buttons(edit=True))
+            return
+        if text == "جماعي":
+            self.states[chat_id] = {"step": "bulk_day"}
+            self.send(chat_id, "تحضير جماعي: اختر اليوم أولاً:",
+                      buttons=self.day_buttons())
+            return
+        if state and state.get("step") == "bulk_day":
+            days = period_days(self.data.year, self.data.month)
+            if text == "اليوم":
+                day = datetime.date.today().day
+            elif text.isdigit() and int(text) in days:
+                day = int(text)
+            else:
+                self.send(chat_id, "اختر اليوم من الكيبورد:",
+                          buttons=self.day_buttons())
+                return
+            self.states[chat_id] = {"step": "bulk_numbers", "day": day,
+                                    "count": 0}
+            self.send(chat_id,
+                      "يوم %d (%d/%d): أرسل رقم العامل، ثم الرقم الذي "
+                      "بعده، وهكذا. كل رقم يُحضَّر حاضراً مباشرة. "
+                      "وعند الانتهاء اضغط «✔ انتهاء»."
+                      % (day, self.data.month, self.data.year),
+                      buttons=[[("✔ انتهاء", "finish")]])
+            return
+        if state and state.get("step") == "bulk_numbers":
+            if text == "انتهاء":
+                count = state.get("count", 0)
+                day = state.get("day")
+                self.states.pop(chat_id, None)
+                self.send(chat_id,
+                          "انتهى التحضير الجماعي ليوم %d: حُضّر %d عاملاً ✓"
+                          % (day, count), buttons=self.main_buttons())
+                return
+            if text.isdigit():
+                number = int(text)
+                for i, emp in enumerate(self.data.employees):
+                    if emp_number(i) == number and emp.get(
+                            "name", "").strip():
+                        supervisor = self.settings.get("names", {}).get(
+                            str(chat_id), "مشرف")
+                        self.data.set_status(
+                            emp, state["day"], "حاضر",
+                            source="البوت — %s" % supervisor,
+                            number=number, time_text=time_text)
+                        state["count"] = state.get("count", 0) + 1
+                        self.on_change()
+                        self.send(chat_id,
+                                  "✓ %d — %s حاضر الساعة %s (المجموع %d). "
+                                  "أرسل الرقم التالي أو «✔ انتهاء»."
+                                  % (number, emp["name"], time_text,
+                                     state["count"]),
+                                  buttons=[[("✔ انتهاء", "finish")]])
+                        return
+                self.send(chat_id,
+                          "لا يوجد عامل برقم %d. أرسل رقماً آخر أو "
+                          "«✔ انتهاء»." % number,
+                          buttons=[[("✔ انتهاء", "finish")]])
+                return
+            self.send(chat_id, "أرسل رقم العامل فقط، أو «✔ انتهاء».",
+                      buttons=[[("✔ انتهاء", "finish")]])
+            return
+        if text in ("✅ تحضير يومي", "📅 تحضير يوم معين"):
+            mode = "today" if text.startswith("✅") else "day"
+            self.states[chat_id] = {"mode": mode}
+            label = "التحضير اليومي" if mode == "today" else "تحضير يوم معين"
+            self.send(chat_id, "%s: أرسل رقم العامل فقط." % label,
+                      buttons=[[("🏠 القائمة الرئيسية", "home")]])
+            return
+        if text == "تحديث":
+            self.states.pop(chat_id, None)
+            self.data.switch(self.data.year, self.data.month)
+            self.on_change()
+            self.send(chat_id, "تم التحديث ✓\n" + self.summary_text(),
+                      buttons=self.main_buttons())
+            return
+        if text == "الرئيسية":
+            self.states.pop(chat_id, None)
+            self.send(chat_id, "أرسل رقم العامل فقط للتحضير، أو اضغط زراً "
+                               "من الكيبورد:", buttons=self.main_buttons())
+            return
+        if text in ("ملخص", "الملخص"):
+            self.states.pop(chat_id, None)
+            self.send(chat_id, self.summary_text(),
+                      buttons=self.main_buttons())
+            return
+        if state and state.get("step") == "pick_name" and text.isdigit():
+            idx = int(text) - 1
+            if 0 <= idx < len(state["matches"]):
+                emp = state["matches"][idx]
+                self.states[chat_id] = {"step": "pick_status", "emp": emp}
+                self.send(chat_id, "%s — اختر الحالة:" % emp["name"],
+                          buttons=self.status_buttons())
+                return
+        if state and state.get("step") == "pick_status" and (
+                text.isdigit() or text in STATUSES):
+            idx = STATUSES.index(text) if text in STATUSES else int(text) - 1
+            if 0 <= idx < len(STATUSES):
+                emp = state["emp"]
+                status = STATUSES[idx]
+                if state.get("mode") == "today":
+                    self.states[chat_id] = {"step": "pick_day", "emp": emp,
+                                            "status": status,
+                                            "number": state.get("number", "")}
+                    self.handle(chat_id, "اليوم", time_text=time_text)
+                    return
+                self.states[chat_id] = {"step": "pick_day", "emp": emp,
+                                        "status": status,
+                                        "number": state.get("number", "")}
+                self.send(chat_id,
+                          "رقم %s — %s: %s\nاختر اليوم:"
+                          % (state.get("number", ""), emp["name"], status),
+                          buttons=self.day_buttons())
+                return
+        if state and state.get("step") == "pick_day":
+            days = period_days(self.data.year, self.data.month)
+            if text == "اليوم":
+                day = datetime.date.today().day
+                if day not in days:
+                    self.send(chat_id, "اليوم خارج فترة الكشف المفتوحة "
+                                       "(%d/%d)." % (self.data.month,
+                                                      self.data.year))
+                    return
+            elif text.isdigit() and int(text) in days:
+                day = int(text)
+            else:
+                self.send(chat_id, "أرسل «اليوم» أو رقم يوم من الفترة "
+                                   "(26 إلى 25).")
+                return
+            emp, status = state["emp"], state["status"]
+            supervisor = self.settings.get("names", {}).get(
+                str(chat_id), "مشرف")
+            self.data.set_status(emp, day, status,
+                                 source="البوت — %s" % supervisor,
+                                 number=state.get("number", ""),
+                                 time_text=time_text)
+            self.states.pop(chat_id, None)
+            self.on_change()
+            self.send(chat_id, "تم: رقم %s — %s — %s — يوم %d (%d/%d) "
+                      "الساعة %s ✓\n"
+                      "أرسل رقم عامل آخر أو اضغط زراً:"
+                      % (state.get("number", ""), emp["name"], status, day,
+                         self.data.month, self.data.year, time_text),
+                      buttons=self.main_buttons())
+            return
+        if text in ("قائمة", "القائمة", "العمال"):
+            self.states.pop(chat_id, None)
+            lines = ["أرقام عمال الأجانب:"]
+            lines += ["%d. %s (%s)" % (emp_number(i), e["name"],
+                                       self.data.shift_label(i))
+                      for i, e in enumerate(self.data.employees)
+                      if e.get("name", "").strip()]
+            self.send(chat_id, "\n".join(lines),
+                      buttons=self.main_buttons())
+            return
+        # التحضير برقم العامل فقط، لا بالاسم
+        if text.isdigit():
+            number = int(text)
+            named = [(i, e) for i, e in enumerate(self.data.employees)
+                     if e.get("name", "").strip()]
+            for i, emp in named:
+                if emp_number(i) == number:
+                    mode = (state or {}).get("mode", "")
+                    self.states[chat_id] = {"step": "pick_status",
+                                            "emp": emp, "number": number,
+                                            "mode": mode}
+                    self.send(chat_id,
+                              "رقم %d — %s\nاختر الحالة:"
+                              % (number, emp["name"]),
+                              buttons=self.status_buttons())
+                    return
+            self.send(chat_id, "لا يوجد عامل برقم %d في كشف الأجانب."
+                      % number, buttons=self.main_buttons())
+            return
+        self.send(chat_id, "أرسل رقم العامل فقط للتحضير، أو اضغط زراً:",
+                  buttons=self.main_buttons())
+
+    def _punch_number(self, chat_id, state, number, time_text):
+        for i, emp in enumerate(self.data.employees):
+            if emp_number(i) == number and emp.get("name", "").strip():
+                if self.data.shift_of(i) is None:
+                    self.states[chat_id] = {
+                        "step": "choose_shift", "idx": i,
+                        "number": number, "kind": state["kind"],
+                        "time_text": time_text,
+                        "count": state.get("count", 0)}
+                    self.send(chat_id,
+                              "%d — %s: لم يُضبط شفته بعد. اختر شفته:"
+                              % (number, emp["name"]),
+                              buttons=[[("شفت واحد", "shift1"),
+                                        ("شفتان", "shift2")],
+                                       [("✖ إلغاء", "cancel")]])
+                    return
+                supervisor = self.settings.get("names", {}).get(
+                    str(chat_id), "مشرف")
+                day = datetime.date.today().day
+                label = self.data.punch(
+                    i, state["kind"], day, time_text,
+                    source="البوت — %s" % supervisor)
+                if label is None:
+                    self.send(chat_id,
+                              "%d — %s: لا يوجد %s متاح له الآن "
+                              "(مسجل من قبل أو بلا دخول)."
+                              % (number, emp["name"],
+                                 "دخول" if state["kind"] == "in"
+                                 else "خروج"),
+                              buttons=[[("✔ انتهاء", "finish")]])
+                    return
+                state["count"] = state.get("count", 0) + 1
+                self.on_change()
+                self.send(chat_id,
+                          "✓ %d — %s (%s) %s الساعة %s (المجموع %d). "
+                          "التالي أو «✔ انتهاء»."
+                          % (number, emp["name"],
+                             self.data.shift_label(i), label, time_text,
+                             state["count"]),
+                          buttons=[[("✔ انتهاء", "finish")]])
+                return
+        self.send(chat_id, "لا يوجد عامل برقم %d." % number,
+                  buttons=[[("✔ انتهاء", "finish")]])
+
+    def handle_photo(self, chat_id, file_id, time_text=""):
+        if chat_id not in self.settings.setdefault("supervisors", []):
+            self.send(chat_id, "هذا بوت كشف الأجانب للمشرفين فقط.\n"
+                               "أرسل كود المشرفين للربط.")
+            return
+        if not time_text:
+            time_text = datetime.datetime.now().strftime("%H:%M")
+        try:
+            info = self.api("getFile", {"file_id": file_id}, timeout=20)
+            file_path = info["result"]["file_path"]
+            token = self.settings.get("token", "").strip()
+            url = ("https://api.telegram.org/file/bot%s/%s"
+                   % (token, file_path))
+            data = None
+            last_error = None
+            for _attempt in range(4):
+                try:
+                    with urllib.request.urlopen(url, timeout=30) as resp:
+                        data = resp.read()
+                    break
+                except Exception as exc:  # انقطاع اتصال مؤقت
+                    last_error = exc
+                    time.sleep(1.5)
+            if data is None:
+                raise RuntimeError("انقطع الاتصال أثناء تنزيل الصورة، "
+                                   "أعد إرسالها. (%s)" % last_error)
+            with tempfile.NamedTemporaryFile(
+                    suffix=".jpg", delete=False) as tmp:
+                tmp.write(data)
+                image_path = tmp.name
+            try:
+                number = read_card_number(image_path)
+                if number is None:
+                    for crop_path in enhanced_card_crops(image_path):
+                        try:
+                            number = read_card_number(crop_path)
+                        finally:
+                            os.unlink(crop_path)
+                        if number is not None:
+                            break
+            finally:
+                os.unlink(image_path)
+        except Exception as exc:
+            self.send(chat_id, "تعذرت قراءة صورة الكرت.\n%s" % exc,
+                      buttons=self.main_buttons())
+            return
+        if number is None:
+            self.send(chat_id, "لم أقرأ رقماً واضحاً في الصورة. أعد "
+                               "تصوير الكرت أو اكتب الرقم.",
+                      buttons=self.main_buttons())
+            return
+        name = ""
+        for i, emp in enumerate(self.data.employees):
+            if emp_number(i) == number:
+                name = emp.get("name", "").strip()
+                break
+        if not name:
+            self.send(chat_id, "قرأت الرقم %d ولا يوجد عامل بهذا الرقم."
+                      % number, buttons=self.main_buttons())
+            return
+        state = self.states.get(chat_id)
+        if state and state.get("step") == "photo_confirm":
+            state.setdefault("pending", []).append((number, time_text))
+            self.send(chat_id, "وصل كرت %d — %s، سيظهر بعد اعتماد "
+                               "الكرت الحالي." % (number, name))
+            return
+        self._photo_prompt(chat_id, number, time_text, [])
+
+    def _photo_prompt(self, chat_id, number, time_text, pending):
+        name, idx = "", None
+        for i, emp in enumerate(self.data.employees):
+            if emp_number(i) == number:
+                name, idx = emp.get("name", "").strip(), i
+                break
+        if idx is not None and self.data.shift_of(idx) is None:
+            self.states[chat_id] = {"step": "photo_shift", "idx": idx,
+                                    "number": number,
+                                    "time_text": time_text,
+                                    "pending": pending}
+            self.send(chat_id,
+                      "الرقم %d — %s: لم يُضبط شفته بعد. اختر شفته:"
+                      % (number, name),
+                      buttons=[[("شفت واحد", "shift1"),
+                                ("شفتان", "shift2")],
+                               [("✖ إلغاء", "cancel")]])
+            return
+        self.states[chat_id] = {"step": "photo_confirm",
+                                "number": number, "time_text": time_text,
+                                "pending": pending}
+        self.send(chat_id,
+                  "الرقم %d — %s (%s)\nاعتمد دخوله أو خروجه:"
+                  % (number, name,
+                     self.data.shift_label(idx) if idx is not None else ""),
+                  buttons=[[("🟢 اعتماد دخول", "confirm_in"),
+                            ("🔴 اعتماد خروج", "confirm_out")],
+                           [("✖ إلغاء", "cancel")]])
+
+    def handle_callback(self, chat_id, data, callback_id=""):
+        try:
+            self.api("answerCallbackQuery",
+                     {"callback_query_id": callback_id}, timeout=10)
+        except Exception:
+            pass
+        if chat_id not in self.settings.setdefault("supervisors", []):
+            self.send(chat_id, "هذا بوت كشف الأجانب للمشرفين فقط.\n"
+                               "أرسل كود المشرفين للربط.")
+            return
+        if data == "home":
+            self.states.pop(chat_id, None)
+            self.send(chat_id, "أرسل رقم العامل فقط للتحضير، أو اضغط زراً:",
+                      buttons=self.main_buttons())
+        elif data in ("mode:today", "mode:day"):
+            mode = data.split(":", 1)[1]
+            self.states[chat_id] = {"mode": mode}
+            label = "التحضير اليومي" if mode == "today" else "تحضير يوم معين"
+            self.send(chat_id, "%s: أرسل رقم العامل فقط." % label,
+                      buttons=[[("🏠 القائمة الرئيسية", "home")]])
+        elif data == "list":
+            self.handle(chat_id, "قائمة")
+        elif data == "summary":
+            self.handle(chat_id, "ملخص")
+        elif data.startswith("status:"):
+            self.handle(chat_id, str(int(data.split(":", 1)[1]) + 1))
+        elif data == "day:today":
+            self.handle(chat_id, "اليوم", time_text=time_text)
+        elif data.startswith("day:"):
+            self.handle(chat_id, data.split(":", 1)[1])
+
+    def summary_text(self):
+        day = datetime.date.today().day
+        days = period_days(self.data.year, self.data.month)
+        if day not in days:
+            return "اليوم خارج فترة الكشف المفتوحة (%d/%d)." % (
+                self.data.month, self.data.year)
+        counts, missing = {}, []
+        for emp in self.data.employees:
+            if not emp.get("name", "").strip():
+                continue
+            status = emp.get("days", {}).get(str(day), "")
+            if status:
+                counts[status] = counts.get(status, 0) + 1
+            else:
+                missing.append(emp["name"])
+        lines = ["ملخص اليوم %d (%d/%d) — الأجانب:"
+                 % (day, self.data.month, self.data.year)]
+        lines += ["%s: %d" % (s, counts[s]) for s in STATUSES if s in counts]
+        lines.append("لم يُحضَّروا بعد: %d" % len(missing))
+        no_exit = []
+        for i, emp in enumerate(self.data.employees):
+            if not emp.get("name", "").strip():
+                continue
+            punches = emp.get("punches", {}).get(str(day), {})
+            shifts = int(emp.get("shifts", 1) or 1)
+            if punches.get("in1") and not punches.get("out1"):
+                no_exit.append("%d %s بلا خروج" % (emp_number(i),
+                                                    emp["name"]))
+            elif shifts == 2 and punches.get("in2") and not punches.get(
+                    "out2"):
+                no_exit.append("%d %s بلا خروج الشفت الثاني"
+                               % (emp_number(i), emp["name"]))
+        if no_exit:
+            lines.append("حاضرون بلا خروج: %d" % len(no_exit))
+            lines += ["- " + n for n in no_exit[:20]]
+        lines += ["- " + n for n in missing[:20]]
+        return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# الواجهة: شاشة واحدة، الكشف الشهري كاملاً، اضغط الخلية فيُسجل
+# ---------------------------------------------------------------------------
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("كشف تحضير — الإصدار الثاني — الأجانب (المبسط) — نسخة %s" % EDITION2_VERSION)
+        self.geometry("1250x720")
+        self.data = Data()
+        self.bot = Bot(self.data, self.refresh_grid)
+        self.mode = tk.StringVar(value="حاضر")
+        self.search_var = tk.StringVar()
+        self.cells = {}      # (row_idx, day) -> label
+        self.row_frames = []
+        self._build()
+        self._install_copy_paste()
+        self.refresh_grid()
+        # افتح على جهة الرقم والاسم (يمين الكشف) لا على آخر الأيام
+        self.after_idle(lambda: self.canvas.xview_moveto(1.0))
+        self.after(300, self._drain_bot_queue)
+        if self.bot.settings.get("token"):
+            self.bot.start()
+            self.bot_status.set("البوت يعمل")
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self._update_queue = queue.Queue()
+        self.after(2000, self._check_update)
+        self.after(1000, self._drain_update_queue)
+
+    # ---- التحديث التلقائي من GitHub: يفحص version.txt، ينزّل النسخة
+    # الجديدة، يتحقق منها، يستبدل ملف البرنامج وحده (لا يمس البيانات
+    # ولا إعدادات البوت ولا الشفتات) ثم يعيد التشغيل ----
+    def _check_update(self):
+        threading.Thread(target=self._update_worker, daemon=True).start()
+        self.after(5 * 60 * 1000, self._check_update)
+
+    def _update_worker(self):
+        try:
+            def fetch(name):
+                request = urllib.request.Request(
+                    UPDATE_RAW + name,
+                    headers={"User-Agent": "attendance-edition2"})
+                with urllib.request.urlopen(request, timeout=30) as resp:
+                    return resp.read()
+            remote = fetch("version.txt").decode("utf-8").strip()
+            def parts(v):
+                return tuple(int(x) for x in v.split(".") if x.isdigit())
+            if parts(remote) <= parts(EDITION2_VERSION):
+                return
+            code = fetch("attendance_sheet_2.py")
+            text = code.decode("utf-8")
+            if 'EDITION2_VERSION = "%s"' % remote not in text:
+                return
+            compile(text, "attendance_sheet_2.py", "exec")
+            self._update_queue.put((remote, code))
+        except Exception:
+            pass  # لا إنترنت أو لا تحديث: صمت، والفحص القادم بعد 5 دقائق
+
+    def _drain_update_queue(self):
+        try:
+            remote, code = self._update_queue.get_nowait()
+        except queue.Empty:
+            self.after(1000, self._drain_update_queue)
+            return
+        try:
+            self.data.save()
+            target = os.path.abspath(__file__)
+            temp = target + ".new"
+            with open(temp, "wb") as fh:
+                fh.write(code)
+            os.replace(temp, target)
+            self.data.log("تحديث تلقائي من GitHub إلى نسخة %s" % remote)
+            self.bot_status.set("وصل تحديث %s، إعادة التشغيل..." % remote)
+            self.update_idletasks()
+            os.execv(sys.executable, [sys.executable, target])
+        except Exception as exc:
+            self.bot_status.set("تعذر التحديث التلقائي: %s" % exc)
+            self.after(1000, self._drain_update_queue)
+
+    def _build(self):
+        top = tk.Frame(self, bg="#0F766E")
+        top.pack(fill="x")
+        tk.Label(top, text="كشف الأجانب — الإصدار الثاني",
+                 font=("Segoe UI", 16, "bold"), bg="#0F766E", fg="white"
+                 ).pack(side="right", padx=12, pady=8)
+        self.period_label = tk.Label(top, font=("Segoe UI", 13, "bold"),
+                                     bg="#0F766E", fg="#FDE68A")
+        self.period_label.pack(side="right", padx=8)
+        buttons = tk.Frame(self, bg="#0F766E")
+        buttons.pack(fill="x")
+        tk.Button(buttons, text="الشهر السابق", command=lambda: self._shift(-1)
+                   ).pack(side="right", padx=3, pady=4)
+        tk.Button(buttons, text="الشهر التالي", command=lambda: self._shift(1)
+                   ).pack(side="right", padx=3, pady=4)
+        tk.Button(buttons, text="المشرفون", command=self._supervisors_window
+                   ).pack(side="right", padx=3, pady=4)
+        tk.Button(buttons, text="إعدادات البوت", command=self._bot_settings
+                   ).pack(side="right", padx=3, pady=4)
+        tk.Button(buttons, text="تصفية عامل", command=self._settle_dialog
+                   ).pack(side="right", padx=3, pady=4)
+        tk.Button(buttons, text="إزالة من الكشف",
+                  command=self._remove_dialog
+                   ).pack(side="right", padx=3, pady=4)
+        tk.Button(buttons, text="قائمة المزالين",
+                  command=self._removed_window
+                   ).pack(side="right", padx=3, pady=4)
+        tk.Button(buttons, text="خانة التصفية", command=self._settled_window
+                   ).pack(side="right", padx=3, pady=4)
+        tk.Button(buttons, text="إضافة عامل", command=self._add_worker
+                   ).pack(side="right", padx=3, pady=4)
+        tk.Button(buttons, text="تعديل / تحريك عامل", command=self._edit_dialog
+                   ).pack(side="right", padx=3, pady=4)
+        tk.Button(buttons, text="حفظ Excel", command=self._save_excel
+                   ).pack(side="right", padx=3, pady=4)
+        tk.Button(buttons, text="حفظ PDF", command=self._save_pdf
+                   ).pack(side="right", padx=3, pady=4)
+        tk.Button(buttons, text="🔄 تحديث", command=self._refresh_all
+                   ).pack(side="right", padx=3, pady=4)
+        tk.Button(buttons, text="السجل", command=self._log_window
+                   ).pack(side="right", padx=3, pady=4)
+        tk.Button(buttons, text="طباعة", command=self._print_pdf
+                   ).pack(side="right", padx=3, pady=4)
+
+        bar = tk.Frame(self)
+        bar.pack(fill="x", padx=8, pady=6)
+        tk.Label(bar, text="اختر الحالة ثم اضغط خلية العامل:",
+                 font=("Segoe UI", 12, "bold")).pack(side="right", padx=6)
+        for status in STATUSES + ["مسح"]:
+            tk.Radiobutton(bar, text=status, value=status,
+                           variable=self.mode, font=("Segoe UI", 12),
+                           indicatoron=False, padx=12, pady=5,
+                           bg=STATUS_BG.get(status, "#F3F4F6"),
+                           selectcolor="#0F766E"
+                           ).pack(side="right", padx=3)
+        tk.Label(bar, text="بحث:", font=("Segoe UI", 12)).pack(
+            side="left", padx=(10, 2))
+        search = tk.Entry(bar, textvariable=self.search_var, width=22,
+                          font=("Segoe UI", 12))
+        search.pack(side="left")
+        self.search_var.trace_add("write", lambda *_: self.refresh_grid())
+
+        self.summary_label = tk.Label(self, font=("Segoe UI", 12, "bold"),
+                                      fg="#0F766E")
+        self.summary_label.pack(fill="x", padx=10)
+        self.bot_status = tk.StringVar(value="البوت متوقف — ضع التوكن من إعدادات البوت")
+        tk.Label(self, textvariable=self.bot_status,
+                 font=("Segoe UI", 11), fg="#6B7280").pack(fill="x", padx=10)
+
+        outer = tk.Frame(self)
+        outer.pack(fill="both", expand=True, padx=6, pady=4)
+        self.canvas = tk.Canvas(outer, highlightthickness=0, bg="white")
+        self.vbar = ttk.Scrollbar(outer, orient="vertical",
+                                  command=self._yview)
+        hbar = ttk.Scrollbar(outer, orient="horizontal",
+                             command=self.canvas.xview)
+        self.canvas.configure(yscrollcommand=self.vbar.set,
+                              xscrollcommand=hbar.set)
+        self.vbar.pack(side="right", fill="y")
+        hbar.pack(side="bottom", fill="x")
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.canvas.bind("<Button-1>", self._canvas_click)
+        self.canvas.bind("<Configure>", lambda e: self._draw_visible())
+        self.canvas.bind_all("<MouseWheel>", self._wheel)
+
+    def _install_copy_paste(self):
+        """نسخ ولصق وتحديد الكل في كل خانات الكتابة: زر أيمن،
+        وCtrl+C/V/A/X بالمفتاح الفيزيائي حتى مع لوحة عربية."""
+        def menu(event):
+            widget = event.widget
+            popup = tk.Menu(widget, tearoff=0)
+            popup.add_command(label="نسخ",
+                              command=lambda: widget.event_generate("<<Copy>>"))
+            popup.add_command(label="لصق",
+                              command=lambda: widget.event_generate("<<Paste>>"))
+            popup.add_command(label="قص",
+                              command=lambda: widget.event_generate("<<Cut>>"))
+            popup.add_command(label="تحديد الكل",
+                              command=lambda: self._select_all(widget))
+            popup.tk_popup(event.x_root, event.y_root)
+            return "break"
+
+        for cls in ("Entry", "TEntry", "Text", "TCombobox"):
+            self.bind_class(cls, "<Button-3>", menu)
+        self.bind_all("<Control-KeyPress>", self._ctrl_key)
+
+    def _select_all(self, widget):
+        try:
+            widget.select_range(0, "end")
+            widget.icursor("end")
+        except Exception:
+            try:
+                widget.tag_add("sel", "1.0", "end")
+            except Exception:
+                pass
+        widget.focus_set()
+        return "break"
+
+    def _ctrl_key(self, event):
+        # أكواد المفاتيح الفيزيائية في ويندوز: A=65 C=67 V=86 X=88
+        actions = {65: "select", 67: "<<Copy>>", 86: "<<Paste>>",
+                   88: "<<Cut>>"}
+        action = actions.get(getattr(event, "keycode", 0))
+        if action is None:
+            chars = {"a": "select", "c": "<<Copy>>", "v": "<<Paste>>",
+                     "x": "<<Cut>>", "ش": "select", "ؤ": "<<Copy>>",
+                     "ر": "<<Paste>>", "ء": "<<Cut>>"}
+            action = chars.get((event.char or "").lower())
+        if action is None:
+            return None
+        widget = event.widget
+        if action == "select":
+            return self._select_all(widget)
+        widget.event_generate(action)
+        return "break"
+
+    def _shift(self, delta):
+        year, month = self.data.year, self.data.month + delta
+        if month < 1:
+            year, month = year - 1, 12
+        elif month > 12:
+            year, month = year + 1, 1
+        self.data.switch(year, month)
+        self.refresh_grid()
+
+    # أبعاد الشبكة المرسومة: الرقم والاسم يميناً ثم الأيام
+    ROW_H = 30
+    NUM_W = 74
+    NAME_W = 300
+    DAY_W = 40
+
+    def _grid_width(self):
+        return self.NUM_W + self.NAME_W + 31 * self.DAY_W
+
+    def _visible_rows(self):
+        query = normalize(self.search_var.get())
+        return [i for i, e in enumerate(self.data.employees)
+                if not query or query in normalize(e.get("name", ""))]
+
+    def refresh_grid(self):
+        days = period_days(self.data.year, self.data.month)
+        end_month = self.data.month % 12 + 1
+        end_year = self.data.year + (1 if self.data.month == 12 else 0)
+        self.period_label.config(
+            text="كشف حضور شهر ((%d)) — من 26/%d/%d إلى 25/%d/%d"
+            % (self.data.month, self.data.month, self.data.year,
+               end_month, end_year))
+        self._rows = self._visible_rows()
+        height = (len(self._rows) + 1) * self.ROW_H
+        self.canvas.configure(scrollregion=(0, 0, self._grid_width(), height))
+        self._draw_visible()
+        self._summary()
+
+    def _yview(self, *args):
+        self.canvas.yview(*args)
+        self._draw_visible()
+
+    def _wheel(self, event):
+        self.canvas.yview_scroll(int(-event.delta / 120), "units")
+        self._draw_visible()
+
+    def _draw_visible(self):
+        # يُرسم فقط ما يظهر على الشاشة، فالتكبير والتمرير خفيفان
+        if not hasattr(self, "_rows"):
+            return
+        canvas = self.canvas
+        canvas.delete("all")
+        days = period_days(self.data.year, self.data.month)
+        width = self._grid_width()
+        top = canvas.canvasy(0)
+        bottom = canvas.canvasy(canvas.winfo_height())
+        first = max(0, int(top // self.ROW_H) - 1)
+        last = min(len(self._rows), int(bottom // self.ROW_H) + 2)
+        # العنوان
+        headers = [(width - self.NUM_W, width, "الرقم"),
+                   (width - self.NUM_W - self.NAME_W,
+                    width - self.NUM_W, "الاسم")]
+        for pos, day in enumerate(days):
+            x2 = width - self.NUM_W - self.NAME_W - pos * self.DAY_W
+            headers.append((x2 - self.DAY_W, x2, str(day)))
+        for x1, x2, text in headers:
+            canvas.create_rectangle(x1, 0, x2, self.ROW_H,
+                                    fill="black", outline="#555555")
+            canvas.create_text((x1 + x2) / 2, self.ROW_H / 2, text=text,
+                               fill="white",
+                               font=("Segoe UI", 11, "bold"))
+        for r in range(first, last):
+            idx = self._rows[r]
+            emp = self.data.employees[idx]
+            name = emp.get("name", "").strip()
+            y1 = (r + 1) * self.ROW_H
+            y2 = y1 + self.ROW_H
+            band = "#DBEAFE" if (idx + 1) % 2 == 0 else "white"
+            canvas.create_rectangle(width - self.NUM_W, y1, width, y2,
+                                    fill=band, outline="#D1D5DB")
+            canvas.create_text(width - self.NUM_W / 2, (y1 + y2) / 2,
+                               text=str(emp_number(idx)),
+                               font=("Segoe UI", 11, "bold"))
+            nx2 = width - self.NUM_W
+            nx1 = nx2 - self.NAME_W
+            canvas.create_rectangle(nx1, y1, nx2, y2, fill=band,
+                                    outline="#D1D5DB")
+            canvas.create_text(nx2 - 8, (y1 + y2) / 2, anchor="e",
+                               text=name if name else "— فارغ — اضغط للإضافة",
+                               fill="black" if name else "#9CA3AF",
+                               font=("Segoe UI", 11))
+            for pos, day in enumerate(days):
+                x2 = nx1 - pos * self.DAY_W
+                x1 = x2 - self.DAY_W
+                status = emp.get("days", {}).get(str(day), "")
+                punches_cell = emp.get("punches", {}).get(str(day), {})
+                cell_bg = ("#FED7AA" if punches_cell.get("late1")
+                           or punches_cell.get("late2")
+                           else STATUS_BG.get(status, band))
+                canvas.create_rectangle(
+                    x1, y1, x2, y2, outline="#D1D5DB", fill=cell_bg)
+                if status:
+                    punches = emp.get("punches", {}).get(str(day), {})
+                    clock = ""
+                    if punches.get("in1"):
+                        clock = punches["in1"]
+                        if punches.get("out1"):
+                            clock += "←" + punches["out1"]
+                        if punches.get("in2"):
+                            clock += " " + punches["in2"]
+                            if punches.get("out2"):
+                                clock += "←" + punches["out2"]
+                    else:
+                        clock = emp.get("times", {}).get(str(day), "")
+                    canvas.create_text((x1 + x2) / 2,
+                                       (y1 + y2) / 2 - (6 if clock else 0),
+                                       text=SYMBOL.get(status, ""),
+                                       font=("Segoe UI", 11, "bold"))
+                    if clock:
+                        canvas.create_text((x1 + x2) / 2, y2 - 7,
+                                           text=clock,
+                                           font=("Segoe UI", 7),
+                                           fill="#374151")
+
+    def _canvas_click(self, event):
+        x = self.canvas.canvasx(event.x)
+        y = self.canvas.canvasy(event.y)
+        r = int(y // self.ROW_H) - 1
+        if r < 0 or r >= len(getattr(self, "_rows", [])):
+            return
+        idx = self._rows[r]
+        width = self._grid_width()
+        name_x2 = width - self.NUM_W
+        name_x1 = name_x2 - self.NAME_W
+        if name_x1 <= x < name_x2:
+            if self.data.employees[idx].get("name", "").strip():
+                self._edit_dialog(idx)
+            else:
+                self._assign_dialog(idx)
+            return
+        if x >= name_x1:
+            return
+        pos = int((name_x1 - x) // self.DAY_W)
+        days = period_days(self.data.year, self.data.month)
+        if pos < 0 or pos >= len(days):
+            return
+        emp = self.data.employees[idx]
+        if not emp.get("name", "").strip():
+            return
+        day = days[pos]
+        current = emp.get("days", {}).get(str(day), "") or "غير محضّر"
+        clock = emp.get("times", {}).get(str(day), "")
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(
+            label="%d — %s — يوم %d: %s%s"
+            % (emp_number(idx), emp["name"], day, current,
+               " الساعة " + clock if clock else ""),
+            state="disabled")
+        menu.add_separator()
+        for status in STATUSES:
+            menu.add_command(
+                label=("✓ " if status == current else "") + status,
+                command=lambda s=status: self._set_cell(idx, day, s))
+        menu.add_separator()
+        menu.add_command(label="🗑 إلغاء التحضير",
+                         command=lambda: self._set_cell(idx, day, ""))
+        menu.tk_popup(event.x_root, event.y_root)
+
+    def _set_cell(self, idx, day, status):
+        self.data.set_status(
+            self.data.employees[idx], day, status,
+            number=emp_number(idx),
+            time_text=datetime.datetime.now().strftime("%H:%M"))
+        self._draw_visible()
+        self._summary()
+
+    def _summary(self):
+        day = datetime.date.today().day
+        days = period_days(self.data.year, self.data.month)
+        if day not in days:
+            self.summary_label.config(
+                text="الفترة المعروضة ليست فترة اليوم — التحضير فيها متاح بالضغط على الخلايا")
+            return
+        counts, missing = {}, 0
+        total = 0
+        for emp in self.data.employees:
+            if not emp.get("name", "").strip():
+                continue
+            total += 1
+            status = emp.get("days", {}).get(str(day), "")
+            if status:
+                counts[status] = counts.get(status, 0) + 1
+            else:
+                missing += 1
+        parts = ["اليوم %d:" % day]
+        parts += ["%s %d" % (s, counts[s]) for s in STATUSES if s in counts]
+        parts.append("لم يُحضَّروا %d من %d" % (missing, total))
+        self.summary_label.config(text="  •  ".join(parts))
+
+    def _single_window(self, key):
+        windows = getattr(self, "_open_windows", None)
+        if windows is None:
+            windows = self._open_windows = {}
+        win = windows.get(key)
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.lift()
+                    win.focus_set()
+                    return None
+            except Exception:
+                pass
+        win = tk.Toplevel(self)
+        windows[key] = win
+        win.bind("<Destroy>",
+                 lambda e, k=key: self._open_windows.pop(k, None)
+                 if e.widget is win else None)
+        return win
+
+    def _settle_dialog(self):
+        win = self._single_window("settle")
+        if win is None:
+            return
+        win.title("تصفية عامل")
+        win.geometry("420x220")
+        tk.Label(win, text="رقم العامل المراد تصفيته (1001 إلى 1100):",
+                 font=("Segoe UI", 12)).pack(pady=(16, 4))
+        var = tk.StringVar()
+        tk.Entry(win, textvariable=var, width=16,
+                 font=("Segoe UI", 14), justify="center").pack()
+
+        def do_settle():
+            text = var.get().strip()
+            if not text.isdigit():
+                messagebox.showwarning("تصفية", "أدخل رقم العامل.")
+                return
+            idx = int(text) - NUMBER_BASE
+            if not (0 <= idx < len(self.data.employees)):
+                messagebox.showwarning("تصفية", "لا يوجد رقم بهذا الرقم.")
+                return
+            name = self.data.employees[idx].get("name", "").strip()
+            if not name:
+                messagebox.showwarning(
+                    "تصفية", "الرقم %s فارغ أصلاً." % text)
+                return
+            if not messagebox.askyesno(
+                    "تصفية",
+                    "تصفية رقم %s — %s؟\nسينتقل اسمه إلى خانة التصفية، "
+                    "ويبقى رقمه فارغاً لعامل آخر." % (text, name)):
+                return
+            self.data.settle(idx)
+            win.destroy()
+            self.refresh_grid()
+            messagebox.showinfo(
+                "تصفية", "تمت تصفية %s، ورقمه %s صار فارغاً متاحاً."
+                % (name, text))
+
+        tk.Button(win, text="تصفية", font=("Segoe UI", 12, "bold"),
+                  command=do_settle).pack(pady=14)
+
+    def _remove_dialog(self):
+        win = self._single_window("remove")
+        if win is None:
+            return
+        win.title("إزالة من الكشف")
+        win.geometry("420x220")
+        tk.Label(win, text="رقم العامل المراد إزالته (1001 إلى 1100):",
+                 font=("Segoe UI", 12)).pack(pady=(16, 4))
+        var = tk.StringVar()
+        tk.Entry(win, textvariable=var, width=16,
+                 font=("Segoe UI", 14), justify="center").pack()
+
+        def do_remove():
+            text = var.get().strip()
+            if not text.isdigit():
+                messagebox.showwarning("إزالة", "أدخل رقم العامل.")
+                return
+            idx = int(text) - NUMBER_BASE
+            if not (0 <= idx < len(self.data.employees)):
+                messagebox.showwarning("إزالة", "لا يوجد رقم بهذا الرقم.")
+                return
+            name = self.data.employees[idx].get("name", "").strip()
+            if not name:
+                messagebox.showwarning("إزالة", "الرقم %s فارغ أصلاً."
+                                       % text)
+                return
+            if not messagebox.askyesno(
+                    "إزالة من الكشف",
+                    "إزالة رقم %s — %s من الكشف؟\nسينتقل إلى قائمة "
+                    "المزالين حتى ترجعه، ويبقى رقمه فارغاً."
+                    % (text, name)):
+                return
+            self.data.remove_worker(idx)
+            win.destroy()
+            self.refresh_grid()
+            messagebox.showinfo(
+                "إزالة من الكشف",
+                "أُزيل %s إلى قائمة المزالين، ورقمه %s صار فارغاً."
+                % (name, text))
+
+        tk.Button(win, text="إزالة من الكشف",
+                  font=("Segoe UI", 12, "bold"),
+                  command=do_remove).pack(pady=14)
+
+    def _removed_window(self):
+        win = self._single_window("removed")
+        if win is None:
+            return
+        win.title("قائمة المزالين من الكشف")
+        win.geometry("560x460")
+        removed = self.data.removed_list()
+        tk.Label(win, text="العمال المزالون من الكشف: %d" % len(removed),
+                 font=("Segoe UI", 13, "bold")).pack(pady=10)
+        box = tk.Listbox(win, font=("Segoe UI", 12), width=62, height=16)
+        box.pack(padx=12, pady=4, fill="both", expand=True)
+        for record in removed:
+            box.insert("end", "%s — كان رقمه %s — أُزيل %s"
+                       % (record.get("name", ""), record.get("number", ""),
+                          record.get("date", "")))
+
+        def do_restore():
+            selection = box.curselection()
+            if not selection:
+                messagebox.showwarning("إرجاع", "اختر عاملاً من القائمة.")
+                return
+            pos = selection[0]
+            name = removed[pos].get("name", "")
+            number = self.data.restore_worker(pos)
+            if number is None:
+                messagebox.showwarning(
+                    "إرجاع", "لا يوجد رقم فارغ في الكشف لإرجاعه إليه.")
+                return
+            win.destroy()
+            self.refresh_grid()
+            messagebox.showinfo(
+                "إرجاع إلى الكشف",
+                "أُرجع %s إلى الكشف على الرقم %d." % (name, number))
+
+        tk.Button(win, text="↩ إرجاع المختار إلى الكشف",
+                  font=("Segoe UI", 12, "bold"),
+                  command=do_restore).pack(pady=12)
+
+    def _assign_dialog(self, idx):
+        win = self._single_window("assign")
+        if win is None:
+            return
+        win.title("عامل جديد على الرقم %d" % emp_number(idx))
+        win.geometry("420x220")
+        tk.Label(win, text="اسم العامل الجديد للرقم %d:" % emp_number(idx),
+                 font=("Segoe UI", 12)).pack(pady=(16, 4))
+        var = tk.StringVar()
+        tk.Entry(win, textvariable=var, width=36,
+                 font=("Segoe UI", 13)).pack()
+
+        def do_assign():
+            name = var.get().strip()
+            if not name:
+                messagebox.showwarning("عامل جديد", "أدخل اسم العامل.")
+                return
+            self.data.assign(idx, name)
+            win.destroy()
+            self.refresh_grid()
+            self._new_worker_shift(idx, name)
+
+        tk.Button(win, text="إضافة", font=("Segoe UI", 12, "bold"),
+                  command=do_assign).pack(pady=14)
+
+    def _new_worker_shift(self, idx, name):
+        win = tk.Toplevel(self)
+        win.title("شفت العامل الجديد")
+        win.geometry("480x420")
+        tk.Label(win, text="أُضيف عامل جديد: %d — %s\nاختر شفته بنفسك، "
+                           "أو أرسله إلى مشرف ليختاره:"
+                 % (emp_number(idx), name),
+                 font=("Segoe UI", 12, "bold")).pack(pady=12)
+        row = tk.Frame(win)
+        row.pack(pady=6)
+
+        def choose(value):
+            self.data.set_shifts(idx, value)
+            self.bot_status.set("حُفظ شفت %s: %s ✓"
+                                % (name, "شفتان" if value == 2
+                                   else "شفت واحد"))
+            win.destroy()
+
+        tk.Button(row, text="شفت واحد", font=("Segoe UI", 12, "bold"),
+                  command=lambda: choose(1)).pack(side="right", padx=6)
+        tk.Button(row, text="شفتان", font=("Segoe UI", 12, "bold"),
+                  command=lambda: choose(2)).pack(side="right", padx=6)
+        supervisors = self.bot.settings.get("supervisors", [])
+        names = self.bot.settings.get("names", {})
+        tk.Label(win, text="المشرفون المرتبطون بالبوت: %d — اختر واحداً "
+                           "لتصله رسالة اختيار الشفت:" % len(supervisors),
+                 font=("Segoe UI", 12)).pack(pady=(14, 6))
+        if not supervisors:
+            tk.Label(win, text="لا يوجد مشرف مرتبط بالبوت بعد.",
+                     font=("Segoe UI", 11)).pack()
+        for chat_id in supervisors:
+            label = names.get(str(chat_id)) or ("مشرف %s" % chat_id)
+
+            def send_to(chat_id=chat_id, label=label):
+                self.bot.states[chat_id] = {
+                    "step": "assign_shift", "idx": idx,
+                    "number": emp_number(idx), "name": name}
+                self.bot.send(
+                    chat_id,
+                    "عامل جديد: رقم %d — %s\nكم شفت هذا العامل؟ اختر:"
+                    % (emp_number(idx), name),
+                    buttons=[[("شفت واحد", "shift1"),
+                              ("شفتان", "shift2")]])
+                self.bot_status.set(
+                    "أُرسل اختيار شفت %s إلى المشرف %s، وسيُحفظ تلقائياً "
+                    "عند اختياره ✓" % (name, label))
+                win.destroy()
+
+            tk.Button(win, text="إرسال إلى %s" % label,
+                      font=("Segoe UI", 12),
+                      command=send_to).pack(pady=3)
+        tk.Button(win, text="لاحقاً", command=win.destroy).pack(pady=10)
+
+    def _settled_window(self):
+        win = self._single_window("settled")
+        if win is None:
+            return
+        win.title("خانة التصفية")
+        win.geometry("520x420")
+        settled = self.data.settled_list()
+        tk.Label(win, text="العمال المصفّون: %d" % len(settled),
+                 font=("Segoe UI", 13, "bold")).pack(pady=10)
+        box = tk.Listbox(win, font=("Segoe UI", 12), width=58, height=18)
+        box.pack(padx=12, pady=4, fill="both", expand=True)
+        for record in settled:
+            box.insert("end", "%s — كان رقمه %s — صُفّي %s"
+                       % (record.get("name", ""), record.get("number", ""),
+                          record.get("date", "")))
+
+    def _refresh_all(self):
+        self.data.switch(self.data.year, self.data.month)
+        self.refresh_grid()
+        self.bot_status.set("تم تحديث الكشف من ملف البيانات ✓")
+
+    def _add_worker(self):
+        idx = self.data.first_empty()
+        if idx is None:
+            messagebox.showwarning("إضافة عامل",
+                                   "كل الأرقام من 1001 إلى 1100 ممتلئة.")
+            return
+        self._assign_dialog(idx)
+
+    def _edit_dialog(self, idx=None):
+        win = self._single_window("edit")
+        if win is None:
+            return
+        win.title("تعديل / تحريك عامل")
+        win.geometry("460x440")
+        tk.Label(win, text="رقم العامل (1001 إلى 1100):",
+                 font=("Segoe UI", 12)).pack(pady=(14, 2))
+        number_var = tk.StringVar(
+            value=str(emp_number(idx)) if idx is not None else "")
+        tk.Entry(win, textvariable=number_var, width=16,
+                 font=("Segoe UI", 14), justify="center").pack()
+        tk.Label(win, text="الاسم:", font=("Segoe UI", 12)).pack(pady=(12, 2))
+        name_var = tk.StringVar(
+            value=self.data.employees[idx].get("name", "")
+            if idx is not None else "")
+        tk.Entry(win, textvariable=name_var, width=38,
+                 font=("Segoe UI", 13)).pack()
+
+        def current_idx():
+            text = number_var.get().strip()
+            if not text.isdigit():
+                messagebox.showwarning("تعديل", "أدخل رقم العامل.")
+                return None
+            pos = int(text) - NUMBER_BASE
+            if not (0 <= pos < len(self.data.employees)):
+                messagebox.showwarning("تعديل", "لا يوجد رقم بهذا الرقم.")
+                return None
+            return pos
+
+        def load_name(*_):
+            pos = current_idx()
+            if pos is not None:
+                name_var.set(self.data.employees[pos].get("name", ""))
+                shifts_var.set(int(
+                    self.data.employees[pos].get("shifts", 1) or 1))
+
+        tk.Button(win, text="عرض الاسم", command=load_name).pack(pady=6)
+        shifts_var = tk.IntVar(value=int(
+            self.data.employees[idx].get("shifts", 1) or 1)
+            if idx is not None else 1)
+        shift_row = tk.Frame(win)
+        shift_row.pack(pady=4)
+        tk.Label(shift_row, text="الشفتات:",
+                 font=("Segoe UI", 12)).pack(side="right", padx=4)
+        def save_shifts():
+            text = number_var.get().strip()
+            if not text.isdigit():
+                return
+            pos = int(text) - NUMBER_BASE
+            if 0 <= pos < len(self.data.employees) and self.data.employees[
+                    pos].get("name", "").strip():
+                self.data.set_shifts(pos, shifts_var.get())
+                self.data.log("ضبط شفتات رقم %d — %s: %s"
+                              % (emp_number(pos),
+                                 self.data.employees[pos]["name"],
+                                 "شفتان" if shifts_var.get() == 2
+                                 else "شفت واحد"))
+                self.bot_status.set(
+                    "حُفظ %s: %s ✓" % (self.data.employees[pos]["name"],
+                                        "شفتان" if shifts_var.get() == 2
+                                        else "شفت واحد"))
+
+        tk.Radiobutton(shift_row, text="شفت واحد", value=1,
+                       variable=shifts_var, command=save_shifts,
+                       font=("Segoe UI", 12)).pack(side="right", padx=4)
+        tk.Radiobutton(shift_row, text="شفتان", value=2,
+                       variable=shifts_var, command=save_shifts,
+                       font=("Segoe UI", 12)).pack(side="right", padx=4)
+
+        def save_name():
+            pos = current_idx()
+            if pos is None:
+                return
+            if not name_var.get().strip():
+                messagebox.showwarning("تعديل", "الاسم فارغ؛ للتصفية "
+                                       "استخدم زر تصفية عامل.")
+                return
+            self.data.set_shifts(pos, shifts_var.get())
+            self.data.rename(pos, name_var.get())
+            self.refresh_grid()
+            messagebox.showinfo(
+                "تعديل", "تم حفظ الاسم والشفتات: %s."
+                % ("شفتان" if shifts_var.get() == 2 else "شفت واحد"))
+            win.destroy()
+
+        def move(delta):
+            pos = current_idx()
+            if pos is None:
+                return
+            other = pos + delta
+            if not (0 <= other < len(self.data.employees)):
+                messagebox.showwarning("تحريك", "لا يمكن التحريك أكثر.")
+                return
+            self.data.swap(pos, other)
+            number_var.set(str(emp_number(other)))
+            self.refresh_grid()
+
+        tk.Button(win, text="حفظ الاسم", font=("Segoe UI", 12, "bold"),
+                  command=save_name).pack(pady=6)
+        row = tk.Frame(win)
+        row.pack(pady=6)
+        tk.Button(row, text="تحريك لأعلى ▲",
+                  command=lambda: move(-1)).pack(side="right", padx=4)
+        tk.Button(row, text="تحريك لأسفل ▼",
+                  command=lambda: move(1)).pack(side="right", padx=4)
+        def delete_name():
+            pos = current_idx()
+            if pos is None:
+                return
+            name = self.data.employees[pos].get("name", "").strip()
+            if not name:
+                messagebox.showwarning("حذف الاسم", "الخانة فارغة أصلاً.")
+                return
+            if not messagebox.askyesno(
+                    "حذف الاسم",
+                    "حذف اسم رقم %d — %s؟\nسيصير رقمه فارغاً متاحاً "
+                    "لعامل آخر، دون نقله إلى خانة التصفية."
+                    % (emp_number(pos), name)):
+                return
+            self.data.delete_name(pos)
+            self.refresh_grid()
+            messagebox.showinfo("حذف الاسم", "تم حذف الاسم.")
+            win.destroy()
+
+        tk.Button(win, text="🗑 حذف الاسم", fg="#B91C1C",
+                  font=("Segoe UI", 12, "bold"),
+                  command=delete_name).pack(pady=6)
+        tk.Label(win, text="التحريك يبدّل رقم العامل ومكانه مع الخانة "
+                           "المجاورة، وتحضيره ينتقل معه.",
+                 font=("Segoe UI", 11), fg="#6B7280").pack(pady=8)
+
+    def _default_name(self, ext):
+        return "كشف-الأجانب-%d-%02d.%s" % (self.data.year, self.data.month,
+                                            ext)
+
+    def _save_excel(self):
+        path = filedialog.asksaveasfilename(
+            title="حفظ الكشف Excel", defaultextension=".xlsx",
+            initialfile=self._default_name("xlsx"),
+            filetypes=[("Excel", "*.xlsx")])
+        if not path:
+            return
+        try:
+            export_excel(self.data.employees, self.data.year,
+                         self.data.month, path)
+        except Exception as exc:
+            messagebox.showerror("Excel", "لم يُحفظ الملف.\n%s" % exc)
+            return
+        messagebox.showinfo("Excel", "تم حفظ الكشف:\n%s" % path)
+
+    def _pdf_in_background(self, path, then_print=False):
+        # إنتاج PDF في خيط مستقل حتى لا يعلّق البرنامج أثناء التحويل
+        self.bot_status.set("جارٍ تجهيز PDF… البرنامج يعمل، انتظر قليلاً")
+        if not hasattr(self, "_pdf_queue"):
+            self._pdf_queue = queue.Queue()
+
+        def work():
+            try:
+                export_pdf(self.data.employees, self.data.year,
+                           self.data.month, path)
+            except Exception as exc:
+                self._pdf_queue.put(("error", str(exc)))
+                return
+
+            def done():
+                self.bot_status.set("تم تجهيز PDF: %s" % path)
+                if then_print:
+                    try:
+                        os.startfile(path, "print")  # ويندوز
+                    except Exception:
+                        try:
+                            os.startfile(path)
+                        except Exception as exc:
+                            messagebox.showerror(
+                                "طباعة",
+                                "حُفظ PDF ولم تُفتح الطباعة:\n%s\n%s"
+                                % (path, exc))
+                else:
+                    messagebox.showinfo("PDF", "تم حفظ الكشف:\n%s" % path)
+            self._pdf_queue.put(("done", done))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _save_pdf(self):
+        path = filedialog.asksaveasfilename(
+            title="حفظ الكشف PDF", defaultextension=".pdf",
+            initialfile=self._default_name("pdf"),
+            filetypes=[("PDF", "*.pdf")])
+        if path:
+            self._pdf_in_background(path)
+
+    def _print_pdf(self):
+        path = os.path.join(tempfile.gettempdir(),
+                            self._default_name("pdf"))
+        self._pdf_in_background(path, then_print=True)
+
+    def _log_window(self):
+        win = self._single_window("log")
+        if win is None:
+            return
+        win.title("سجل الإصدار الثاني")
+        win.geometry("860x560")
+        entries = list(reversed(self.data.log_list()))
+        tk.Label(win, text="السجل: %d عملية — الأحدث أولاً" % len(entries),
+                 font=("Segoe UI", 13, "bold")).pack(pady=10)
+        search_var = tk.StringVar()
+        tk.Entry(win, textvariable=search_var, width=40,
+                 font=("Segoe UI", 12)).pack(pady=4)
+        box = tk.Listbox(win, font=("Segoe UI", 11), width=110, height=24)
+        box.pack(padx=12, pady=6, fill="both", expand=True)
+
+        def fill(*_):
+            query = normalize(search_var.get())
+            box.delete(0, "end")
+            for entry in entries:
+                line = "%s | %s | %s" % (entry.get("time", ""),
+                                          entry.get("source", ""),
+                                          entry.get("action", ""))
+                if not query or query in normalize(line):
+                    box.insert("end", line)
+
+        search_var.trace_add("write", fill)
+        fill()
+
+    # ---- إعدادات البوت الخاص ----
+    def _supervisors_window(self):
+        win = self._single_window("supervisors")
+        if win is None:
+            return
+        win.title("خانة المشرفين")
+        win.geometry("560x620")
+        supervisors = self.bot.settings.get("supervisors", [])
+        names = self.bot.settings.get("names", {})
+        tk.Label(win, text="المشرفون المرتبطون بالبوت: %d"
+                 % len(supervisors),
+                 font=("Segoe UI", 13, "bold")).pack(pady=10)
+        box = tk.Listbox(win, font=("Segoe UI", 12), width=56, height=16)
+        box.pack(padx=12, pady=4, fill="both", expand=True)
+        for chat_id in supervisors:
+            box.insert("end", "%s — %s"
+                       % (names.get(str(chat_id)) or "مشرف", chat_id))
+        if not supervisors:
+            box.insert("end", "لا يوجد مشرف مرتبط بعد؛ يرتبط المشرف "
+                              "بإرسال كود المشرفين إلى البوت.")
+
+        def remove_selected():
+            selection = box.curselection()
+            if not selection or not supervisors:
+                messagebox.showwarning("المشرفون", "اختر مشرفاً من القائمة.")
+                return
+            chat_id = supervisors[selection[0]]
+            label = names.get(str(chat_id)) or chat_id
+            if not messagebox.askyesno(
+                    "المشرفون", "إلغاء ربط المشرف %s بالبوت؟" % label):
+                return
+            self.bot.settings["supervisors"] = [
+                c for c in supervisors if c != chat_id]
+            self.bot.settings.get("names", {}).pop(str(chat_id), None)
+            self.bot.save_settings()
+            self.data.log("إلغاء ربط مشرف %s" % label)
+            win.destroy()
+            self._supervisors_window()
+
+        pending = self.bot.settings.get("pending_supervisors", [])
+        tk.Label(win, text="طلبات مشرفين بانتظار موافقتك: %d"
+                 % len(pending),
+                 font=("Segoe UI", 12, "bold")).pack(pady=(10, 2))
+        box0 = tk.Listbox(win, font=("Segoe UI", 12), width=64, height=5)
+        box0.pack(padx=12, pady=4, fill="both")
+        for request in pending:
+            box0.insert("end", "%s — طلب الربط %s"
+                        % (request.get("name", "مشرف"),
+                           request.get("date", "")))
+        if not pending:
+            box0.insert("end", "لا توجد طلبات بانتظار الموافقة.")
+        row = tk.Frame(win)
+        row.pack(pady=6)
+
+        def decide(approve):
+            selection = box0.curselection()
+            if not selection or not pending:
+                messagebox.showwarning("المشرفون", "اختر طلباً من القائمة.")
+                return
+            request = pending.pop(selection[0])
+            chat_id = request.get("chat_id")
+            self.bot.settings["pending_supervisors"] = pending
+            if approve:
+                self.bot.settings.setdefault(
+                    "supervisors", []).append(chat_id)
+                self.bot.settings.setdefault(
+                    "names", {})[str(chat_id)] = request.get("name", "مشرف")
+                self.bot.save_settings()
+                self.bot.send(
+                    chat_id,
+                    "وافق المدير على ربطك مشرفاً على كشف الأجانب "
+                    "(الإصدار الثاني).\nأرسل رقم العامل فقط للتحضير، "
+                    "أو اضغط زراً:", buttons=self.bot.main_buttons())
+                self.data.log("موافقة المدير على مشرف %s"
+                              % request.get("name", "مشرف"))
+            else:
+                self.bot.save_settings()
+                self.bot.send(chat_id, "رفض المدير طلب ربطك مشرفاً.")
+                self.data.log("رفض المدير مشرف %s"
+                              % request.get("name", "مشرف"))
+            win.destroy()
+            self._supervisors_window()
+
+        tk.Button(row, text="✅ موافقة", font=("Segoe UI", 12, "bold"),
+                  command=lambda: decide(True)).pack(side="right", padx=6)
+        tk.Button(row, text="❌ رفض", font=("Segoe UI", 12, "bold"),
+                  command=lambda: decide(False)).pack(side="right", padx=6)
+        tk.Label(win, text="آخر ما اعتمده المشرفون:",
+                 font=("Segoe UI", 12, "bold")).pack(pady=(8, 2))
+        approved = [e for e in self.data.log_list()
+                    if str(e.get("source", "")).startswith("البوت")]
+        box2 = tk.Listbox(win, font=("Segoe UI", 11), width=64, height=10)
+        box2.pack(padx=12, pady=4, fill="both", expand=True)
+        for entry in reversed(approved[-50:]):
+            box2.insert("end", "%s — %s — %s"
+                        % (entry.get("time", ""), entry.get("source", ""),
+                           entry.get("action", "")))
+        if not approved:
+            box2.insert("end", "لا يوجد اعتماد من المشرفين بعد.")
+        tk.Button(win, text="إلغاء ربط المشرف المختار",
+                  font=("Segoe UI", 12, "bold"),
+                  command=remove_selected).pack(pady=12)
+
+    def _bot_settings(self):
+        win = self._single_window("bot")
+        if win is None:
+            return
+        win.title("بوت الإصدار الثاني — الأجانب")
+        win.geometry("520x330")
+        tk.Label(win, text="توكن البوت الجديد (من BotFather):",
+                 font=("Segoe UI", 12)).pack(anchor="e", padx=12, pady=(14, 2))
+        token_var = tk.StringVar(value=self.bot.settings.get("token", ""))
+        tk.Entry(win, textvariable=token_var, show="•", width=58
+                 ).pack(padx=12)
+        tk.Label(win, text="كود المشرفين (يرسله المشرف للبوت للربط):",
+                 font=("Segoe UI", 12)).pack(anchor="e", padx=12, pady=(14, 2))
+        code_var = tk.StringVar(value=self.bot.settings.get("code", ""))
+        tk.Entry(win, textvariable=code_var, width=30).pack(padx=12)
+        count = len(self.bot.settings.get("supervisors", []))
+        tk.Label(win, text="المشرفون المربوطون الآن: %d" % count,
+                 font=("Segoe UI", 12)).pack(pady=10)
+
+        def save_and_start():
+            self.bot.settings["token"] = token_var.get().strip()
+            self.bot.settings["code"] = code_var.get().strip()
+            self.bot.save_settings()
+            if self.bot.settings["token"]:
+                try:
+                    me = self.bot.api("getMe", timeout=15)
+                    username = me.get("result", {}).get("username", "")
+                except Exception as exc:
+                    messagebox.showerror(
+                        "البوت", "لم يتصل البوت، تأكد من التوكن.\n%s" % exc)
+                    return
+                self.bot.start()
+                self.bot_status.set("البوت يعمل: @%s" % username)
+                messagebox.showinfo(
+                    "البوت", "البوت يعمل: @%s\nالمشرف يفتحه ويرسل الكود للربط."
+                    % username)
+            win.destroy()
+
+        def unlink_all():
+            self.bot.settings["supervisors"] = []
+            self.bot.settings["names"] = {}
+            self.bot.save_settings()
+            messagebox.showinfo("البوت", "فُصل كل المشرفين.")
+            win.destroy()
+
+        tk.Button(win, text="حفظ وتشغيل البوت", font=("Segoe UI", 12, "bold"),
+                  command=save_and_start).pack(pady=8)
+        tk.Button(win, text="فصل كل المشرفين", command=unlink_all).pack()
+
+    def _drain_bot_queue(self):
+        try:
+            while True:
+                item = self.bot.queue.get_nowait()
+                if item and item[0] == "photo":
+                    self.bot.handle_photo(item[1], item[2], item[3])
+                elif item and item[0] == "cb":
+                    self.bot.handle_callback(item[1], item[2], item[3])
+                else:
+                    chat_id, text, name = item[:3]
+                    self.bot.handle(chat_id, text, name,
+                                    time_text=item[3] if len(item) > 3
+                                    else "")
+        except queue.Empty:
+            pass
+        pdf_queue = getattr(self, "_pdf_queue", None)
+        if pdf_queue is not None:
+            try:
+                while True:
+                    kind, payload = pdf_queue.get_nowait()
+                    if kind == "done":
+                        payload()
+                    else:
+                        self.bot_status.set("تعذر تجهيز PDF")
+                        messagebox.showerror(
+                            "PDF", "لم يُجهز ملف PDF.\n%s" % payload)
+            except queue.Empty:
+                pass
+        self.after(300, self._drain_bot_queue)
+
+
+def main():
+    try:
+        App().mainloop()
+    except Exception:
+        try:
+            import traceback
+            with open(os.path.join(script_dir(), "kashf2_error.log"), "a",
+                      encoding="utf-8") as f:
+                f.write("\n--- %s ---\n" % datetime.datetime.now().isoformat())
+                traceback.print_exc(file=f)
+        except Exception:
+            pass
+        raise
+
+
+if __name__ == "__main__":
+    main()
