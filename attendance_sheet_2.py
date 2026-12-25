@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.43"
+EDITION2_VERSION = "2.44"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE"]
 
@@ -1231,41 +1231,48 @@ class Bot:
                           "انتهى التحضير الجماعي ليوم %d: حُضّر %d عاملاً ✓"
                           % (day, count), buttons=self.main_buttons())
                 return
-            if text.isdigit():
-                number = int(text)
-                for i, emp in enumerate(self.data.employees):
-                    if emp_number(i) == number and emp.get(
-                            "name", "").strip():
-                        existing = emp.get("days", {}).get(
-                            str(state["day"]), "")
-                        if existing:
-                            self.send(
-                                chat_id,
-                                "⚠️ %d — %s محضّر من قبل يوم %d: %s، "
-                                "ولن يتكرر تحضيره. أرسل الرقم التالي "
-                                "أو «✔ انتهاء»."
-                                % (number, emp["name"], state["day"],
-                                   existing),
-                                buttons=[[("✔ انتهاء", "finish")]])
-                            return
-                        supervisor = self.settings.get("names", {}).get(
-                            str(chat_id), "مشرف")
-                        self.data.set_status(
-                            emp, state["day"], "حاضر",
-                            source="البوت — %s" % supervisor,
-                            number=number, time_text=time_text)
-                        state["count"] = state.get("count", 0) + 1
-                        self.on_change()
-                        self.send(chat_id,
-                                  "✓ %d — %s حاضر الساعة %s (المجموع %d). "
-                                  "أرسل الرقم التالي أو «✔ انتهاء»."
-                                  % (number, emp["name"], time_text,
-                                     state["count"]),
-                                  buttons=[[("✔ انتهاء", "finish")]])
-                        return
-                self.send(chat_id,
-                          "لا يوجد عامل برقم %d. أرسل رقماً آخر أو "
-                          "«✔ انتهاء»." % number,
+            numbers = [int(n) for n in re.findall(r"\d{4}", text)]
+            if numbers:
+                done, skipped, missing = [], [], []
+                for number in numbers:
+                    found = False
+                    for i, emp in enumerate(self.data.employees):
+                        if emp_number(i) == number and emp.get(
+                                "name", "").strip():
+                            found = True
+                            existing = emp.get("days", {}).get(
+                                str(state["day"]), "")
+                            if existing:
+                                skipped.append("%d %s (%s)"
+                                               % (number, emp["name"],
+                                                  existing))
+                            else:
+                                supervisor = self.settings.get(
+                                    "names", {}).get(str(chat_id), "مشرف")
+                                self.data.set_status(
+                                    emp, state["day"], "حاضر",
+                                    source="البوت — %s" % supervisor,
+                                    number=number, time_text=time_text)
+                                state["count"] = state.get("count", 0) + 1
+                                done.append("%d %s" % (number,
+                                                       emp["name"]))
+                            break
+                    if not found:
+                        missing.append(str(number))
+                self.on_change()
+                lines = []
+                if done:
+                    lines.append("✓ حُضّر حاضراً الساعة %s:\n%s"
+                                 % (time_text, "\n".join(done)))
+                if skipped:
+                    lines.append("⚠️ محضّر من قبل ولن يتكرر:\n%s"
+                                 % "\n".join(skipped))
+                if missing:
+                    lines.append("لا يوجد عامل برقم: %s"
+                                 % "، ".join(missing))
+                lines.append("المجموع %d. أرسل أرقاماً أخرى أو "
+                             "«✔ انتهاء»." % state.get("count", 0))
+                self.send(chat_id, "\n".join(lines),
                           buttons=[[("✔ انتهاء", "finish")]])
                 return
             self.send(chat_id, "أرسل رقم العامل فقط، أو «✔ انتهاء».",
