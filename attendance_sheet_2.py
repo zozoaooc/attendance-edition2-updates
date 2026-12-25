@@ -41,7 +41,7 @@ STATUSES = ["حاضر", "غائب", "نصف دوام", "تأخير", "سكليف
 SYMBOL = {"حاضر": "✓", "غائب": "×", "نصف دوام": "½", "تأخير": "ت",
           "سكليف": "س/ك", "إجازة أسبوعية": "ا/ف", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.22"
+EDITION2_VERSION = "2.23"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE"]
 
@@ -491,15 +491,22 @@ class Data:
                 "times", {}).get(str(day)):
             punches["in1"] = emp["times"][str(day)]
         if kind == "in":
-            slot = ("in1" if not punches.get("in1") else
-                    "in2" if shifts == 2 and punches.get("out1")
-                    and not punches.get("in2") else None)
+            friday = self.expected_start(shifts, "in1", day) == "14:00"
+            if (shifts == 2 and not friday and not punches.get("in1")
+                    and not punches.get("in2")
+                    and int(time_text[:2]) >= 13):
+                # جاء في الشفت الثاني فقط وفوّت الأول: دخوله للثاني
+                slot = "in2"
+            else:
+                slot = ("in1" if not punches.get("in1") else
+                        "in2" if shifts == 2 and punches.get("out1")
+                        and not punches.get("in2") else None)
             label = "دخول"
         else:
-            slot = ("out1" if punches.get("in1")
-                    and not punches.get("out1") else
-                    "out2" if shifts == 2 and punches.get("in2")
-                    and not punches.get("out2") else None)
+            slot = ("out2" if shifts == 2 and punches.get("in2")
+                    and not punches.get("out2") else
+                    "out1" if punches.get("in1")
+                    and not punches.get("out1") else None)
             label = "خروج"
         if slot is None:
             # خروج بعد منتصف الليل: دوامه انتهى 12 ودخل اليوم الجديد،
@@ -527,7 +534,8 @@ class Data:
         # وشفتان يكتمل بخروج الشفت الثاني، وقبلها نصف دوام.
         # والجمعة فترة واحدة للكل فيكتمل بالخروج الأول.
         friday = self.expected_start(shifts, "in1", day) == "14:00"
-        complete = (punches.get("out2") if shifts == 2 and not friday
+        complete = (punches.get("out1") and punches.get("out2")
+                    if shifts == 2 and not friday
                     else punches.get("out1"))
         emp.setdefault("days", {})[str(day)] = (
             "حاضر" if complete else "نصف دوام")
