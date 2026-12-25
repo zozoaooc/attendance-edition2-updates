@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.39"
+EDITION2_VERSION = "2.40"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE"]
 
@@ -2727,26 +2727,87 @@ class App(tk.Tk):
         win = self._single_window("log")
         if win is None:
             return
-        win.title("سجل الإصدار الثاني")
-        win.geometry("860x560")
+        win.title("سجل الإصدار الثاني — تفاصيل العرض")
+        win.geometry("1080x620")
         entries = list(reversed(self.data.log_list()))
         tk.Label(win, text="السجل: %d عملية — الأحدث أولاً" % len(entries),
-                 font=("Segoe UI", 13, "bold")).pack(pady=10)
+                 font=("Segoe UI", 13, "bold")).pack(pady=8)
         search_var = tk.StringVar()
-        tk.Entry(win, textvariable=search_var, width=40,
+        tk.Entry(win, textvariable=search_var, width=44,
                  font=("Segoe UI", 12)).pack(pady=4)
-        box = tk.Listbox(win, font=("Segoe UI", 11), width=110, height=24)
-        box.pack(padx=12, pady=6, fill="both", expand=True)
+        filter_var = tk.StringVar(value="الكل")
+        filters = tk.Frame(win)
+        filters.pack(pady=4)
+        for name in ("الكل", "تحضير", "دخول وخروج", "تأخير", "مشرفون",
+                     "شفتات", "تصفية وإزالة"):
+            tk.Radiobutton(filters, text=name, value=name,
+                           variable=filter_var,
+                           command=lambda: fill(),
+                           font=("Segoe UI", 11)).pack(side="right", padx=6)
+        columns = ("time", "worker", "day", "event", "clock", "late",
+                   "supervisor")
+        tree = ttk.Treeview(win, columns=columns, show="headings",
+                            height=24)
+        headings = {"time": "توقيت العملية", "worker": "العامل",
+                    "day": "اليوم", "event": "التحضير / الحدث",
+                    "clock": "وقت الدخول والخروج", "late": "التأخير",
+                    "supervisor": "المشرف / المصدر"}
+        widths = {"time": 150, "worker": 230, "day": 80, "event": 260,
+                  "clock": 170, "late": 110, "supervisor": 170}
+        for col in reversed(columns):
+            tree.heading(col, text=headings[col])
+            tree.column(col, width=widths[col], anchor="center")
+        tree.pack(padx=12, pady=6, fill="both", expand=True)
+        tree.tag_configure("late", background="#FED7AA")
+        tree.tag_configure("entry", background="#BBF7D0")
+        tree.tag_configure("exit", background="#BFDBFE")
+
+        def category(action):
+            if "متأخر" in action or "تأخر" in action:
+                return "تأخير"
+            if "دخول" in action or "خروج" in action:
+                return "دخول وخروج"
+            if "مشرف" in action:
+                return "مشرفون"
+            if "شفت" in action:
+                return "شفتات"
+            if "تصفية" in action or "إزالة" in action or "حذف" in action:
+                return "تصفية وإزالة"
+            return "تحضير"
 
         def fill(*_):
             query = normalize(search_var.get())
-            box.delete(0, "end")
+            wanted = filter_var.get()
+            for row in tree.get_children():
+                tree.delete(row)
             for entry in entries:
-                line = "%s | %s | %s" % (entry.get("time", ""),
-                                          entry.get("source", ""),
-                                          entry.get("action", ""))
-                if not query or query in normalize(line):
-                    box.insert("end", line)
+                action = entry.get("action", "")
+                source = entry.get("source", "")
+                line = "%s %s %s" % (entry.get("time", ""), source, action)
+                if query and query not in normalize(line):
+                    continue
+                if wanted != "الكل" and category(action) != wanted:
+                    continue
+                worker = ""
+                match = re.search(r"رقم (\d+) — ([^:،]+)", action)
+                if match:
+                    worker = "%s — %s" % (match.group(1),
+                                          match.group(2).strip())
+                day_match = re.search(r"يوم (\d+)", action)
+                clock_match = re.search(
+                    r"الساعة (\d{1,2}:\d{2})", action)
+                late_match = re.search(r"(\d+) دقيقة", action)
+                tag = ("late" if late_match else
+                       "entry" if "دخول" in action else
+                       "exit" if "خروج" in action else "")
+                tree.insert("", "end", tags=(tag,), values=(
+                    entry.get("time", ""), worker or "—",
+                    day_match.group(1) if day_match else "—",
+                    action,
+                    clock_match.group(1) if clock_match else "—",
+                    (late_match.group(1) + " دقيقة")
+                    if late_match else "—",
+                    source or "البرنامج"))
 
         search_var.trace_add("write", fill)
         fill()
