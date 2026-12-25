@@ -41,7 +41,7 @@ STATUSES = ["حاضر", "غائب", "نصف دوام", "تأخير", "سكليف
 SYMBOL = {"حاضر": "✓", "غائب": "×", "نصف دوام": "½", "تأخير": "ت",
           "سكليف": "س/ك", "إجازة أسبوعية": "ا/ف", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.19"
+EDITION2_VERSION = "2.20"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE"]
 
@@ -595,7 +595,7 @@ def export_excel(employees, year, month, path):
     ws.column_dimensions["A"].width = 10
     ws.column_dimensions["B"].width = 36
     for col in range(3, last_col + 1):
-        ws.column_dimensions[get_column_letter(col)].width = 5
+        ws.column_dimensions[get_column_letter(col)].width = 11
     row = 3
     for idx, emp in enumerate(employees):
         name = emp.get("name", "").strip()
@@ -631,7 +631,7 @@ def export_excel(employees, year, month, path):
                 horizontal="right" if col == 2 else "center",
                 vertical="center")
             cell.border = border
-        ws.row_dimensions[row].height = 23.25
+        ws.row_dimensions[row].height = 36
         row += 1
     ws.page_setup.orientation = "landscape"
     ws.page_setup.paperSize = ws.PAPERSIZE_A4
@@ -1748,10 +1748,10 @@ class App(tk.Tk):
         self.refresh_grid()
 
     # أبعاد الشبكة المرسومة: الرقم والاسم يميناً ثم الأيام
-    ROW_H = 30
+    ROW_H = 46
     NUM_W = 74
     NAME_W = 300
-    DAY_W = 40
+    DAY_W = 66
 
     def _grid_width(self):
         return self.NUM_W + self.NAME_W + 31 * self.DAY_W
@@ -1855,18 +1855,19 @@ class App(tk.Tk):
                         clock = emp.get("times", {}).get(str(day), "")
                     late_min = (punches.get("late1_min", 0)
                                 + punches.get("late2_min", 0))
-                    if late_min:
-                        clock = (clock + " " if clock else "") + (
-                            "تأخر %dد" % late_min)
-                    canvas.create_text((x1 + x2) / 2,
-                                       (y1 + y2) / 2 - (6 if clock else 0),
+                    canvas.create_text((x1 + x2) / 2, y1 + 11,
                                        text=SYMBOL.get(status, ""),
-                                       font=("Segoe UI", 11, "bold"))
+                                       font=("Segoe UI", 12, "bold"))
                     if clock:
-                        canvas.create_text((x1 + x2) / 2, y2 - 7,
+                        canvas.create_text((x1 + x2) / 2, y1 + 26,
                                            text=clock,
-                                           font=("Segoe UI", 7),
+                                           font=("Segoe UI", 8),
                                            fill="#374151")
+                    if late_min:
+                        canvas.create_text(
+                            (x1 + x2) / 2, y1 + 39,
+                            text="تأخر %d دقيقة" % late_min,
+                            font=("Segoe UI", 8, "bold"), fill="#B45309")
 
     def _canvas_click(self, event):
         x = self.canvas.canvasx(event.x)
