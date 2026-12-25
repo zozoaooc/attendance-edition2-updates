@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.25"
+EDITION2_VERSION = "2.26"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE"]
 
@@ -56,8 +56,10 @@ def supervisor_color(source):
                               % len(SUPERVISOR_COLORS)]
 
 
-UPDATE_RAW = ("https://raw.githubusercontent.com/zozoaooc/"
-              "attendance-edition2-updates/main/")
+UPDATE_SOURCES = [
+    "https://cdn.statically.io/gh/zozoaooc/attendance-edition2-updates/main/",
+    "https://raw.githubusercontent.com/zozoaooc/attendance-edition2-updates/main/",
+]
 NUMBER_BASE = 1001
 
 
@@ -1553,14 +1555,21 @@ class App(tk.Tk):
     def _update_worker(self):
         try:
             def fetch(name):
-                request = urllib.request.Request(
-                    UPDATE_RAW + name + "?t=%d" % int(
-                        datetime.datetime.now().timestamp()),
-                    headers={"User-Agent": "attendance-edition2",
-                             "Cache-Control": "no-cache",
-                             "Pragma": "no-cache"})
-                with urllib.request.urlopen(request, timeout=30) as resp:
-                    return resp.read()
+                last = None
+                for base in UPDATE_SOURCES:
+                    try:
+                        request = urllib.request.Request(
+                            base + name + "?t=%d" % int(
+                                datetime.datetime.now().timestamp()),
+                            headers={"User-Agent": "attendance-edition2",
+                                     "Cache-Control": "no-cache",
+                                     "Pragma": "no-cache"})
+                        with urllib.request.urlopen(
+                                request, timeout=30) as resp:
+                            return resp.read()
+                    except Exception as exc:
+                        last = exc
+                raise last
             remote = fetch("version.txt").decode("utf-8").strip()
             def parts(v):
                 return tuple(int(x) for x in v.split(".") if x.isdigit())
