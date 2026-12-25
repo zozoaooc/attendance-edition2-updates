@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.38"
+EDITION2_VERSION = "2.39"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE"]
 
@@ -820,7 +820,8 @@ class Bot:
                  ("📊 ملخص اليوم", "summary")],
                 [("📝 تحضير جماعي ليوم", "bulk"),
                  ("✏️ تعديل تحضير عامل", "edit")],
-                [("🔄 تحديث", "refresh")]]
+                [("🔁 تغيير شفت عامل", "change_shift"),
+                 ("🔄 تحديث", "refresh")]]
 
     def status_buttons(self, edit=False):
         rows = []
@@ -906,6 +907,7 @@ class Bot:
                 "🔄 تحديث": "تحديث",
                 "📝 تحضير جماعي ليوم": "جماعي",
                 "✏️ تعديل تحضير عامل": "تعديل",
+                "🔁 تغيير شفت عامل": "تغيير الشفت",
                 "🟢 دخول": "دخول", "🔴 خروج": "خروج",
                 "🟢 اعتماد دخول": "اعتماد دخول",
                 "🔴 اعتماد خروج": "اعتماد خروج",
@@ -1047,6 +1049,59 @@ class Bot:
             self.send(chat_id, "اكتب رقم العامل أو صوّر كرته، أو "
                                "«✔ انتهاء».",
                       buttons=[[("✔ انتهاء", "finish")]])
+            return
+        if text == "تغيير الشفت":
+            self.states[chat_id] = {"step": "change_shift_number"}
+            self.send(chat_id,
+                      "تغيير شفت عامل: أرسل رقم العامل.",
+                      buttons=[[("🏠 القائمة الرئيسية", "home")]])
+            return
+        if state and state.get("step") == "change_shift_number":
+            if text.isdigit():
+                number = int(text)
+                for i, emp in enumerate(self.data.employees):
+                    if emp_number(i) == number and emp.get(
+                            "name", "").strip():
+                        self.states[chat_id] = {
+                            "step": "change_shift_pick", "idx": i,
+                            "number": number, "name": emp["name"]}
+                        self.send(
+                            chat_id,
+                            "%d — %s\nشفته الحالي: %s\nاختر شفته الجديد:"
+                            % (number, emp["name"],
+                               self.data.shift_label(i)),
+                            buttons=[[("شفت واحد", "shift1"),
+                                      ("شفتان", "shift2")],
+                                     [("✖ إلغاء", "cancel")]])
+                        return
+            self.send(chat_id, "لا يوجد عامل بهذا الرقم. أرسل رقماً صحيحاً.",
+                      buttons=[[("🏠 القائمة الرئيسية", "home")]])
+            return
+        if state and state.get("step") == "change_shift_pick":
+            if "إلغاء" in text:
+                self.states.pop(chat_id, None)
+                self.send(chat_id, "أُلغي تغيير الشفت.",
+                          buttons=self.main_buttons())
+                return
+            if text in ("شفت واحد", "شفتان"):
+                value = 2 if text == "شفتان" else 1
+                self.data.set_shifts(state["idx"], value)
+                supervisor = self.settings.get("names", {}).get(
+                    str(chat_id), "مشرف")
+                self.data.log("تغيير شفت رقم %d — %s إلى %s"
+                              % (state["number"], state["name"], text),
+                              source="البوت — %s" % supervisor)
+                self.states.pop(chat_id, None)
+                self.on_change()
+                self.send(chat_id,
+                          "حُفظ: رقم %d — %s صار %s ✓"
+                          % (state["number"], state["name"], text),
+                          buttons=self.main_buttons())
+                return
+            self.send(chat_id, "اختر شفت العامل الجديد:",
+                      buttons=[[("شفت واحد", "shift1"),
+                                ("شفتان", "shift2")],
+                               [("✖ إلغاء", "cancel")]])
             return
         if text == "تعديل":
             self.states[chat_id] = {"step": "edit_number"}
