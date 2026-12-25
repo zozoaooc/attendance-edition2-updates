@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.34"
+EDITION2_VERSION = "2.35"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE"]
 
@@ -2371,8 +2371,6 @@ class App(tk.Tk):
     def _manual_update(self):
         self._update_manual = True
         self.bot_status.set("جارٍ فحص التحديث من GitHub...")
-        messagebox.showinfo("فحص التحديث",
-                            "جارٍ فحص التحديث من GitHub...")
         threading.Thread(target=self._update_worker, daemon=True).start()
 
     def _compact_workers(self):
