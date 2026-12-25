@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.46"
+EDITION2_VERSION = "2.47"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
                      "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
@@ -833,7 +833,9 @@ class Bot:
                  ("📊 ملخص اليوم", "summary")],
                 [("📝 تحضير جماعي ليوم", "bulk"),
                  ("✏️ تعديل تحضير عامل", "edit")],
-                [("🔁 تغيير شفت عامل", "change_shift"),
+                [("🔴 خروج جماعي لليوم", "bulk_exit"),
+                 ("🔁 تغيير شفت عامل", "change_shift")],
+                [
                  ("🔄 تحديث", "refresh")]]
 
     def status_buttons(self, edit=False):
@@ -923,6 +925,7 @@ class Bot:
                 "📝 تحضير جماعي ليوم": "جماعي",
                 "✏️ تعديل تحضير عامل": "تعديل",
                 "🔁 تغيير شفت عامل": "تغيير الشفت",
+                "🔴 خروج جماعي لليوم": "خروج جماعي",
                 "🟢 دخول": "دخول", "🔴 خروج": "خروج",
                 "🟢 اعتماد دخول": "اعتماد دخول",
                 "🔴 اعتماد خروج": "اعتماد خروج",
@@ -1068,6 +1071,62 @@ class Bot:
                 return
             self.send(chat_id, "اكتب رقم العامل أو صوّر كرته، أو "
                                "«✔ انتهاء».",
+                      buttons=[[("✔ انتهاء", "finish")]])
+            return
+        if text == "خروج جماعي":
+            self.states[chat_id] = {"step": "bulk_exit", "count": 0}
+            self.send(chat_id,
+                      "خروج جماعي لليوم: أرسل أرقام العمال، رقماً أو "
+                      "أرقاماً كثيرة في رسالة واحدة، ثم «✔ انتهاء».",
+                      buttons=[[("✔ انتهاء", "finish")]])
+            return
+        if state and state.get("step") == "bulk_exit":
+            if text == "انتهاء":
+                count = state.get("count", 0)
+                self.states.pop(chat_id, None)
+                self.send(chat_id,
+                          "انتهى الخروج الجماعي لليوم: خرج %d عاملاً ✓"
+                          % count, buttons=self.main_buttons())
+                return
+            numbers = [int(n) for n in re.findall(r"\d{4}", text)]
+            if numbers:
+                done, skipped = [], []
+                supervisor = self.settings.get("names", {}).get(
+                    str(chat_id), "مشرف")
+                day = datetime.date.today().day
+                for number in numbers:
+                    found = False
+                    for i, emp in enumerate(self.data.employees):
+                        if emp_number(i) == number and emp.get(
+                                "name", "").strip():
+                            found = True
+                            label = self.data.punch(
+                                i, "out", day, time_text,
+                                source="البوت — %s" % supervisor)
+                            if label is None:
+                                skipped.append(
+                                    "%d %s (لا خروج متاح: مسجل من قبل "
+                                    "أو بلا دخول)" % (number, emp["name"]))
+                            else:
+                                state["count"] = state.get("count", 0) + 1
+                                done.append("%d %s %s"
+                                            % (number, emp["name"], label))
+                            break
+                    if not found:
+                        skipped.append("%d (لا يوجد عامل)" % number)
+                self.on_change()
+                lines = []
+                if done:
+                    lines.append("🔴 خرج الساعة %s:\n%s"
+                                 % (time_text, "\n".join(done)))
+                if skipped:
+                    lines.append("⚠️ لم يُسجل:\n%s" % "\n".join(skipped))
+                lines.append("المجموع %d. أرسل أرقاماً أخرى أو "
+                             "«✔ انتهاء»." % state.get("count", 0))
+                self.send(chat_id, "\n".join(lines),
+                          buttons=[[("✔ انتهاء", "finish")]])
+                return
+            self.send(chat_id, "أرسل أرقام العمال، أو «✔ انتهاء».",
                       buttons=[[("✔ انتهاء", "finish")]])
             return
         if text == "تغيير الشفت":
