@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.32"
+EDITION2_VERSION = "2.33"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE"]
 
@@ -1566,7 +1566,7 @@ class App(tk.Tk):
                 headers={"User-Agent": "attendance-edition2",
                          "Cache-Control": "no-cache",
                          "Pragma": "no-cache"})
-            with urllib.request.urlopen(request, timeout=20) as resp:
+            with urllib.request.urlopen(request, timeout=8) as resp:
                 return resp.read()
 
         best = None
@@ -1610,12 +1610,18 @@ class App(tk.Tk):
                 self.bot_status.set(
                     "نسختك %s، وأحدث نسخة على GitHub %s ✓"
                     % (EDITION2_VERSION, code))
+                messagebox.showinfo(
+                    "فحص التحديث",
+                    "نسختك %s\nأحدث نسخة على GitHub %s"
+                    % (EDITION2_VERSION, code))
                 self._update_manual = False
             self.after(1000, self._drain_update_queue)
             return
         if remote == "error":
             if getattr(self, "_update_manual", False):
                 self.bot_status.set("تعذر فحص التحديث: %s" % code)
+                messagebox.showwarning(
+                    "فحص التحديث", "تعذر فحص التحديث:\n%s" % code)
                 self._update_manual = False
             self.after(1000, self._drain_update_queue)
             return
@@ -2363,6 +2369,8 @@ class App(tk.Tk):
     def _manual_update(self):
         self._update_manual = True
         self.bot_status.set("جارٍ فحص التحديث من GitHub...")
+        messagebox.showinfo("فحص التحديث",
+                            "جارٍ فحص التحديث من GitHub...")
         threading.Thread(target=self._update_worker, daemon=True).start()
 
     def _compact_workers(self):
