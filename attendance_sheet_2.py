@@ -41,7 +41,7 @@ STATUSES = ["حاضر", "غائب", "نصف دوام", "تأخير", "سكليف
 SYMBOL = {"حاضر": "✓", "غائب": "×", "نصف دوام": "½", "تأخير": "ت",
           "سكليف": "س/ك", "إجازة أسبوعية": "ا/ف", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.15"
+EDITION2_VERSION = "2.16"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE"]
 
@@ -507,6 +507,8 @@ class Data:
             now_min = int(time_text[:2]) * 60 + int(time_text[3:])
             late = now_min > start_min
             punches["late" + slot[-1]] = late
+            punches["late" + slot[-1] + "_min"] = (
+                now_min - (start_min - 10) if late else 0)
         # شفتان: لا يظهر حاضراً كاملاً إلا بعد دخول الشفتين؛
         # قبلها نصف دوام. والجمعة فترة واحدة للكل فحاضر كامل.
         friday = self.expected_start(shifts, "in1", day) == "14:00"
@@ -520,7 +522,8 @@ class Data:
         self.save()
         shift_no = " الشفت الثاني" if slot.endswith("2") else ""
         if late:
-            label += " متأخر"
+            label += " متأخر %d دقيقة" % punches.get(
+                "late" + slot[-1] + "_min", 0)
         self.log("%s%s رقم %d — %s — يوم %s (%d/%d) — الساعة %s"
                  % (label, shift_no, emp_number(idx), emp.get("name", ""),
                     day, self.month, self.year, time_text), source=source)
@@ -538,6 +541,8 @@ class Data:
             punches = emp.setdefault("punches", {}).setdefault(
                 str(day), {})
             punches["late1"] = now_min > start_min
+            punches["late1_min"] = (now_min - (start_min - 10)
+                                    if now_min > start_min else 0)
         if status:
             emp.setdefault("marked_by", {})[str(day)] = source
         else:
@@ -1845,6 +1850,11 @@ class App(tk.Tk):
                                 clock += "←" + punches["out2"]
                     else:
                         clock = emp.get("times", {}).get(str(day), "")
+                    late_min = (punches.get("late1_min", 0)
+                                + punches.get("late2_min", 0))
+                    if late_min:
+                        clock = (clock + " " if clock else "") + (
+                            "تأخر %dد" % late_min)
                     canvas.create_text((x1 + x2) / 2,
                                        (y1 + y2) / 2 - (6 if clock else 0),
                                        text=SYMBOL.get(status, ""),
