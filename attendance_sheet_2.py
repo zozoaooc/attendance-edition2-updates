@@ -41,7 +41,20 @@ STATUSES = ["حاضر", "غائب", "نصف دوام", "تأخير", "سكليف
 SYMBOL = {"حاضر": "✓", "غائب": "×", "نصف دوام": "½", "تأخير": "ت",
           "سكليف": "س/ك", "إجازة أسبوعية": "ا/ف", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.11"
+EDITION2_VERSION = "2.12"
+SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
+                     "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE"]
+
+
+def supervisor_color(source):
+    """لون ثابت لكل مشرف من اسمه، حتى يُعرف من حضّر من لون الخلية."""
+    name = str(source or "").split("—")[-1].strip()
+    if not name or name in ("البوت", "البرنامج"):
+        return None
+    return SUPERVISOR_COLORS[sum(name.encode("utf-8"))
+                              % len(SUPERVISOR_COLORS)]
+
+
 UPDATE_RAW = ("https://raw.githubusercontent.com/zozoaooc/"
               "attendance-edition2-updates/main/")
 NUMBER_BASE = 1001
@@ -495,6 +508,7 @@ class Data:
             late = now_min > start_min
             punches["late" + slot[-1]] = late
         emp.setdefault("days", {})[str(day)] = "حاضر"
+        emp.setdefault("marked_by", {})[str(day)] = source
         if punches.get("in1"):
             emp.setdefault("times", {})[str(day)] = punches["in1"]
         self.save()
@@ -509,6 +523,10 @@ class Data:
     def set_status(self, emp, day, status, source="البرنامج", number="",
                    time_text=""):
         emp.setdefault("days", {})[str(day)] = status
+        if status:
+            emp.setdefault("marked_by", {})[str(day)] = source
+        else:
+            emp.setdefault("marked_by", {}).pop(str(day), None)
         times = emp.setdefault("times", {})
         if status and time_text:
             times[str(day)] = time_text
@@ -575,15 +593,19 @@ def export_excel(employees, year, month, path):
             for d in days]
         for col, value in enumerate(values, start=1):
             cell = ws.cell(row=row, column=col, value=value)
-            if col > 2:
-                punches_x = emp.get("punches", {}).get(
-                    str(days[col - 3]), {})
-                if punches_x.get("late1") or punches_x.get("late2"):
-                    from openpyxl.styles import PatternFill
-                    cell.fill = PatternFill("solid", fgColor="FED7AA")
             cell.font = Font(name="Arial", size=12,
                              bold=(col == 1))
             cell.fill = PatternFill("solid", fgColor=band)
+            if col > 2:
+                day_x = days[col - 3]
+                punches_x = emp.get("punches", {}).get(str(day_x), {})
+                sup_x = supervisor_color(
+                    emp.get("marked_by", {}).get(str(day_x), ""))
+                if punches_x.get("late1") or punches_x.get("late2"):
+                    cell.fill = PatternFill("solid", fgColor="FED7AA")
+                elif sup_x:
+                    cell.fill = PatternFill(
+                        "solid", fgColor=sup_x.lstrip("#"))
             cell.alignment = Alignment(
                 horizontal="right" if col == 2 else "center",
                 vertical="center")
@@ -1533,7 +1555,11 @@ class App(tk.Tk):
             self.data.log("تحديث تلقائي من GitHub إلى نسخة %s" % remote)
             self.bot_status.set("وصل تحديث %s، إعادة التشغيل..." % remote)
             self.update_idletasks()
-            os.execv(sys.executable, [sys.executable, target])
+            exe = (sys.executable or shutil.which("pythonw")
+                   or shutil.which("python"))
+            subprocess.Popen([exe, target],
+                             cwd=os.path.dirname(target))
+            self.destroy()
         except Exception as exc:
             self.bot_status.set("تعذر التحديث التلقائي: %s" % exc)
             self.after(1000, self._drain_update_queue)
@@ -1773,9 +1799,11 @@ class App(tk.Tk):
                 x1 = x2 - self.DAY_W
                 status = emp.get("days", {}).get(str(day), "")
                 punches_cell = emp.get("punches", {}).get(str(day), {})
+                sup_color = supervisor_color(
+                    emp.get("marked_by", {}).get(str(day), ""))
                 cell_bg = ("#FED7AA" if punches_cell.get("late1")
                            or punches_cell.get("late2")
-                           else STATUS_BG.get(status, band))
+                           else sup_color or STATUS_BG.get(status, band))
                 canvas.create_rectangle(
                     x1, y1, x2, y2, outline="#D1D5DB", fill=cell_bg)
                 if status:
@@ -2417,8 +2445,11 @@ class App(tk.Tk):
         box = tk.Listbox(win, font=("Segoe UI", 12), width=56, height=16)
         box.pack(padx=12, pady=4, fill="both", expand=True)
         for chat_id in supervisors:
-            box.insert("end", "%s — %s"
-                       % (names.get(str(chat_id)) or "مشرف", chat_id))
+            label = names.get(str(chat_id)) or "مشرف"
+            box.insert("end", "%s — %s (لونه في الكشف)" % (label, chat_id))
+            color = supervisor_color("البوت — %s" % label)
+            if color:
+                box.itemconfig("end", bg=color)
         if not supervisors:
             box.insert("end", "لا يوجد مشرف مرتبط بعد؛ يرتبط المشرف "
                               "بإرسال كود المشرفين إلى البوت.")
