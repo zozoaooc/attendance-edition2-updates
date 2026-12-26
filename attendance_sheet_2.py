@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.59"
+EDITION2_VERSION = "2.60"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
                      "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
@@ -939,7 +939,8 @@ class Bot:
                  ("🚪 من لم يخرج", "no_exit")],
                 [("📊 ملخص اليوم", "summary")],
                 [("🔁 تغيير شفت عامل", "change_shift"),
-                 ("🔄 تحديث", "refresh")]]
+                 ("➕ إضافة عامل", "add_worker")],
+                [("🔄 تحديث", "refresh")]]
 
     def status_buttons(self, edit=False):
         rows = []
@@ -1028,6 +1029,7 @@ class Bot:
                 "📝 تحضير جماعي ليوم": "جماعي",
                 "✏️ تعديل تحضير عامل": "تعديل",
                 "🔁 تغيير شفت عامل": "تغيير الشفت",
+                "➕ إضافة عامل": "إضافة عامل",
                 "🔴 خروج جماعي لليوم": "خروج جماعي",
                 "🟢 دخول جماعي لليوم": "دخول جماعي",
                 "❌ غياب جماعي": "غياب جماعي",
@@ -1287,6 +1289,76 @@ class Bot:
                 return
             self.send(chat_id, "أرسل أرقام العمال، أو «✔ انتهاء».",
                       buttons=[[("✔ انتهاء", "finish")]])
+            return
+        if text == "إضافة عامل":
+            self.states[chat_id] = {"step": "add_worker_name"}
+            self.send(chat_id, "إضافة عامل جديد: أرسل اسم العامل كاملاً.",
+                      buttons=[[("🏠 القائمة الرئيسية", "home")]])
+            return
+        if state and state.get("step") == "add_worker_name":
+            name = text.strip()
+            if len(name) < 3 or name.isdigit():
+                self.send(chat_id, "أرسل اسم العامل كاملاً بالحروف.",
+                          buttons=[[("🏠 القائمة الرئيسية", "home")]])
+                return
+            if any(e.get("name", "").strip() == name
+                   for e in self.data.employees):
+                self.states.pop(chat_id, None)
+                self.send(chat_id,
+                          "⚠️ يوجد عامل بنفس الاسم في الكشف، لم يُضف.",
+                          buttons=self.main_buttons())
+                return
+            idx = self.data.first_empty()
+            if idx is None:
+                self.states.pop(chat_id, None)
+                self.send(chat_id, "الكشف ممتلئ، لا رقم فارغ.",
+                          buttons=self.main_buttons())
+                return
+            self.states[chat_id] = {"step": "add_worker_shift",
+                                    "idx": idx, "name": name}
+            self.send(chat_id,
+                      "%s\nسيأخذ رقم %d. كم شفته؟"
+                      % (name, emp_number(idx)),
+                      buttons=[[("شفت واحد", "shift1"),
+                                ("شفتان", "shift2")],
+                               [("✖ إلغاء", "cancel")]])
+            return
+        if state and state.get("step") == "add_worker_shift":
+            if "إلغاء" in text:
+                self.states.pop(chat_id, None)
+                self.send(chat_id, "أُلغيت إضافة العامل.",
+                          buttons=self.main_buttons())
+                return
+            if text in ("شفت واحد", "شفتان"):
+                idx, name = state["idx"], state["name"]
+                if self.data.employees[idx].get("name", "").strip():
+                    idx = self.data.first_empty()
+                if idx is None:
+                    self.states.pop(chat_id, None)
+                    self.send(chat_id, "الكشف ممتلئ، لا رقم فارغ.",
+                              buttons=self.main_buttons())
+                    return
+                self.data.employees[idx] = {
+                    "name": name, "off": "", "section": "", "days": {},
+                    "times": {}, "punches": {}, "marked_by": {}}
+                self.data.save()
+                self.data.set_shifts(idx, 2 if text == "شفتان" else 1)
+                supervisor = self.settings.get("names", {}).get(
+                    str(chat_id), "مشرف")
+                self.data.log("إضافة عامل رقم %d — %s — %s"
+                              % (emp_number(idx), name, text),
+                              source="البوت — %s" % supervisor)
+                self.states.pop(chat_id, None)
+                self.on_change()
+                self.send(chat_id,
+                          "أُضيف: رقم %d — %s — %s ✓"
+                          % (emp_number(idx), name, text),
+                          buttons=self.main_buttons())
+                return
+            self.send(chat_id, "اختر شفت العامل الجديد:",
+                      buttons=[[("شفت واحد", "shift1"),
+                                ("شفتان", "shift2")],
+                               [("✖ إلغاء", "cancel")]])
             return
         if text == "تغيير الشفت":
             self.states[chat_id] = {"step": "change_shift_number"}
