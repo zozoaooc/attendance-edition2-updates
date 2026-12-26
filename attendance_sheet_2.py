@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.61"
+EDITION2_VERSION = "2.62"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
                      "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
@@ -928,11 +928,15 @@ class Bot:
         except Exception:
             pass
 
-    def main_buttons(self):
-        return [[("🟢 دخول جماعي لليوم", "bulk_entry"),
-                 ("🔴 خروج جماعي لليوم", "bulk_exit")],
-                [("📅 تحضير يوم معين", "mode:day"),
-                 ("📝 تحضير جماعي ليوم", "bulk")],
+    def main_buttons(self, chat_id=None):
+        rows = [[("🟢 دخول جماعي لليوم", "bulk_entry"),
+                 ("🔴 خروج جماعي لليوم", "bulk_exit")]]
+        if chat_id in self.settings.get("bulk_permission", []):
+            rows.append([("📅 تحضير يوم معين", "mode:day"),
+                         ("📝 تحضير جماعي ليوم", "bulk")])
+        else:
+            rows.append([("📅 تحضير يوم معين", "mode:day")])
+        return rows + [
                 [("❌ غياب جماعي", "bulk_absent"),
                  ("✏️ تعديل تحضير عامل", "edit")],
                 [("⏳ لم يُحضّروا اليوم", "missing"),
@@ -1067,7 +1071,7 @@ class Bot:
         if text == "الرئيسية":
             self.states.pop(chat_id, None)
             self.send(chat_id, "القائمة الرئيسية:",
-                      buttons=self.main_buttons())
+                      buttons=self.main_buttons(chat_id))
             return
         if state and state.get("step") == "assign_shift":
             if text in ("شفت واحد", "شفتان"):
@@ -1083,7 +1087,7 @@ class Bot:
                 self.send(chat_id,
                           "حُفظ شفت رقم %d — %s: %s ✓"
                           % (state["number"], state["name"], text),
-                          buttons=self.main_buttons())
+                          buttons=self.main_buttons(chat_id))
                 return
             self.send(chat_id, "كم شفت هذا العامل؟ اختر:",
                       buttons=[[("شفت واحد", "shift1"),
@@ -1093,7 +1097,7 @@ class Bot:
             if "إلغاء" in text:
                 self.states.pop(chat_id, None)
                 self.send(chat_id, "أُلغي التسجيل.",
-                          buttons=self.main_buttons())
+                          buttons=self.main_buttons(chat_id))
                 return
             if text in ("شفت واحد", "شفتان"):
                 value = 2 if text == "شفتان" else 1
@@ -1126,7 +1130,7 @@ class Bot:
             if "إلغاء" in text:
                 self.states.pop(chat_id, None)
                 self.send(chat_id, "أُلغي تسجيل الكرت.",
-                          buttons=self.main_buttons())
+                          buttons=self.main_buttons(chat_id))
                 return
             if text in ("شفت واحد", "شفتان"):
                 value = 2 if text == "شفتان" else 1
@@ -1147,7 +1151,7 @@ class Bot:
             if text == "إلغاء":
                 self.send(chat_id, "أُلغي تسجيل الكرت %d."
                           % state["number"],
-                          buttons=self.main_buttons())
+                          buttons=self.main_buttons(chat_id))
             else:
                 kind = "in" if text == "اعتماد دخول" else "out"
                 punch_state = {"step": "punch", "kind": kind, "count": 0}
@@ -1173,7 +1177,7 @@ class Bot:
                 label = "الدخول" if state["kind"] == "in" else "الخروج"
                 self.states.pop(chat_id, None)
                 self.send(chat_id, "انتهى تسجيل %s: %d عاملاً ✓"
-                          % (label, count), buttons=self.main_buttons())
+                          % (label, count), buttons=self.main_buttons(chat_id))
                 return
             if text.isdigit():
                 self._punch_number(chat_id, state, int(text), time_text)
@@ -1217,7 +1221,7 @@ class Bot:
             else:
                 self.states.pop(chat_id, None)
                 self.send(chat_id, "حُفظ السبب في ملف العامل ✓",
-                          buttons=self.main_buttons())
+                          buttons=self.main_buttons(chat_id))
             return
         if text == "خروج جماعي":
             self.states[chat_id] = {"step": "bulk_exit", "count": 0}
@@ -1232,7 +1236,7 @@ class Bot:
                 self.states.pop(chat_id, None)
                 self.send(chat_id,
                           "انتهى الخروج الجماعي لليوم: خرج %d عاملاً ✓"
-                          % count, buttons=self.main_buttons())
+                          % count, buttons=self.main_buttons(chat_id))
                 return
             numbers = [int(n) for n in re.findall(r"\d{4}", text)]
             if numbers:
@@ -1306,13 +1310,13 @@ class Bot:
                 self.states.pop(chat_id, None)
                 self.send(chat_id,
                           "⚠️ يوجد عامل بنفس الاسم في الكشف، لم يُضف.",
-                          buttons=self.main_buttons())
+                          buttons=self.main_buttons(chat_id))
                 return
             idx = self.data.first_empty()
             if idx is None:
                 self.states.pop(chat_id, None)
                 self.send(chat_id, "الكشف ممتلئ، لا رقم فارغ.",
-                          buttons=self.main_buttons())
+                          buttons=self.main_buttons(chat_id))
                 return
             self.states[chat_id] = {"step": "add_worker_shift",
                                     "idx": idx, "name": name}
@@ -1327,7 +1331,7 @@ class Bot:
             if "إلغاء" in text:
                 self.states.pop(chat_id, None)
                 self.send(chat_id, "أُلغيت إضافة العامل.",
-                          buttons=self.main_buttons())
+                          buttons=self.main_buttons(chat_id))
                 return
             if text in ("شفت واحد", "شفتان"):
                 idx, name = state["idx"], state["name"]
@@ -1336,7 +1340,7 @@ class Bot:
                 if idx is None:
                     self.states.pop(chat_id, None)
                     self.send(chat_id, "الكشف ممتلئ، لا رقم فارغ.",
-                              buttons=self.main_buttons())
+                              buttons=self.main_buttons(chat_id))
                     return
                 self.data.employees[idx] = {
                     "name": name, "off": "", "section": "", "days": {},
@@ -1353,7 +1357,7 @@ class Bot:
                 self.send(chat_id,
                           "أُضيف: رقم %d — %s — %s ✓"
                           % (emp_number(idx), name, text),
-                          buttons=self.main_buttons())
+                          buttons=self.main_buttons(chat_id))
                 return
             self.send(chat_id, "اختر شفت العامل الجديد:",
                       buttons=[[("شفت واحد", "shift1"),
@@ -1391,7 +1395,7 @@ class Bot:
             if "إلغاء" in text:
                 self.states.pop(chat_id, None)
                 self.send(chat_id, "أُلغي تغيير الشفت.",
-                          buttons=self.main_buttons())
+                          buttons=self.main_buttons(chat_id))
                 return
             if text in ("شفت واحد", "شفتان"):
                 value = 2 if text == "شفتان" else 1
@@ -1406,7 +1410,7 @@ class Bot:
                 self.send(chat_id,
                           "حُفظ: رقم %d — %s صار %s ✓"
                           % (state["number"], state["name"], text),
-                          buttons=self.main_buttons())
+                          buttons=self.main_buttons(chat_id))
                 return
             self.send(chat_id, "اختر شفت العامل الجديد:",
                       buttons=[[("شفت واحد", "shift1"),
@@ -1484,7 +1488,7 @@ class Bot:
                           "أُلغي تحضير رقم %d — %s — يوم %d، وصارت "
                           "خانته فارغة ✓"
                           % (state["number"], emp["name"], day),
-                          buttons=self.main_buttons())
+                          buttons=self.main_buttons(chat_id))
                 return
             if text in STATUSES or (text.isdigit()
                                     and 1 <= int(text) <= len(STATUSES)):
@@ -1496,7 +1500,7 @@ class Bot:
                     self.send(chat_id,
                               "التحضير الكامل صلاحية تُمنح من المدير "
                               "فقط، وليست ممنوحة لك.",
-                              buttons=self.main_buttons())
+                              buttons=self.main_buttons(chat_id))
                     return
                 emp, day = state["emp"], state["day"]
                 supervisor = self.settings.get("names", {}).get(
@@ -1511,7 +1515,7 @@ class Bot:
                           "الساعة %s ✓"
                           % (state["number"], emp["name"], day,
                              state.get("old", ""), status, time_text),
-                          buttons=self.main_buttons())
+                          buttons=self.main_buttons(chat_id))
                 return
             self.send(chat_id, "اختر الحالة الصحيحة من الكيبورد:",
                       buttons=self.status_buttons(edit=True))
@@ -1522,7 +1526,7 @@ class Bot:
                 self.send(chat_id,
                           "«تحضير جماعي ليوم» صلاحية تُمنح من المدير "
                           "فقط، وليست ممنوحة لك.",
-                          buttons=self.main_buttons())
+                          buttons=self.main_buttons(chat_id))
                 return
             self.states[chat_id] = {"step": "bulk_day"}
             self.send(chat_id, "تحضير جماعي: اختر اليوم أولاً:",
@@ -1554,7 +1558,7 @@ class Bot:
                 self.states.pop(chat_id, None)
                 self.send(chat_id,
                           "انتهى التحضير الجماعي ليوم %d: حُضّر %d عاملاً ✓"
-                          % (day, count), buttons=self.main_buttons())
+                          % (day, count), buttons=self.main_buttons(chat_id))
                 return
             numbers = [int(n) for n in re.findall(r"\d{4}", text)]
             if numbers:
@@ -1615,7 +1619,7 @@ class Bot:
             self.data.switch(self.data.year, self.data.month)
             self.on_change()
             self.send(chat_id, "تم التحديث ✓ حُدّث الأشخاص والأزرار.",
-                      buttons=self.main_buttons())
+                      buttons=self.main_buttons(chat_id))
             return
         if text == "لم يحضروا":
             self.states.pop(chat_id, None)
@@ -1628,7 +1632,7 @@ class Bot:
             if len(lines) == 1:
                 lines.append("الكل محضّر ✓")
             self.send(chat_id, "\n".join(lines),
-                      buttons=self.main_buttons())
+                      buttons=self.main_buttons(chat_id))
             return
         if text == "من لم يخرج":
             self.states.pop(chat_id, None)
@@ -1646,7 +1650,7 @@ class Bot:
             if len(lines) == 1:
                 lines.append("لا أحد، الكل خرج ✓")
             self.send(chat_id, "\n".join(lines),
-                      buttons=self.main_buttons())
+                      buttons=self.main_buttons(chat_id))
             return
         if text in ("دخول جماعي", "غياب جماعي"):
             kind = "in" if text == "دخول جماعي" else "absent"
@@ -1663,7 +1667,7 @@ class Bot:
                 count = state.get("count", 0)
                 self.states.pop(chat_id, None)
                 self.send(chat_id, "انتهى: %d عاملاً ✓" % count,
-                          buttons=self.main_buttons())
+                          buttons=self.main_buttons(chat_id))
                 return
             numbers = [int(n) for n in re.findall(r"\d{4}", text)]
             if numbers:
@@ -1724,12 +1728,12 @@ class Bot:
         if text == "الرئيسية":
             self.states.pop(chat_id, None)
             self.send(chat_id, "أرسل رقم العامل فقط للتحضير، أو اضغط زراً "
-                               "من الكيبورد:", buttons=self.main_buttons())
+                               "من الكيبورد:", buttons=self.main_buttons(chat_id))
             return
         if text in ("ملخص", "الملخص"):
             self.states.pop(chat_id, None)
             self.send(chat_id, self.summary_text(),
-                      buttons=self.main_buttons())
+                      buttons=self.main_buttons(chat_id))
             return
         if state and state.get("step") == "pick_name" and text.isdigit():
             idx = int(text) - 1
@@ -1782,7 +1786,7 @@ class Bot:
                           "التحضير الكامل صلاحية تُمنح من المدير فقط، "
                           "وليست ممنوحة لك. استخدم «دخول جماعي لليوم» "
                           "فيكتمل بالخروج.",
-                          buttons=self.main_buttons())
+                          buttons=self.main_buttons(chat_id))
                 return
             existing = emp.get("days", {}).get(str(day), "")
             if existing:
@@ -1796,7 +1800,7 @@ class Bot:
                     % (state.get("number", ""), emp["name"], day,
                        existing,
                        " الساعة " + clock if clock else ""),
-                    buttons=self.main_buttons())
+                    buttons=self.main_buttons(chat_id))
                 return
             supervisor = self.settings.get("names", {}).get(
                 str(chat_id), "مشرف")
@@ -1811,7 +1815,7 @@ class Bot:
                       "أرسل رقم عامل آخر أو اضغط زراً:"
                       % (state.get("number", ""), emp["name"], status, day,
                          self.data.month, self.data.year, time_text),
-                      buttons=self.main_buttons())
+                      buttons=self.main_buttons(chat_id))
             return
         if text in ("قائمة", "القائمة", "العمال"):
             self.states.pop(chat_id, None)
@@ -1821,7 +1825,7 @@ class Bot:
                       for i, e in enumerate(self.data.employees)
                       if e.get("name", "").strip()]
             self.send(chat_id, "\n".join(lines),
-                      buttons=self.main_buttons())
+                      buttons=self.main_buttons(chat_id))
             return
         # التحضير برقم العامل فقط، لا بالاسم
         if text.isdigit():
@@ -1856,10 +1860,10 @@ class Bot:
                               buttons=self.status_buttons())
                     return
             self.send(chat_id, "لا يوجد عامل برقم %d في كشف الأجانب."
-                      % number, buttons=self.main_buttons())
+                      % number, buttons=self.main_buttons(chat_id))
             return
         self.send(chat_id, "أرسل رقم العامل فقط للتحضير، أو اضغط زراً:",
-                  buttons=self.main_buttons())
+                  buttons=self.main_buttons(chat_id))
 
     def _punch_number(self, chat_id, state, number, time_text):
         for i, emp in enumerate(self.data.employees):
@@ -1961,12 +1965,12 @@ class Bot:
                 os.unlink(image_path)
         except Exception as exc:
             self.send(chat_id, "تعذرت قراءة صورة الكرت.\n%s" % exc,
-                      buttons=self.main_buttons())
+                      buttons=self.main_buttons(chat_id))
             return
         if number is None:
             self.send(chat_id, "لم أقرأ رقماً واضحاً في الصورة. أعد "
                                "تصوير الكرت أو اكتب الرقم.",
-                      buttons=self.main_buttons())
+                      buttons=self.main_buttons(chat_id))
             return
         name = ""
         for i, emp in enumerate(self.data.employees):
@@ -1975,7 +1979,7 @@ class Bot:
                 break
         if not name:
             self.send(chat_id, "قرأت الرقم %d ولا يوجد عامل بهذا الرقم."
-                      % number, buttons=self.main_buttons())
+                      % number, buttons=self.main_buttons(chat_id))
             return
         state = self.states.get(chat_id)
         if state and state.get("step") == "photo_confirm":
@@ -2027,7 +2031,7 @@ class Bot:
         if data == "home":
             self.states.pop(chat_id, None)
             self.send(chat_id, "أرسل رقم العامل فقط للتحضير، أو اضغط زراً:",
-                      buttons=self.main_buttons())
+                      buttons=self.main_buttons(chat_id))
         elif data in ("mode:today", "mode:day"):
             mode = data.split(":", 1)[1]
             self.states[chat_id] = {"mode": mode}
