@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.63"
+EDITION2_VERSION = "2.64"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
                      "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
@@ -2666,16 +2666,15 @@ class App(tk.Tk):
         fields = {}
         for label, key, default, secret in (
                 ("رابط المشروع", "url", CLOUD_URL, False),
-                ("المفتاح العام anon (يدخله المستخدم مرة)", "anon_key",
-                 "", False),
+                ("المفتاح العام anon", "anon_key",
+                 "sb_publishable_k5Ov782Q3-QAdtV3c0YVzQ_3woUaoa0", False),
                 ("البريد", "email", "", False),
                 ("كلمة المرور (لا تُحفظ أبداً)", "password", "", True)):
             tk.Label(win, text=label, font=("Segoe UI", 11)).pack(
                 anchor="e", padx=16)
             entry = tk.Entry(win, font=("Segoe UI", 12), width=52,
                              show="*" if secret else "")
-            entry.insert(0, settings.get(key, default) or default
-                         if key == "url" else settings.get(key, ""))
+            entry.insert(0, settings.get(key, "") or default)
             entry.pack(padx=16, pady=3)
             fields[key] = entry
         status = tk.Label(win, text=self._cloud_status_text(),
