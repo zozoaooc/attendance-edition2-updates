@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.53"
+EDITION2_VERSION = "2.54"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
                      "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
@@ -2039,9 +2039,26 @@ class App(tk.Tk):
             except Exception as exc:
                 errors.append(str(exc))
 
+        def probe_api():
+            # الفحص اليدوي يسأل GitHub مباشرة بلا تخزين مؤقت
+            try:
+                request = urllib.request.Request(
+                    "https://api.github.com/repos/zozoaooc/"
+                    "attendance-edition2-updates/contents/version.txt",
+                    headers={"User-Agent": "attendance-edition2",
+                             "Accept": "application/vnd.github.raw"})
+                with urllib.request.urlopen(request, timeout=8) as resp:
+                    results.append((resp.read().decode(
+                        "utf-8").strip(), UPDATE_SOURCES[0]))
+            except Exception as exc:
+                errors.append(str(exc))
+
         threads = [threading.Thread(target=probe, args=(base,),
                                      daemon=True)
                    for base in UPDATE_SOURCES]
+        if getattr(self, "_update_manual", False):
+            threads.append(threading.Thread(target=probe_api,
+                                            daemon=True))
         for thread in threads:
             thread.start()
         for thread in threads:
