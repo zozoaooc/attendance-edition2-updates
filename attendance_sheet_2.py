@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.49"
+EDITION2_VERSION = "2.50"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
                      "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
@@ -1447,14 +1447,7 @@ class Bot:
             self.states.pop(chat_id, None)
             self.data.switch(self.data.year, self.data.month)
             self.on_change()
-            lines = ["تم التحديث ✓ حُدّث الأشخاص والأزرار.",
-                     "كل العمال:"]
-            for i, emp in enumerate(self.data.employees):
-                if emp.get("name", "").strip():
-                    lines.append("%d — %s (%s)"
-                                 % (emp_number(i), emp["name"],
-                                    self.data.shift_label(i)))
-            self.send(chat_id, "\n".join(lines),
+            self.send(chat_id, "تم التحديث ✓ حُدّث الأشخاص والأزرار.",
                       buttons=self.main_buttons())
             return
         if text == "لم يحضروا":
