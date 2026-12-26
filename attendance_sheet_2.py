@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.54"
+EDITION2_VERSION = "2.55"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
                      "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
@@ -261,7 +261,7 @@ class Data:
             except Exception:
                 seeded = {}
         key = period_key(self.year, self.month)
-        if seeded.get("seeded") != key:
+        if False and seeded.get("seeded") != key:
             earlier = [k for k in sorted(sheet2["periods"]) if k < key]
             if earlier:
                 prev = sheet2["periods"][earlier[-1]]["employees"]
@@ -336,11 +336,7 @@ class Data:
         # أي تغيير في العمال يظهر نفسه في الكشوف التي بعده:
         # حذف وإزالة وترتيب وإضافة تنعكس على الشهور التالية،
         # وحضور كل عامل فيها يتبع اسمه.
-        names = [e.get("name", "") for e in self.employees]
-        for other_key, other in sheet2["periods"].items():
-            if other_key > key:
-                other["employees"] = self._apply_roster(
-                    other.get("employees", []), names)
+        pass  # لا مزامنة تلقائية بين الشهور
         # لا نغيّر فترة فتح الإصدار الأول؛ نضعها فقط إن لم توجد.
         sheet2.setdefault("current_period", key)
         tmp = DATA_FILE + ".tmp2"
@@ -2189,9 +2185,6 @@ class App(tk.Tk):
                       side="right", padx=3, pady=4)
         tk.Button(buttons, text="فحص التحديث", command=self._manual_update
                    ).pack(side="right", padx=3, pady=4)
-        tk.Button(buttons, text="اعتماد ترتيب الشهر السابق",
-                  command=self._adopt_previous).pack(
-                      side="right", padx=3, pady=4)
         tk.Button(buttons, text="ترتيب العمال", command=self._compact_workers
                    ).pack(side="right", padx=3, pady=4)
         tk.Button(buttons, text="السجل", command=self._log_window
