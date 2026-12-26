@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.55"
+EDITION2_VERSION = "2.56"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
                      "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
@@ -708,7 +708,7 @@ def export_excel(employees, year, month, path):
                    end_column=last_col)
     title = ws.cell(row=1, column=1,
                     value="كشف حضور شهر ((%d)) — من 26/%d/%d إلى 25/%d/%d"
-                    % (month, month, year, end_month, end_year))
+                    % (end_month, month, year, end_month, end_year))
     title.font = Font(name="Arial", size=16, bold=True)
     title.alignment = Alignment(horizontal="center", vertical="center")
     ws.row_dimensions[1].height = 30
@@ -2317,7 +2317,7 @@ class App(tk.Tk):
         end_year = self.data.year + (1 if self.data.month == 12 else 0)
         self.period_label.config(
             text="كشف حضور شهر ((%d)) — من 26/%d/%d إلى 25/%d/%d"
-            % (self.data.month, self.data.month, self.data.year,
+            % (end_month, self.data.month, self.data.year,
                end_month, end_year))
         self._rows = self._visible_rows()
         height = (len(self._rows) + 1) * self.ROW_H
