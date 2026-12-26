@@ -1490,6 +1490,14 @@ class Bot:
                                     and 1 <= int(text) <= len(STATUSES)):
                 status = (text if text in STATUSES
                           else STATUSES[int(text) - 1])
+                if status == "حاضر" and chat_id not in self.settings.get(
+                        "bulk_permission", []):
+                    self.states.pop(chat_id, None)
+                    self.send(chat_id,
+                              "التحضير الكامل صلاحية تُمنح من المدير "
+                              "فقط، وليست ممنوحة لك.",
+                              buttons=self.main_buttons())
+                    return
                 emp, day = state["emp"], state["day"]
                 supervisor = self.settings.get("names", {}).get(
                     str(chat_id), "مشرف")
@@ -1767,6 +1775,15 @@ class Bot:
                                    "(26 إلى 25).")
                 return
             emp, status = state["emp"], state["status"]
+            if status == "حاضر" and chat_id not in self.settings.get(
+                    "bulk_permission", []):
+                self.states.pop(chat_id, None)
+                self.send(chat_id,
+                          "التحضير الكامل صلاحية تُمنح من المدير فقط، "
+                          "وليست ممنوحة لك. استخدم «دخول جماعي لليوم» "
+                          "فيكتمل بالخروج.",
+                          buttons=self.main_buttons())
+                return
             existing = emp.get("days", {}).get(str(day), "")
             if existing:
                 self.states.pop(chat_id, None)
@@ -3396,7 +3413,7 @@ class App(tk.Tk):
         box.pack(padx=12, pady=4, fill="both", expand=True)
         for chat_id in supervisors:
             label = names.get(str(chat_id)) or "مشرف"
-            perm = (" — ✓ صلاحية تحضير جماعي ليوم"
+            perm = (" — ✓ صلاحية التحضير الكامل"
                     if chat_id in self.bot.settings.get(
                         "bulk_permission", []) else "")
             box.insert("end", "%s — %s (لونه في الكشف)%s"
@@ -3473,14 +3490,14 @@ class App(tk.Tk):
                 granted.append(chat_id)
                 action = "منح"
             self.bot.save_settings()
-            self.data.log("%s صلاحية تحضير جماعي ليوم للمشرف %s"
+            self.data.log("%s صلاحية التحضير الكامل للمشرف %s"
                           % (action, label))
             win.destroy()
             self._supervisors_window()
 
         actions = tk.Frame(win)
         actions.pack(pady=6)
-        tk.Button(actions, text="منح/سحب صلاحية تحضير جماعي",
+        tk.Button(actions, text="منح/سحب صلاحية التحضير الكامل",
                   command=toggle_bulk,
                   font=("Segoe UI", 12, "bold")).pack(side="right", padx=6)
         tk.Button(actions, text="✏️ تحرير الاسم", command=edit_name,
