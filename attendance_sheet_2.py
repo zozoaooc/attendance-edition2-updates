@@ -31,7 +31,7 @@ import tkinter as tk
 import urllib.error
 import urllib.request
 import webbrowser
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 # أسماء الأجانب (الكشف الثاني) بنفس ترتيب الإصدار الأول تماماً،
 # تُستخدم فقط إن لم يوجد ملف البيانات أصلاً.
@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.58"
+EDITION2_VERSION = "2.59"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
                      "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
@@ -2524,7 +2524,40 @@ class App(tk.Tk):
                          command=lambda: self._set_cell(idx, day, ""))
         menu.tk_popup(event.x_root, event.y_root)
 
+    def _period_locked(self):
+        """شهر انتهى مقفل: لا تعديل إلا بكود المدير."""
+        cur_year, cur_month = today_period()
+        if (self.data.year, self.data.month) >= (cur_year, cur_month):
+            return False
+        return (self.data.year, self.data.month) not in getattr(
+            self, "_unlocked_periods", set())
+
+    def _unlock_period(self):
+        code = simpledialog.askstring(
+            "شهر مقفل",
+            "هذا الشهر انتهى ومقفل. أدخل كود المدير لفتح التعديل:",
+            parent=self, show="*")
+        if code is None:
+            return False
+        saved = ""
+        try:
+            saved = json.loads(open(BOT_FILE, encoding="utf-8").read()
+                               ).get("code", "")
+        except Exception:
+            pass
+        if saved and code.strip() == saved.strip():
+            if not hasattr(self, "_unlocked_periods"):
+                self._unlocked_periods = set()
+            self._unlocked_periods.add((self.data.year, self.data.month))
+            self.data.log("فتح قفل شهر %d/%d بكود المدير"
+                          % (self.data.month, self.data.year))
+            return True
+        messagebox.showwarning("شهر مقفل", "الكود غير صحيح.")
+        return False
+
     def _set_cell(self, idx, day, status):
+        if self._period_locked() and not self._unlock_period():
+            return
         self.data.set_status(
             self.data.employees[idx], day, status,
             number=emp_number(idx),
