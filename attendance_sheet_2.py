@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.62"
+EDITION2_VERSION = "2.63"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
                      "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
@@ -143,12 +143,246 @@ def find_matches(query, employees):
     return [e for e in named if q in normalize(e["name"])]
 
 
+class CloudError(Exception):
+    pass
+
+
+class OfflineError(CloudError):
+    """لا اتصال: العملية قابلة للحفظ محلياً والرفع لاحقاً."""
+
+
+class ConflictError(CloudError):
+    """النسخة السحابية أحدث من المتوقعة: لم يُكتب شيء فوقها."""
+
+    def __init__(self, message, backup_path=None, remote=None):
+        super().__init__(message)
+        self.backup_path = backup_path
+        self.remote = remote
+
+
+def _urllib_transport(method, url, headers, body):
+    req = urllib.request.Request(url, method=method, headers=headers,
+                                 data=body)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw = resp.read().decode("utf-8")
+            return resp.status, json.loads(raw) if raw else None
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", "replace")
+        try:
+            return exc.code, json.loads(raw) if raw else None
+        except ValueError:
+            return exc.code, {"message": raw}
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise OfflineError(str(exc))
+
+
+class CloudSync:
+    def __init__(self, base_url, anon_key, transport=None,
+                 backup_dir=".", state_id="main"):
+        self.base_url = base_url.rstrip("/")
+        self.anon_key = anon_key
+        self.transport = transport or _urllib_transport
+        self.backup_dir = backup_dir
+        self.state_id = state_id
+        self.access_token = None  # في الذاكرة فقط
+
+    def _headers(self, auth=True):
+        headers = {"apikey": self.anon_key,
+                   "Content-Type": "application/json"}
+        if auth and self.access_token:
+            headers["Authorization"] = "Bearer " + self.access_token
+        return headers
+
+    def login(self, email, password):
+        """تسجيل دخول Supabase Auth. كلمة المرور لا تُحفظ في أي مكان."""
+        body = json.dumps({"email": email, "password": password}).encode()
+        status, payload = self.transport(
+            "POST", self.base_url + "/auth/v1/token?grant_type=password",
+            self._headers(auth=False), body)
+        if status != 200 or not payload or not payload.get("access_token"):
+            raise CloudError("فشل تسجيل الدخول (%s)" % status)
+        self.access_token = payload["access_token"]
+        return payload.get("user", {})
+
+    def pull(self):
+        """يرجع {'data','version','updated_at','updated_by'} أو None إن لا صف."""
+        url = (self.base_url + "/rest/v1/kashf_state?id=eq." + self.state_id
+               + "&select=data,version,updated_at,updated_by")
+        status, payload = self.transport("GET", url, self._headers(), None)
+        if status != 200:
+            raise CloudError("فشل السحب (%s)" % status)
+        return payload[0] if payload else None
+
+    def _backup(self, data, expected_version):
+        os.makedirs(self.backup_dir, exist_ok=True)
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        path = os.path.join(
+            self.backup_dir, "kashf_conflict_backup_%s.json" % stamp)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"expected_version": expected_version, "data": data},
+                      f, ensure_ascii=False, indent=1)
+        return path
+
+    def push(self, data, expected_version, updated_by=""):
+        """دفع مشروط بالنسخة. يرجع رقم النسخة الجديدة.
+
+        expected_version=0 يعني أول رفع (إنشاء الصف).
+        عند التعارض: نسخة احتياطية محلية + ConflictError، ولا كتابة فوق الأحدث.
+        """
+        if expected_version == 0:
+            headers = self._headers()
+            headers["Prefer"] = "return=representation"
+            body = json.dumps([{"id": self.state_id, "data": data,
+                                "version": 1,
+                                "updated_by": updated_by}]).encode()
+            status, payload = self.transport(
+                "POST", self.base_url + "/rest/v1/kashf_state",
+                headers, body)
+            if status in (200, 201) and payload:
+                return payload[0]["version"]
+            if status == 409:
+                raise ConflictError(
+                    "الصف موجود أصلاً بنسخة أحدث",
+                    backup_path=self._backup(data, expected_version),
+                    remote=self.pull())
+            raise CloudError("فشل أول رفع (%s)" % status)
+        body = json.dumps({
+            "p_id": self.state_id, "p_data": data,
+            "p_expected_version": expected_version,
+            "p_updated_by": updated_by}).encode()
+        status, payload = self.transport(
+            "POST", self.base_url + "/rest/v1/rpc/update_kashf_state",
+            self._headers(), body)
+        if status != 200:
+            raise CloudError("فشل الدفع (%s)" % status)
+        if not payload:  # صفر صفوف = النسخة تغيّرت من جهاز آخر
+            raise ConflictError(
+                "تعارض نسخ: السحابة أحدث، لم يُدهس شيء",
+                backup_path=self._backup(data, expected_version),
+                remote=self.pull())
+        return payload[0]["version"]
+
+
+class PendingQueue:
+    """حفظ عملية دفع واحدة محلياً عند انقطاع النت، ورفعها عند عودته."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def save(self, data, expected_version, updated_by=""):
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"data": data, "expected_version": expected_version,
+                       "updated_by": updated_by}, f, ensure_ascii=False)
+        os.replace(tmp, self.path)
+
+    def load(self):
+        if not os.path.exists(self.path):
+            return None
+        with open(self.path, encoding="utf-8") as f:
+            return json.load(f)
+
+    def clear(self):
+        if os.path.exists(self.path):
+            os.remove(self.path)
+
+    def push_or_queue(self, sync, data, expected_version, updated_by=""):
+        """يرجع رقم النسخة، أو None إن حُفظت للرفع لاحقاً."""
+        try:
+            version = sync.push(data, expected_version, updated_by)
+        except OfflineError:
+            self.save(data, expected_version, updated_by)
+            return None
+        self.clear()
+        return version
+
+    def flush(self, sync):
+        """رفع المعلّق. يرجع رقم النسخة أو None إن لا معلّق/لا نت.
+        التعارض يمر كما هو (ConflictError) ولا يُحذف المعلّق."""
+        pending = self.load()
+        if not pending:
+            return None
+        try:
+            version = sync.push(pending["data"],
+                                pending["expected_version"],
+                                pending.get("updated_by", ""))
+        except OfflineError:
+            return None
+        self.clear()
+        return version
+
+
+CLOUD_URL = "https://uobwbzunqwssjsgrojyb.supabase.co"
+CLOUD_FILE = os.path.join(script_dir(), "kashf2_cloud.json")
+CLOUD_PENDING_FILE = os.path.join(script_dir(), "kashf2_cloud_pending.json")
+# ملفات حالة الإصدار الثاني المزامنة — لا يُرفع kashf2_bot.json أبداً
+# (فيه توكن البوت وكود المشرفين)، ولا إعدادات السحابة ولا المعلّق.
+CLOUD_SYNC_FILES = ["kashf2_settled.json", "kashf2_removed.json",
+                    "kashf2_shifts.json", "kashf2_log.json",
+                    "kashf2_roster_sync.json"]
+
+
+def cloud_collect(base_dir=None):
+    """حزمة المزامنة من القرص: بيانات الكشف + ملفات الحالة، بلا توكن."""
+    base_dir = base_dir or script_dir()
+    payload = {"kashf_data": {}, "files": {}}
+    path = os.path.join(base_dir, "kashf_data.json")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            payload["kashf_data"] = json.load(f)
+    for name in CLOUD_SYNC_FILES:
+        path = os.path.join(base_dir, name)
+        if os.path.exists(path):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    payload["files"][name] = json.load(f)
+            except Exception:
+                pass
+    return payload
+
+
+def cloud_backup_local(base_dir=None):
+    """نسخة احتياطية بتاريخها من كل ملفات المزامنة قبل أي استبدال."""
+    base_dir = base_dir or script_dir()
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    dest = os.path.join(base_dir, "cloud_backups", stamp)
+    os.makedirs(dest, exist_ok=True)
+    for name in ["kashf_data.json"] + CLOUD_SYNC_FILES:
+        src = os.path.join(base_dir, name)
+        if os.path.exists(src):
+            shutil.copy(src, os.path.join(dest, name))
+    return dest
+
+
+def cloud_apply(payload, base_dir=None):
+    """استبدال المحلي بالسحابي بعد نسخة احتياطية. يرجع مسارها.
+    لا يمس kashf2_bot.json ولا إعدادات السحابة أبداً."""
+    if not isinstance(payload, dict) or not isinstance(
+            payload.get("kashf_data"), dict) or "sheets" not in payload["kashf_data"]:
+        raise CloudError("بيانات السحابة غير سليمة، لم يُستبدل شيء")
+    base_dir = base_dir or script_dir()
+    backup = cloud_backup_local(base_dir)
+    def write(name, value):
+        tmp = os.path.join(base_dir, name + ".cloudtmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(value, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, os.path.join(base_dir, name))
+    write("kashf_data.json", payload["kashf_data"])
+    for name, value in (payload.get("files") or {}).items():
+        if name in CLOUD_SYNC_FILES:  # قائمة بيضاء صارمة
+            write(name, value)
+    return backup
+
+
+
 class Data:
     """بيانات الأجانب من ملف الإصدار الأول نفسه، قسم الكشف الثاني فقط."""
 
     def __init__(self):
         self.year, self.month = today_period()
         self.employees = []
+        self.on_save = None  # دفع سحابي تلقائي بعد الحفظ إن سُجل الدخول
         self.load()
 
     def _read_file(self):
@@ -348,6 +582,11 @@ class Data:
                         os.path.join(script_dir(), "kashf_data_backup.json"))
         except Exception:
             pass
+        if self.on_save:
+            try:
+                self.on_save()
+            except Exception:
+                pass
 
     def log_list(self):
         if os.path.exists(LOG_FILE):
@@ -2114,6 +2353,14 @@ class App(tk.Tk):
             self.bot.start()
             self.bot_status.set("البوت يعمل")
         self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self._cloud_queue = queue.Queue()
+        self._cloud_sync = None
+        self._cloud_lock = threading.Lock()
+        self._cloud_busy = False
+        self._cloud_dirty = False
+        self._cloud_suppress = False
+        self.data.on_save = self._cloud_after_save
+        self.after(1000, self._drain_cloud_queue)
         self._update_queue = queue.Queue()
         self.after(2000, self._check_update)
         self.after(1000, self._drain_update_queue)
@@ -2255,6 +2502,270 @@ class App(tk.Tk):
             self.data.log("تعذر التحديث التلقائي: %r" % (exc,))
             self.after(1000, self._drain_update_queue)
 
+    # ---- المزامنة السحابية (Supabase): كلمة المرور لا تُحفظ أبداً،
+    # الدفع مشروط برقم النسخة، وقبل أي استبدال نسخة احتياطية ----
+    def _cloud_settings(self):
+        try:
+            with open(CLOUD_FILE, encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+
+    def _cloud_save_settings(self, settings):
+        settings = {k: v for k, v in settings.items()
+                    if k != "password"}  # لا تُحفظ كلمة المرور أبداً
+        tmp = CLOUD_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(settings, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, CLOUD_FILE)
+
+    def _cloud_status_text(self):
+        st = self._cloud_settings()
+        logged = "مسجل الدخول ✓" if self._cloud_sync and \
+            self._cloud_sync.access_token else "غير مسجل"
+        return ("الحالة: %s — نسخة السحابة المعروفة: %s — آخر مزامنة: %s"
+                % (logged, st.get("version", 0),
+                   st.get("last_sync", "لا يوجد")))
+
+    def _cloud_after_save(self):
+        # دفع تلقائي بعد كل حفظ ما دام مسجلاً؛ دون نت يُحفظ معلّقاً
+        if self._cloud_suppress or not self._cloud_sync or \
+                not self._cloud_sync.access_token:
+            return
+        with self._cloud_lock:
+            if self._cloud_busy:
+                self._cloud_dirty = True
+                return
+            self._cloud_busy = True
+        threading.Thread(target=self._cloud_push_worker,
+                         args=(False,), daemon=True).start()
+
+    def _cloud_push_worker(self, manual, force=False):
+        try:
+            settings = self._cloud_settings()
+            expected = int(settings.get("version", 0) or 0)
+            if force:
+                remote = self._cloud_sync.pull()
+                expected = int(remote["version"]) if remote else 0
+            payload = cloud_collect()
+            queue_file = PendingQueue(CLOUD_PENDING_FILE)
+            version = queue_file.push_or_queue(
+                self._cloud_sync, payload, expected, "pc")
+            if version is None:
+                self._cloud_queue.put(
+                    ("info", "لا نت الآن: حُفظ الدفع معلّقاً ويُرفع "
+                             "عند عودة النت."))
+            else:
+                settings["version"] = version
+                settings["last_sync"] = datetime.datetime.now(
+                ).strftime("%Y-%m-%d %H:%M:%S")
+                self._cloud_save_settings(settings)
+                self._cloud_queue.put(
+                    ("ok", "دُفع إلى السحابة ✓ النسخة %d" % version))
+        except ConflictError as exc:
+            self._cloud_queue.put(("conflict", exc))
+        except Exception as exc:
+            self._cloud_queue.put(("error", "تعذر الدفع: %s" % exc))
+        finally:
+            rerun = False
+            with self._cloud_lock:
+                self._cloud_busy = False
+                if self._cloud_dirty and not manual:
+                    self._cloud_dirty = False
+                    self._cloud_busy = True
+                    rerun = True
+            if rerun:
+                threading.Thread(target=self._cloud_push_worker,
+                                 args=(False,), daemon=True).start()
+
+    def _cloud_pull_worker(self):
+        try:
+            remote = self._cloud_sync.pull()
+            if not remote:
+                self._cloud_queue.put(
+                    ("info", "السحابة فارغة بعد: ادفع أولاً من هذا الجهاز."))
+                return
+            backup = cloud_apply(remote["data"])
+            settings = self._cloud_settings()
+            settings["version"] = int(remote["version"])
+            settings["last_sync"] = datetime.datetime.now(
+            ).strftime("%Y-%m-%d %H:%M:%S")
+            self._cloud_save_settings(settings)
+            self._cloud_queue.put(
+                ("pulled", "سُحب من السحابة ✓ النسخة %d — نسختك المحلية "
+                           "قبل الاستبدال محفوظة في:\n%s"
+                 % (remote["version"], backup)))
+        except Exception as exc:
+            self._cloud_queue.put(("error", "تعذر السحب: %s" % exc))
+
+    def _drain_cloud_queue(self):
+        try:
+            kind, value = self._cloud_queue.get_nowait()
+        except queue.Empty:
+            self.after(1000, self._drain_cloud_queue)
+            return
+        if kind == "conflict":
+            self._cloud_conflict_dialog(value)
+        elif kind == "pulled":
+            self._cloud_suppress = True
+            try:
+                self.data.switch(self.data.year, self.data.month)
+            finally:
+                self._cloud_suppress = False
+            self.refresh_grid()
+            self.bot_status.set(value)
+            messagebox.showinfo("المزامنة السحابية", value)
+            self.data.log("سحب من السحابة")
+        elif kind == "ok":
+            self.bot_status.set(value)
+            self.data.log(value)
+        elif kind == "error":
+            self.bot_status.set(value)
+            messagebox.showwarning("المزامنة السحابية", value)
+        else:
+            self.bot_status.set(value)
+        self.after(1000, self._drain_cloud_queue)
+
+    def _cloud_conflict_dialog(self, exc):
+        # اختيار يدوي صريح فقط، ولا اختيار تلقائي أبداً
+        remote_v = exc.remote.get("version") if exc.remote else "؟"
+        answer = messagebox.askyesnocancel(
+            "تعارض مزامنة — لم يُدهس شيء",
+            "السحابة أحدث (النسخة %s) من نسختك المعروفة، فلم يُكتب "
+            "فوقها شيء، ونسختك المحلية محفوظة احتياطياً في:\n%s\n\n"
+            "نعم = أخذ نسخة السحابة (مع نسخة احتياطية من المحلي)\n"
+            "لا = دفع المحلي فوق السحابة\n"
+            "إلغاء = لا شيء الآن" % (remote_v, exc.backup_path or ""))
+        if answer is True:
+            if messagebox.askyesno(
+                    "تأكيد أخذ السحابة",
+                    "سيُستبدل المحلي بنسخة السحابة بعد حفظ نسخة "
+                    "احتياطية بتاريخها. متأكد؟"):
+                threading.Thread(target=self._cloud_pull_worker,
+                                 daemon=True).start()
+        elif answer is False:
+            if messagebox.askyesno(
+                    "تأكيد دفع المحلي",
+                    "ستُكتب بيانات هذا الجهاز فوق نسخة السحابة "
+                    "الأحدث. هذا اختيارك الصريح. متأكد؟") and \
+                    messagebox.askyesno(
+                    "تأكيد ثانٍ",
+                    "تأكيد أخير: دفع المحلي فوق السحابة؟"):
+                threading.Thread(target=self._cloud_push_worker,
+                                 args=(True, True), daemon=True).start()
+
+    def _cloud_window(self):
+        win = self._single_window("cloud")
+        if win is None:
+            return
+        win.title("☁️ المزامنة السحابية")
+        win.geometry("560x520")
+        settings = self._cloud_settings()
+        tk.Label(win, text="مزامنة الكمبيوتر ولوحة الجوال على نفس البيانات",
+                 font=("Segoe UI", 13, "bold")).pack(pady=10)
+        fields = {}
+        for label, key, default, secret in (
+                ("رابط المشروع", "url", CLOUD_URL, False),
+                ("المفتاح العام anon (يدخله المستخدم مرة)", "anon_key",
+                 "", False),
+                ("البريد", "email", "", False),
+                ("كلمة المرور (لا تُحفظ أبداً)", "password", "", True)):
+            tk.Label(win, text=label, font=("Segoe UI", 11)).pack(
+                anchor="e", padx=16)
+            entry = tk.Entry(win, font=("Segoe UI", 12), width=52,
+                             show="*" if secret else "")
+            entry.insert(0, settings.get(key, default) or default
+                         if key == "url" else settings.get(key, ""))
+            entry.pack(padx=16, pady=3)
+            fields[key] = entry
+        status = tk.Label(win, text=self._cloud_status_text(),
+                          font=("Segoe UI", 11, "bold"), fg="#0F766E",
+                          wraplength=520)
+        status.pack(pady=8)
+
+        def refresh_status():
+            status.config(text=self._cloud_status_text())
+
+        def login():
+            url = fields["url"].get().strip() or CLOUD_URL
+            anon = fields["anon_key"].get().strip()
+            email = fields["email"].get().strip()
+            password = fields["password"].get()
+            if not anon or not email or not password:
+                messagebox.showwarning(
+                    "المزامنة السحابية",
+                    "أدخل المفتاح العام والبريد وكلمة المرور.")
+                return
+            saved = self._cloud_settings()
+            saved.update({"url": url, "anon_key": anon, "email": email})
+            self._cloud_save_settings(saved)
+            sync = CloudSync(url, anon, backup_dir=script_dir())
+
+            def worker():
+                try:
+                    sync.login(email, password)
+                    self._cloud_sync = sync
+                    # رفع أي معلّق من انقطاع نت سابق
+                    try:
+                        version = PendingQueue(
+                            CLOUD_PENDING_FILE).flush(sync)
+                        if version:
+                            st = self._cloud_settings()
+                            st["version"] = version
+                            st["last_sync"] = datetime.datetime.now(
+                            ).strftime("%Y-%m-%d %H:%M:%S")
+                            self._cloud_save_settings(st)
+                    except ConflictError as exc:
+                        self._cloud_queue.put(("conflict", exc))
+                    self._cloud_queue.put(
+                        ("info", "سُجل الدخول إلى السحابة ✓"))
+                except Exception as exc:
+                    self._cloud_queue.put(
+                        ("error", "تعذر تسجيل الدخول: %s" % exc))
+            fields["password"].delete(0, "end")
+            threading.Thread(target=worker, daemon=True).start()
+            win.after(1500, refresh_status)
+
+        def need_login():
+            if not self._cloud_sync or not self._cloud_sync.access_token:
+                messagebox.showwarning("المزامنة السحابية",
+                                       "سجّل الدخول أولاً.")
+                return True
+            return False
+
+        def pull():
+            if need_login():
+                return
+            if messagebox.askyesno(
+                    "سحب من السحابة",
+                    "سيُستبدل المحلي بنسخة السحابة، وقبلها تُحفظ "
+                    "نسخة احتياطية بتاريخها. متابعة؟"):
+                threading.Thread(target=self._cloud_pull_worker,
+                                 daemon=True).start()
+                win.after(1500, refresh_status)
+
+        def push():
+            if need_login():
+                return
+            self.data.save()
+            threading.Thread(target=self._cloud_push_worker,
+                             args=(True,), daemon=True).start()
+            win.after(1500, refresh_status)
+
+        row = tk.Frame(win)
+        row.pack(pady=8)
+        for text, command in (("تسجيل دخول", login),
+                              ("سحب من السحابة", pull),
+                              ("دفع إلى السحابة", push)):
+            tk.Button(row, text=text, command=command,
+                      font=("Segoe UI", 12, "bold")).pack(
+                          side="right", padx=6)
+        tk.Label(win, text="بعد تسجيل الدخول يُدفع تلقائياً بعد كل حفظ، "
+                           "وعند انقطاع النت يُحفظ معلّقاً. لا يُرفع "
+                           "توكن البوت ولا كلمة المرور أبداً.",
+                 font=("Segoe UI", 10), fg="#6B7280",
+                 wraplength=520).pack(pady=6)
+
     def _build(self):
         top = tk.Frame(self, bg="#0F766E")
         top.pack(fill="x")
@@ -2273,6 +2784,9 @@ class App(tk.Tk):
         tk.Button(buttons, text="المشرفون", command=self._supervisors_window
                    ).pack(side="right", padx=3, pady=4)
         tk.Button(buttons, text="إعدادات البوت", command=self._bot_settings
+                   ).pack(side="right", padx=3, pady=4)
+        tk.Button(buttons, text="☁️ المزامنة السحابية",
+                  command=self._cloud_window
                    ).pack(side="right", padx=3, pady=4)
         tk.Button(buttons, text="تصفية عامل", command=self._settle_dialog
                    ).pack(side="right", padx=3, pady=4)
