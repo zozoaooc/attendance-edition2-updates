@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.51"
+EDITION2_VERSION = "2.52"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
                      "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
@@ -94,6 +94,7 @@ def script_dir():
         return os.getcwd()
 
 
+BASE = script_dir()
 DATA_FILE = os.path.join(script_dir(), "kashf_data.json")
 BOT_FILE = os.path.join(script_dir(), "kashf2_bot.json")
 SETTLED_FILE = os.path.join(script_dir(), "kashf2_settled.json")
