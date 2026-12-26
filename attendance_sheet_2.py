@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.52"
+EDITION2_VERSION = "2.53"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
                      "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
@@ -276,6 +276,21 @@ class Data:
         self.employees = period["employees"]
         self.reset_shifts_once()
         self.apply_shifts()
+
+    def adopt_previous_roster(self):
+        """اعتماد عمال وترتيب الشهر السابق في هذا الكشف."""
+        data = self._read_file()
+        sheet2 = self._sheet2(data)
+        key = period_key(self.year, self.month)
+        earlier = [k for k in sorted(sheet2["periods"]) if k < key]
+        if not earlier:
+            return 0
+        prev = sheet2["periods"][earlier[-1]]["employees"]
+        names = [e.get("name", "") for e in prev]
+        self.employees = self._apply_roster(self.employees, names)
+        self.save()
+        self.log("اعتماد عمال وترتيب الشهر السابق في كشف %s" % key)
+        return sum(1 for n in names if n.strip())
 
     def _ensure_period(self, sheet2):
         key = period_key(self.year, self.month)
@@ -2157,6 +2172,9 @@ class App(tk.Tk):
                       side="right", padx=3, pady=4)
         tk.Button(buttons, text="فحص التحديث", command=self._manual_update
                    ).pack(side="right", padx=3, pady=4)
+        tk.Button(buttons, text="اعتماد ترتيب الشهر السابق",
+                  command=self._adopt_previous).pack(
+                      side="right", padx=3, pady=4)
         tk.Button(buttons, text="ترتيب العمال", command=self._compact_workers
                    ).pack(side="right", padx=3, pady=4)
         tk.Button(buttons, text="السجل", command=self._log_window
@@ -2865,6 +2883,18 @@ class App(tk.Tk):
         self._update_manual = True
         self.bot_status.set("جارٍ فحص التحديث من GitHub...")
         threading.Thread(target=self._update_worker, daemon=True).start()
+
+    def _adopt_previous(self):
+        if not messagebox.askyesno(
+                "اعتماد ترتيب الشهر السابق",
+                "سيعتمد هذا الكشف عمال وترتيب الشهر السابق كما "
+                "حذفت وأزلت ورتبت فيه، وحضور كل عامل يتبع اسمه.\n"
+                "أكمل؟"):
+            return
+        count = self.data.adopt_previous_roster()
+        self.refresh_grid()
+        self.bot_status.set(
+            "اعتُمد ترتيب الشهر السابق: %d عاملاً ✓" % count)
 
     def _compact_workers(self):
         if not messagebox.askyesno(
