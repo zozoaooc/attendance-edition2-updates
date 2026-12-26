@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.50"
+EDITION2_VERSION = "2.51"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
                      "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
@@ -221,6 +221,26 @@ class Data:
             if str(emp_number(i)) in mapping:
                 emp["shifts"] = int(mapping[str(emp_number(i))])
 
+    def _apply_roster(self, employees, names):
+        """ترتيب كشف على أسماء كشف آخر، وحضور كل عامل يتبع اسمه."""
+        by_name = {}
+        for emp in employees:
+            name = emp.get("name", "").strip()
+            if name and name not in by_name:
+                by_name[name] = emp
+        result = []
+        for name in names:
+            emp = by_name.pop(name, None)
+            if emp is None:
+                emp = {"name": name, "off": "", "section": "الرجال",
+                       "days": {}}
+            emp["name"] = name
+            result.append(emp)
+        while len(result) < 100:
+            result.append({"name": "", "off": "", "section": "الرجال",
+                           "days": {}})
+        return result[:100]
+
     def load(self):
         data = self._read_file()
         sheet2 = self._sheet2(data)
@@ -229,6 +249,29 @@ class Data:
         self.year, self.month = today_period()
         self._ensure_period(sheet2)
         period = sheet2["periods"][period_key(self.year, self.month)]
+        # إصلاح مرة واحدة: كشف الشهر الجديد أخذ أسماء قديمة قبل
+        # حذف/إزالة عمال في الشهر الذي قبله، فيعتمد ترتيب الشهر
+        # السابق وحضور كل عامل يتبع اسمه.
+        marker = os.path.join(BASE, "kashf2_roster_sync.json")
+        seeded = {}
+        if os.path.exists(marker):
+            try:
+                seeded = json.loads(open(marker, encoding="utf-8").read())
+            except Exception:
+                seeded = {}
+        key = period_key(self.year, self.month)
+        if seeded.get("seeded") != key:
+            earlier = [k for k in sorted(sheet2["periods"]) if k < key]
+            if earlier:
+                prev = sheet2["periods"][earlier[-1]]["employees"]
+                names = [e.get("name", "") for e in prev]
+                if names != [e.get("name", "")
+                             for e in period["employees"]]:
+                    period["employees"] = self._apply_roster(
+                        period["employees"], names)
+                    self._ensure_period(sheet2)
+            with open(marker, "w", encoding="utf-8") as f:
+                json.dump({"seeded": key}, f)
         self.employees = period["employees"]
         self.reset_shifts_once()
         self.apply_shifts()
@@ -274,6 +317,14 @@ class Data:
         sheet2.setdefault("periods", {})[key] = {
             "year": self.year, "month": self.month,
             "employees": self.employees}
+        # أي تغيير في العمال يظهر نفسه في الكشوف التي بعده:
+        # حذف وإزالة وترتيب وإضافة تنعكس على الشهور التالية،
+        # وحضور كل عامل فيها يتبع اسمه.
+        names = [e.get("name", "") for e in self.employees]
+        for other_key, other in sheet2["periods"].items():
+            if other_key > key:
+                other["employees"] = self._apply_roster(
+                    other.get("employees", []), names)
         # لا نغيّر فترة فتح الإصدار الأول؛ نضعها فقط إن لم توجد.
         sheet2.setdefault("current_period", key)
         tmp = DATA_FILE + ".tmp2"
