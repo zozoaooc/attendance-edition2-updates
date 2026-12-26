@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.57"
+EDITION2_VERSION = "2.58"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
                      "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
@@ -622,6 +622,25 @@ class Data:
                                        source=source)
                     if label:
                         return label + " ليوم %d" % prev_day
+                elif day == 26:
+                    # أول يوم في الشهر الجديد وخروجه عن دوام يوم 25
+                    # في الشهر الماضي: يُسجل في كشف الشهر الماضي
+                    name = emp.get("name", "")
+                    cur_year, cur_month = self.year, self.month
+                    prev_month = cur_month - 1 or 12
+                    prev_year = cur_year - (1 if cur_month == 1 else 0)
+                    self.switch(prev_year, prev_month)
+                    try:
+                        prev_idx = next(
+                            (i for i, e in enumerate(self.employees)
+                             if e.get("name", "") == name), None)
+                        label = (self.punch(prev_idx, kind, 25, time_text,
+                                            source=source)
+                                 if prev_idx is not None else None)
+                    finally:
+                        self.switch(cur_year, cur_month)
+                    if label:
+                        return label + " ليوم 25 من الشهر الماضي"
             return None
         punches[slot] = time_text
         late = False
