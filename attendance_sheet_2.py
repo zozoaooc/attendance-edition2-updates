@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.48"
+EDITION2_VERSION = "2.49"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
                      "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
@@ -848,15 +848,17 @@ class Bot:
 
     def main_buttons(self):
         return [[("🟢 دخول", "punch:in"), ("🔴 خروج", "punch:out")],
-                [("✅ تحضير يومي", "mode:today"),
-                 ("📅 تحضير يوم معين", "mode:day")],
+                [("🟢 دخول جماعي لليوم", "bulk_entry"),
+                 ("🔴 خروج جماعي لليوم", "bulk_exit")],
+                [("📅 تحضير يوم معين", "mode:day"),
+                 ("📝 تحضير جماعي ليوم", "bulk")],
+                [("❌ غياب جماعي", "bulk_absent"),
+                 ("✏️ تعديل تحضير عامل", "edit")],
+                [("⏳ لم يُحضّروا اليوم", "missing"),
+                 ("🚪 من لم يخرج", "no_exit")],
                 [("📋 قائمة العمال", "list"),
                  ("📊 ملخص اليوم", "summary")],
-                [("📝 تحضير جماعي ليوم", "bulk"),
-                 ("✏️ تعديل تحضير عامل", "edit")],
-                [("🔴 خروج جماعي لليوم", "bulk_exit"),
-                 ("🔁 تغيير شفت عامل", "change_shift")],
-                [
+                [("🔁 تغيير شفت عامل", "change_shift"),
                  ("🔄 تحديث", "refresh")]]
 
     def status_buttons(self, edit=False):
@@ -947,6 +949,10 @@ class Bot:
                 "✏️ تعديل تحضير عامل": "تعديل",
                 "🔁 تغيير شفت عامل": "تغيير الشفت",
                 "🔴 خروج جماعي لليوم": "خروج جماعي",
+                "🟢 دخول جماعي لليوم": "دخول جماعي",
+                "❌ غياب جماعي": "غياب جماعي",
+                "⏳ لم يُحضّروا اليوم": "لم يحضروا",
+                "🚪 من لم يخرج": "من لم يخرج",
                 "🟢 دخول": "دخول", "🔴 خروج": "خروج",
                 "🟢 اعتماد دخول": "اعتماد دخول",
                 "🔴 اعتماد خروج": "اعتماد خروج",
@@ -1441,8 +1447,119 @@ class Bot:
             self.states.pop(chat_id, None)
             self.data.switch(self.data.year, self.data.month)
             self.on_change()
-            self.send(chat_id, "تم التحديث ✓\n" + self.summary_text(),
+            lines = ["تم التحديث ✓ حُدّث الأشخاص والأزرار.",
+                     "كل العمال:"]
+            for i, emp in enumerate(self.data.employees):
+                if emp.get("name", "").strip():
+                    lines.append("%d — %s (%s)"
+                                 % (emp_number(i), emp["name"],
+                                    self.data.shift_label(i)))
+            self.send(chat_id, "\n".join(lines),
                       buttons=self.main_buttons())
+            return
+        if text == "لم يحضروا":
+            self.states.pop(chat_id, None)
+            day = datetime.date.today().day
+            lines = ["⏳ لم يُحضّروا اليوم %d:" % day]
+            for i, emp in enumerate(self.data.employees):
+                if (emp.get("name", "").strip()
+                        and not emp.get("days", {}).get(str(day))):
+                    lines.append("%d — %s" % (emp_number(i), emp["name"]))
+            if len(lines) == 1:
+                lines.append("الكل محضّر ✓")
+            self.send(chat_id, "\n".join(lines),
+                      buttons=self.main_buttons())
+            return
+        if text == "من لم يخرج":
+            self.states.pop(chat_id, None)
+            day = datetime.date.today().day
+            lines = ["🚪 دخل ولم يخرج اليوم %d:" % day]
+            for i, emp in enumerate(self.data.employees):
+                if not emp.get("name", "").strip():
+                    continue
+                punches = emp.get("punches", {}).get(str(day), {})
+                shifts = int(emp.get("shifts", 1) or 1)
+                if ((punches.get("in1") and not punches.get("out1"))
+                        or (shifts == 2 and punches.get("in2")
+                            and not punches.get("out2"))):
+                    lines.append("%d — %s" % (emp_number(i), emp["name"]))
+            if len(lines) == 1:
+                lines.append("لا أحد، الكل خرج ✓")
+            self.send(chat_id, "\n".join(lines),
+                      buttons=self.main_buttons())
+            return
+        if text in ("دخول جماعي", "غياب جماعي"):
+            kind = "in" if text == "دخول جماعي" else "absent"
+            self.states[chat_id] = {"step": "bulk_kind", "kind": kind,
+                                    "count": 0}
+            self.send(chat_id,
+                      "%s لليوم: أرسل أرقام العمال، رقماً أو أرقاماً "
+                      "كثيرة في رسالة واحدة، ثم «✔ انتهاء»."
+                      % ("دخول جماعي" if kind == "in" else "غياب جماعي"),
+                      buttons=[[("✔ انتهاء", "finish")]])
+            return
+        if state and state.get("step") == "bulk_kind":
+            if text == "انتهاء":
+                count = state.get("count", 0)
+                self.states.pop(chat_id, None)
+                self.send(chat_id, "انتهى: %d عاملاً ✓" % count,
+                          buttons=self.main_buttons())
+                return
+            numbers = [int(n) for n in re.findall(r"\d{4}", text)]
+            if numbers:
+                done, skipped = [], []
+                supervisor = self.settings.get("names", {}).get(
+                    str(chat_id), "مشرف")
+                day = datetime.date.today().day
+                for number in numbers:
+                    found = False
+                    for i, emp in enumerate(self.data.employees):
+                        if emp_number(i) == number and emp.get(
+                                "name", "").strip():
+                            found = True
+                            if state["kind"] == "in":
+                                label = self.data.punch(
+                                    i, "in", day, time_text,
+                                    source="البوت — %s" % supervisor)
+                                if label is None:
+                                    skipped.append(
+                                        "%d %s (دخوله مسجل من قبل)"
+                                        % (number, emp["name"]))
+                                else:
+                                    state["count"] += 1
+                                    done.append("%d %s %s"
+                                                % (number, emp["name"],
+                                                   label))
+                            else:
+                                if emp.get("days", {}).get(str(day)):
+                                    skipped.append(
+                                        "%d %s (محضّر من قبل: %s)"
+                                        % (number, emp["name"],
+                                           emp["days"][str(day)]))
+                                else:
+                                    self.data.set_status(
+                                        i, day, "غائب", time_text,
+                                        source="البوت — %s" % supervisor)
+                                    state["count"] += 1
+                                    done.append("%d %s غائب"
+                                                % (number, emp["name"]))
+                            break
+                    if not found:
+                        skipped.append("%d (لا يوجد عامل)" % number)
+                self.on_change()
+                lines = []
+                if done:
+                    lines.append("✓ الساعة %s:\n%s"
+                                 % (time_text, "\n".join(done)))
+                if skipped:
+                    lines.append("⚠️ لم يُسجل:\n%s" % "\n".join(skipped))
+                lines.append("المجموع %d. أرسل أرقاماً أخرى أو "
+                             "«✔ انتهاء»." % state.get("count", 0))
+                self.send(chat_id, "\n".join(lines),
+                          buttons=[[("✔ انتهاء", "finish")]])
+                return
+            self.send(chat_id, "أرسل أرقام العمال، أو «✔ انتهاء».",
+                      buttons=[[("✔ انتهاء", "finish")]])
             return
         if text == "الرئيسية":
             self.states.pop(chat_id, None)
