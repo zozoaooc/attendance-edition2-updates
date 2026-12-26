@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.60"
+EDITION2_VERSION = "2.61"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
                      "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
@@ -1509,6 +1509,13 @@ class Bot:
                       buttons=self.status_buttons(edit=True))
             return
         if text == "جماعي":
+            if chat_id not in self.settings.get(
+                    "bulk_permission", []):
+                self.send(chat_id,
+                          "«تحضير جماعي ليوم» صلاحية تُمنح من المدير "
+                          "فقط، وليست ممنوحة لك.",
+                          buttons=self.main_buttons())
+                return
             self.states[chat_id] = {"step": "bulk_day"}
             self.send(chat_id, "تحضير جماعي: اختر اليوم أولاً:",
                       buttons=self.day_buttons())
@@ -3389,7 +3396,11 @@ class App(tk.Tk):
         box.pack(padx=12, pady=4, fill="both", expand=True)
         for chat_id in supervisors:
             label = names.get(str(chat_id)) or "مشرف"
-            box.insert("end", "%s — %s (لونه في الكشف)" % (label, chat_id))
+            perm = (" — ✓ صلاحية تحضير جماعي ليوم"
+                    if chat_id in self.bot.settings.get(
+                        "bulk_permission", []) else "")
+            box.insert("end", "%s — %s (لونه في الكشف)%s"
+                       % (label, chat_id, perm))
             color = supervisor_color("البوت — %s" % label)
             if color:
                 box.itemconfig("end", bg=color)
@@ -3447,8 +3458,31 @@ class App(tk.Tk):
             tk.Button(dialog, text="حفظ الاسم", command=save_name,
                       font=("Segoe UI", 12, "bold")).pack(pady=10)
 
+        def toggle_bulk():
+            selection = box.curselection()
+            if not selection or not supervisors:
+                messagebox.showwarning("المشرفون", "اختر مشرفاً من القائمة.")
+                return
+            chat_id = supervisors[selection[0]]
+            label = names.get(str(chat_id)) or chat_id
+            granted = self.bot.settings.setdefault("bulk_permission", [])
+            if chat_id in granted:
+                granted.remove(chat_id)
+                action = "سحب"
+            else:
+                granted.append(chat_id)
+                action = "منح"
+            self.bot.save_settings()
+            self.data.log("%s صلاحية تحضير جماعي ليوم للمشرف %s"
+                          % (action, label))
+            win.destroy()
+            self._supervisors_window()
+
         actions = tk.Frame(win)
         actions.pack(pady=6)
+        tk.Button(actions, text="منح/سحب صلاحية تحضير جماعي",
+                  command=toggle_bulk,
+                  font=("Segoe UI", 12, "bold")).pack(side="right", padx=6)
         tk.Button(actions, text="✏️ تحرير الاسم", command=edit_name,
                   font=("Segoe UI", 12, "bold")).pack(side="right", padx=6)
         tk.Button(actions, text="إلغاء ربط المختار",
