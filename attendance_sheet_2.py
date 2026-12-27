@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.79"
+EDITION2_VERSION = "2.80"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
                      "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
@@ -139,6 +139,86 @@ def night_exception_text(exc):
               "مغرباً" if start_hour >= 18 else "عصراً")
     return ("عمل ليلاً حتى %s فجراً، دوامه %s %s"
             % (_clock12(exc["end"]), _clock12(exc["start"]), suffix))
+
+
+# ---- «نسيت تحضيره»: تصحيح دخول/خروج منسي بوقته الفعلي ----
+# نموذج البيانات المتفق عليه مع بوت التابلت: داخل سجل العامل في
+# sheet2 حقل corrections قاموس بمفتاح رقم اليوم نصاً، قيمته قائمة
+# عناصر {"kind": "in"|"out", "actual": "HH:MM",
+# "corrected_at": "HH:MM", "by": "اسم المشرف", "reason": "..."}
+# ويدخل مزامنة السحابة مع بيانات العامل في kashf_data.json،
+# وتوكن البوت لا يدخلها أبداً.
+def parse_clock_time(text):
+    """وقت فعلي يدوي «9:05» أو «٩:٠٥» أو «18:10» (24 ساعة).
+    يرجع «HH:MM» أو None إن كان خاطئاً."""
+    text = str(text or "").strip().translate(str.maketrans(
+        "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"))
+    match = re.fullmatch(r"(\d{1,2})\s*[:：.٫]\s*(\d{1,2})", text)
+    if not match:
+        match = re.fullmatch(r"(\d{1,2})", text)
+        if not match:
+            return None
+        hour, minute = int(match.group(1)), 0
+    else:
+        hour, minute = int(match.group(1)), int(match.group(2))
+    if hour > 23 or minute > 59:
+        return None
+    return "%02d:%02d" % (hour, minute)
+
+
+def arabic_clock(time_text):
+    """«09:05» ← «9:05 صباحاً»، «18:10» ← «6:10 مغرباً»."""
+    parsed = parse_clock_time(time_text)
+    if not parsed:
+        return str(time_text)
+    hour = int(parsed[:2])
+    if 5 <= hour < 12:
+        suffix = "صباحاً"
+    elif hour == 12 or hour == 13:
+        suffix = "ظهراً"
+    elif 14 <= hour < 18:
+        suffix = "عصراً"
+    elif 18 <= hour < 20:
+        suffix = "مغرباً"
+    else:
+        suffix = "ليلاً"
+    return "%d:%s %s" % (hour % 12 or 12, parsed[3:5], suffix)
+
+
+def corrections_of(emp, day):
+    """تصحيحات «نسيت تحضيره» لعامل في يوم بعينه (قائمة سليمة فقط)."""
+    if not isinstance(emp, dict):
+        return []
+    items = (emp.get("corrections") or {}).get(str(day))
+    if not isinstance(items, list):
+        return []
+    return [item for item in items if isinstance(item, dict)
+            and item.get("kind") in ("in", "out")
+            and parse_clock_time(item.get("actual", ""))]
+
+
+def correction_text(number, name, item):
+    """«صُحح دخول 1030 — كمال، الوقت الفعلي 9:05 صباحاً، صُحح
+    الساعة 6:10 مغرباً بواسطة المشرف فلان، السبب: نسيان المشرف»."""
+    by = str(item.get("by", "") or "").strip()
+    who = ("بواسطة البرنامج" if by in ("", "البرنامج")
+           else "بواسطة المشرف %s" % by)
+    return ("صُحح %s %s — %s، الوقت الفعلي %s، صُحح الساعة %s %s، "
+            "السبب: %s"
+            % ("دخول" if item.get("kind") == "in" else "خروج",
+               number, name, arabic_clock(item.get("actual", "")),
+               arabic_clock(item.get("corrected_at", "")), who,
+               item.get("reason", "") or "—"))
+
+
+def period_date(year, month, day):
+    """تاريخ يوم من فترة كشف (26 من شهر الفترة إلى 25 من التالي)."""
+    if day >= 26:
+        return datetime.date(year, month, day)
+    month += 1
+    if month > 12:
+        month, year = 1, year + 1
+    return datetime.date(year, month, day)
 
 
 def script_dir():
@@ -750,7 +830,7 @@ class Data:
                             emp_number(idx)))
             emps[target] = {"name": name, "off": "", "section": "الرجال",
                             "days": {}, "times": {}, "punches": {},
-                            "marked_by": {}}
+                            "marked_by": {}, "corrections": {}}
             added += 1
         if added:
             tmp = DATA_FILE + ".tmp2"
@@ -777,7 +857,7 @@ class Data:
                     periods[key]["employees"][i] = {
                         "name": "", "off": "", "section": "الرجال",
                         "days": {}, "times": {}, "punches": {},
-                        "marked_by": {}}
+                        "marked_by": {}, "corrections": {}}
                     cleared += 1
         if cleared:
             tmp = DATA_FILE + ".tmp2"
@@ -851,7 +931,8 @@ class Data:
         record = {"name": name, "number": emp_number(idx),
                   "date": datetime.date.today().isoformat(),
                   "period": period_key(self.year, self.month),
-                  "days": dict(emp.get("days", {}))}
+                  "days": dict(emp.get("days", {})),
+                  "corrections": dict(emp.get("corrections", {}))}
         settled = self.settled_list()
         settled.append(record)
         tmp = SETTLED_FILE + ".tmp"
@@ -862,6 +943,7 @@ class Data:
         emp["off"] = ""
         emp["days"] = {str(d): "" for d in period_days(self.year, self.month)}
         emp["night_exceptions"] = {}
+        emp["corrections"] = {}
         self.clear_shift(idx)
         self.save()
         self.clear_worker_forward(name)
@@ -946,7 +1028,8 @@ class Data:
                   "times": dict(emp.get("times", {})),
                   "punches": dict(emp.get("punches", {})),
                   "night_exceptions": dict(
-                      emp.get("night_exceptions", {}))}
+                      emp.get("night_exceptions", {})),
+                  "corrections": dict(emp.get("corrections", {}))}
         removed = self.removed_list()
         removed.append(record)
         self._save_removed(removed)
@@ -956,6 +1039,7 @@ class Data:
         emp["times"] = {}
         emp["punches"] = {}
         emp["night_exceptions"] = {}
+        emp["corrections"] = {}
         self.clear_shift(idx)
         self.save()
         self.clear_worker_forward(name)
@@ -987,12 +1071,14 @@ class Data:
             emp["punches"] = dict(record.get("punches", {}))
             emp["night_exceptions"] = dict(
                 record.get("night_exceptions", {}))
+            emp["corrections"] = dict(record.get("corrections", {}))
         else:
             emp["days"] = {str(d): "" for d in period_days(
                 self.year, self.month)}
             emp["times"] = {}
             emp["punches"] = {}
             emp["night_exceptions"] = {}
+            emp["corrections"] = {}
         removed.pop(pos)
         self._save_removed(removed)
         self.save()
@@ -1014,6 +1100,7 @@ class Data:
         emp["times"] = {}
         emp["punches"] = {}
         emp["night_exceptions"] = {}
+        emp["corrections"] = {}
         self.save()
         self.propagate_worker_forward(emp["name"], idx)
         self.log("إضافة عامل على رقم %d — %s" % (emp_number(idx), emp["name"]))
@@ -1026,6 +1113,7 @@ class Data:
         self.employees[idx]["days"] = {
             str(d): "" for d in period_days(self.year, self.month)}
         self.employees[idx]["night_exceptions"] = {}
+        self.employees[idx]["corrections"] = {}
         self.clear_shift(idx)
         self.save()
         self.clear_worker_forward(name)
@@ -1159,6 +1247,147 @@ class Data:
                     self.month, self.year, night_exception_text(exc)),
                  source=source)
         return True
+
+    def _correction_plan(self, idx, kind, day, actual):
+        """يوم التسجيل الفعلي وعائق التصحيح إن وجد.
+        خروج بعد منتصف الليل يُسجل على يوم دخوله لا اليوم الجديد."""
+        emp = self.employees[idx]
+        day = int(day)
+        days = period_days(self.year, self.month)
+
+        def has_open(emp_, d):
+            punches = emp_.get("punches", {}).get(str(d), {})
+            return bool((punches.get("in2") and not punches.get("out2"))
+                        or (punches.get("in1")
+                            and not punches.get("out1")))
+
+        target = day
+        if (kind == "out" and int(actual[:2]) < 6
+                and not has_open(emp, day) and day in days
+                and days.index(day) > 0
+                and has_open(emp, days[days.index(day) - 1])):
+            target = days[days.index(day) - 1]
+        self.apply_shifts()
+        shifts = int(emp.get("shifts", 1) or 1)
+        night = night_exception_of(emp, target)
+        punches = emp.get("punches", {}).get(str(target), {})
+        friday = self.expected_start(shifts, "in1", target) == "14:00"
+        if kind == "in":
+            if night:
+                duplicate = bool(punches.get("in1"))
+            elif shifts == 2 and not friday:
+                duplicate = bool(punches.get("in2") or (
+                    punches.get("in1") and not punches.get("out1")))
+            else:
+                duplicate = bool(punches.get("in1"))
+            if duplicate:
+                return target, ("دخول هذا العامل مسجل من قبل في هذا "
+                                "اليوم، فلا يُصحح دخول مكرر.")
+            return target, None
+        if has_open(emp, target):
+            return target, None
+        if punches.get("in1") or punches.get("in2"):
+            return target, ("خروج هذا العامل مسجل من قبل في هذا "
+                            "اليوم، فلا يُصحح خروج مكرر.")
+        return target, ("لا يوجد دخول مسجل لهذا العامل في هذا اليوم، "
+                        "فلا يمكن تصحيح خروج بلا دخول.")
+
+    def correct_punch(self, idx, kind, day, actual_text, by="",
+                      reason="", corrected_at=None, source="البرنامج",
+                      today=None):
+        """«نسيت تحضيره»: تسجيل دخول/خروج منسي بوقته الفعلي لا وقت
+        التصحيح، بمنطق punch نفسه (تأخير/نصف/حاضر/شفتات/استثناء
+        ليلي)، وحفظ التصحيح في corrections داخل سجل العامل."""
+        actual = parse_clock_time(actual_text)
+        if not actual:
+            return {"ok": False,
+                    "error": "الوقت غير صحيح، اكتبه بالساعة والدقائق "
+                             "مثل 9:05 أو ٩:٠٥ أو 18:10."}
+        corrected = (parse_clock_time(corrected_at) if corrected_at
+                     else datetime.datetime.now().strftime("%H:%M"))
+        if not corrected:
+            corrected = datetime.datetime.now().strftime("%H:%M")
+        today = today or datetime.date.today()
+        emp = self.employees[idx]
+        if not emp.get("name", "").strip():
+            return {"ok": False, "error": "لا يوجد عامل في هذه الخانة."}
+        day = int(day)
+        # خروج بعد منتصف الليل عن دوام يوم 25 والكشف على الشهر
+        # الجديد: يُسجل في كشف الشهر الماضي على يوم دخوله
+        if (kind == "out" and int(actual[:2]) < 6 and day == 26):
+            punches = emp.get("punches", {}).get("26", {})
+            if not ((punches.get("in1") and not punches.get("out1"))
+                    or (punches.get("in2")
+                        and not punches.get("out2"))):
+                name = emp.get("name", "")
+                cur_year, cur_month = self.year, self.month
+                prev_month = cur_month - 1 or 12
+                prev_year = cur_year - (1 if cur_month == 1 else 0)
+                self.switch(prev_year, prev_month)
+                try:
+                    prev_idx = next(
+                        (i for i, e in enumerate(self.employees)
+                         if e.get("name", "") == name), None)
+                    if prev_idx is not None:
+                        prev_punches = self.employees[prev_idx].get(
+                            "punches", {}).get("25", {})
+                        if ((prev_punches.get("in1")
+                                and not prev_punches.get("out1"))
+                                or (prev_punches.get("in2")
+                                    and not prev_punches.get("out2"))):
+                            return self.correct_punch(
+                                prev_idx, kind, 25, actual, by=by,
+                                reason=reason, corrected_at=corrected,
+                                source=source, today=today)
+                finally:
+                    self.switch(cur_year, cur_month)
+        target, blocker = self._correction_plan(idx, kind, day, actual)
+        # المستقبلي مرفوض: يوم سابق أي وقت فيه مقبول، واليوم لا
+        # وقت بعد ساعة التصحيح، ويوم لم يأتِ بعد لا تصحيح فيه.
+        # خروج بعد منتصف الليل المختار يومه الجديد وقته الفعلي
+        # فجر اليوم المختار وإن سُجل على يوم دخوله أمس.
+        effective = period_date(self.year, self.month, day)
+        actual_min = int(actual[:2]) * 60 + int(actual[3:5])
+        corrected_min = int(corrected[:2]) * 60 + int(corrected[3:5])
+        if effective > today or (effective == today
+                                 and actual_min > corrected_min):
+            return {"ok": False, "future": True,
+                    "error": "الوقت الفعلي في المستقبل، لم يُسجل شيء. "
+                             "اكتب الوقت الذي حدث فيه فعلاً."}
+        if blocker:
+            return {"ok": False, "error": blocker}
+        on_save = self.on_save
+        self.on_save = None  # دفع سحابي واحد بعد اكتمال التصحيح
+        try:
+            label = self.punch(idx, kind, target, actual,
+                               source=source)
+        finally:
+            self.on_save = on_save
+        if label is None:
+            return {"ok": False,
+                    "error": "لا يوجد %s متاح لهذا العامل في هذا "
+                             "اليوم، ولم يُسجل شيء."
+                             % ("دخول" if kind == "in" else "خروج")}
+        item = {"kind": kind, "actual": actual,
+                "corrected_at": corrected, "by": by or "",
+                "reason": reason or ""}
+        emp = self.employees[idx]
+        corrections = emp.setdefault("corrections", {})
+        if not isinstance(corrections, dict):
+            corrections = emp["corrections"] = {}
+        items = corrections.setdefault(str(target), [])
+        if not isinstance(items, list):
+            items = corrections[str(target)] = []
+        items.append(item)
+        self.save()
+        text = correction_text(emp_number(idx), emp.get("name", ""),
+                               item)
+        self.log("%s — يوم %d (%d/%d)"
+                 % (text, target, self.month, self.year),
+                 source=source)
+        return {"ok": True, "label": label, "item": item,
+                "day": target, "text": text,
+                "status": emp.get("days", {}).get(str(target), "")}
 
     def expected_start(self, shifts, slot, day, emp=None):
         """بداية الدوام: شفت واحد 12 ظهراً، شفتان 9 صباحاً و4 عصراً،
@@ -2830,6 +3059,7 @@ class Bot:
         for i in range(0, len(STATUSES), 2):
             rows.append([(STATUSES[j], "status:%d" % j)
                          for j in range(i, min(i + 2, len(STATUSES)))])
+        rows.append([("🕐 نسيت تحضيره", "forgot")])
         if edit:
             rows.append([("🌙 عمل ليلاً", "night")])
             exc = night_exception_of(emp, day) if emp is not None else None
@@ -2870,6 +3100,55 @@ class Bot:
                   % (number, name, day, night_exception_text(exc)),
                   buttons=self.main_buttons(chat_id))
         return exc
+
+    # ---- «نسيت تحضيره» من البوت ----
+    FORGOT_REASONS = ("نسيان المشرف", "انشغال", "سبب آخر")
+
+    def _start_forgot(self, chat_id, idx, number, day):
+        emp = self.data.employees[idx]
+        self.states[chat_id] = {
+            "step": "forgot_kind", "idx": idx, "number": number,
+            "name": emp.get("name", ""), "day": int(day)}
+        self.send(chat_id,
+                  "🕐 نسيت تحضيره: رقم %d — %s — يوم %d\n"
+                  "المنسي دخول أم خروج؟"
+                  % (number, emp.get("name", ""), int(day)),
+                  buttons=[[("🟢 دخول", "forgot_in"),
+                            ("🔴 خروج", "forgot_out")],
+                           [("✖ إلغاء", "cancel")]])
+
+    def _forgot_refresh_alerts(self, day):
+        """يختفي من إشعارات لم يحضر/لم يخرج عند الكل: تحديث
+        رسائل الإشعار المفتوحة لليوم نفسه بآليتها الحالية."""
+        today = self._today()
+        if int(day) == today.day:
+            for key in list(self._absent_local()):
+                if key.startswith(today.isoformat() + "|"):
+                    self.refresh_absent_alert(key, today)
+
+    def _apply_forgot(self, chat_id, state, reason, time_text):
+        supervisor = self.sup_name(chat_id)
+        result = self.data.correct_punch(
+            state["idx"], state["kind"], state["day"],
+            state["actual"], by=supervisor, reason=reason,
+            corrected_at=time_text,
+            source="البوت — %s" % supervisor, today=self._today())
+        self.states.pop(chat_id, None)
+        if not result.get("ok"):
+            self.send(chat_id,
+                      "⚠️ %s" % result.get("error", "لم يُسجل شيء."),
+                      buttons=self.main_buttons(chat_id))
+            return result
+        self.on_change()
+        self._forgot_refresh_alerts(result["day"])
+        if result["day"] != state["day"]:
+            self._forgot_refresh_alerts(state["day"])
+        self.send(chat_id,
+                  "✓ %s\nيوم %d: %s — %s ✓"
+                  % (result["text"], result["day"], result["label"],
+                     result["status"] or "—"),
+                  buttons=self.main_buttons(chat_id))
+        return result
 
     def day_buttons(self):
         days = period_days(self.data.year, self.data.month)
@@ -3077,6 +3356,118 @@ class Bot:
             self._apply_night(chat_id, state["idx"], state["number"],
                               state["name"], state["day"], end)
             return
+        if state and str(state.get("step", "")).startswith("forgot_"):
+            if text in ("الرئيسية", "إلغاء", "انتهاء"):
+                self.states.pop(chat_id, None)
+                self.send(chat_id, "أُلغي تصحيح «نسيت تحضيره»، "
+                                   "لم يُسجل شيء.",
+                          buttons=self.main_buttons(chat_id))
+                return
+            if state["step"] == "forgot_day":
+                days = period_days(self.data.year, self.data.month)
+                if text == "اليوم":
+                    day = self._today().day
+                elif text.isdigit() and int(text) in days:
+                    day = int(text)
+                else:
+                    self.send(chat_id, "اختر اليوم من الكيبورد:",
+                              buttons=self.day_buttons())
+                    return
+                self._start_forgot(chat_id, state["idx"],
+                                   state["number"], day)
+                return
+            if state["step"] == "forgot_kind":
+                kind = {"دخول": "in", "خروج": "out"}.get(text)
+                if not kind:
+                    self.send(chat_id,
+                              "المنسي دخول أم خروج؟ اختر:",
+                              buttons=[[("🟢 دخول", "forgot_in"),
+                                        ("🔴 خروج", "forgot_out")],
+                                       [("✖ إلغاء", "cancel")]])
+                    return
+                state = dict(state, step="forgot_time", kind=kind)
+                self.states[chat_id] = state
+                self.send(chat_id,
+                          "🕐 %d — %s — يوم %d: ما وقت %s الفعلي؟ "
+                          "اكتبه بالساعة والدقائق، مثل 9:05 أو "
+                          "٩:٠٥ أو 18:10:"
+                          % (state["number"], state["name"],
+                             state["day"],
+                             "الدخول" if kind == "in" else "الخروج"),
+                          buttons=[[("✖ إلغاء", "cancel")]])
+                return
+            if state["step"] == "forgot_time":
+                actual = parse_clock_time(text)
+                if not actual:
+                    self.send(chat_id,
+                              "⚠️ الوقت غير صحيح، لم يُسجل شيء. "
+                              "اكتب الوقت الفعلي بالساعة والدقائق، "
+                              "مثل 9:05 أو ٩:٠٥ أو 18:10:",
+                              buttons=[[("✖ إلغاء", "cancel")]])
+                    return
+                effective = period_date(self.data.year,
+                                        self.data.month,
+                                        state["day"])
+                actual_min = (int(actual[:2]) * 60
+                              + int(actual[3:5]))
+                now_min = (int(time_text[:2]) * 60
+                           + int(time_text[3:5]))
+                if effective > self._today() or (
+                        effective == self._today()
+                        and actual_min > now_min):
+                    self.send(chat_id,
+                              "⚠️ الوقت الفعلي في المستقبل، لم "
+                              "يُسجل شيء. اكتب الوقت الذي حدث فيه "
+                              "فعلاً بالساعة والدقائق:",
+                              buttons=[[("✖ إلغاء", "cancel")]])
+                    return
+                _target, blocker = self.data._correction_plan(
+                    state["idx"], state["kind"], state["day"],
+                    actual)
+                if blocker:
+                    self.states.pop(chat_id, None)
+                    self.send(chat_id, "⚠️ %s" % blocker,
+                              buttons=self.main_buttons(chat_id))
+                    return
+                state = dict(state, step="forgot_reason",
+                             actual=actual)
+                self.states[chat_id] = state
+                self.send(chat_id,
+                          "🕐 %s %d — %s يوم %d الساعة %s، ما السبب؟"
+                          % ("دخول" if state["kind"] == "in"
+                             else "خروج", state["number"],
+                             state["name"], state["day"],
+                             arabic_clock(actual)),
+                          buttons=[[("نسيان المشرف", "r1"),
+                                    ("انشغال", "r2")],
+                                   [("سبب آخر", "r3")],
+                                   [("✖ إلغاء", "cancel")]])
+                return
+            if state["step"] == "forgot_reason":
+                if text == "سبب آخر":
+                    state = dict(state, step="forgot_reason_text")
+                    self.states[chat_id] = state
+                    self.send(chat_id, "اكتب سبب نسيان التحضير:",
+                              buttons=[[("✖ إلغاء", "cancel")]])
+                    return
+                if text in self.FORGOT_REASONS[:2]:
+                    self._apply_forgot(chat_id, state, text,
+                                       time_text)
+                    return
+                self.send(chat_id, "اختر السبب:",
+                          buttons=[[("نسيان المشرف", "r1"),
+                                    ("انشغال", "r2")],
+                                   [("سبب آخر", "r3")],
+                                   [("✖ إلغاء", "cancel")]])
+                return
+            if state["step"] == "forgot_reason_text":
+                if not text.strip():
+                    self.send(chat_id, "اكتب سبب نسيان التحضير:",
+                              buttons=[[("✖ إلغاء", "cancel")]])
+                    return
+                self._apply_forgot(chat_id, state, text.strip(),
+                                   time_text)
+                return
         if text == "الرئيسية":
             self.states.pop(chat_id, None)
             self.send(chat_id, "القائمة الرئيسية:",
@@ -3573,6 +3964,10 @@ class Bot:
                                                   day=day))
             return
         if state and state.get("step") == "edit_status":
+            if text == "🕐 نسيت تحضيره":
+                self._start_forgot(chat_id, state["idx"],
+                                   state["number"], state["day"])
+                return
             if text == "🌙 عمل ليلاً":
                 self.states[chat_id] = {
                     "step": "night_pick", "idx": state["idx"],
@@ -3859,6 +4254,36 @@ class Bot:
                 self.send(chat_id, "%s — اختر الحالة:" % emp["name"],
                           buttons=self.status_buttons())
                 return
+        if state and state.get("step") == "pick_status" and \
+                text == "🕐 نسيت تحضيره":
+            emp = state["emp"]
+            idx = next((i for i, e in enumerate(self.data.employees)
+                        if e is emp), None)
+            if idx is None:
+                idx = next((i for i, e in enumerate(
+                    self.data.employees)
+                    if e.get("name", "") == emp.get("name", "")
+                    and emp.get("name", "").strip()), None)
+            if idx is None:
+                self.states.pop(chat_id, None)
+                self.send(chat_id, "لا يوجد هذا العامل في الكشف.",
+                          buttons=self.main_buttons(chat_id))
+                return
+            number = int(state.get("number") or emp_number(idx))
+            if state.get("mode") == "today":
+                self._start_forgot(chat_id, idx, number,
+                                   self._today().day)
+            else:
+                # تحضير يوم معين: اليوم المختار يمرَّر للتصحيح
+                self.states[chat_id] = {
+                    "step": "forgot_day", "idx": idx,
+                    "number": number}
+                self.send(chat_id,
+                          "🕐 نسيت تحضيره: رقم %d — %s\n"
+                          "اختر اليوم المراد تصحيحه:"
+                          % (number, emp["name"]),
+                          buttons=self.day_buttons())
+            return
         if state and state.get("step") == "pick_status" and (
                 text.isdigit() or text in STATUSES):
             idx = STATUSES.index(text) if text in STATUSES else int(text) - 1
@@ -4333,20 +4758,8 @@ class Bot:
 
     @staticmethod
     def _time_ar(time_text):
-        """09:04 تصبح 9:04 صباحاً، و16:02 تصبح 4:02 عصراً."""
-        try:
-            hour = int(str(time_text)[:2]); minute = str(time_text)[3:5]
-        except (ValueError, IndexError):
-            return str(time_text)
-        if hour < 12:
-            suffix = "صباحاً"
-        elif hour == 12:
-            suffix = "ظهراً"
-        elif hour < 18:
-            suffix = "عصراً"
-        else:
-            suffix = "مساءً"
-        return "%d:%s %s" % (hour % 12 or 12, minute, suffix)
+        """09:04 تصبح 9:04 صباحاً، و18:10 تصبح 6:10 مغرباً."""
+        return arabic_clock(time_text)
 
     def _today_label(self):
         today = self._today()
@@ -5342,6 +5755,8 @@ class App(tk.Tk):
                 menu.add_command(
                     label="🌙 إلغاء استثناء العمل الليلي",
                     command=lambda: self._cancel_night(idx, day))
+        menu.add_command(label="🕐 نسيت تحضيره",
+                         command=lambda: self._forgot_dialog(idx, day))
         menu.add_command(label="🌙 عمل ليلاً",
                          command=lambda: self._night_dialog(idx, day))
         menu.add_separator()
@@ -5439,6 +5854,104 @@ class App(tk.Tk):
                       ).pack(pady=2)
         tk.Button(win, text="إغلاق", font=("Segoe UI", 11),
                   command=win.destroy).pack(pady=4)
+
+    def _forgot_dialog(self, idx, day):
+        """حوار «نسيت تحضيره» من خلية العامل: دخول أم خروج، وقت
+        فعلي يدوي، وسبب؛ يُسجل بوقته الحقيقي لا وقت التصحيح."""
+        if self._period_locked() and not self._unlock_period():
+            return
+        emp = self.data.employees[idx]
+        win = tk.Toplevel(self)
+        win.title("🕐 نسيت تحضيره")
+        win.geometry("460x480")
+        win.transient(self)
+        tk.Label(win, text="🕐 %d — %s — يوم %d"
+                 % (emp_number(idx), emp["name"], day),
+                 font=("Segoe UI", 13, "bold")).pack(pady=(12, 2))
+        tk.Label(win, text="المنسي دخول أم خروج؟",
+                 font=("Segoe UI", 11, "bold")).pack(pady=(8, 2))
+        kind_var = tk.StringVar(value="in")
+        kinds = tk.Frame(win)
+        kinds.pack()
+        tk.Radiobutton(kinds, text="🟢 دخول", value="in",
+                       variable=kind_var,
+                       font=("Segoe UI", 12, "bold")).pack(
+                           side="right", padx=10)
+        tk.Radiobutton(kinds, text="🔴 خروج", value="out",
+                       variable=kind_var,
+                       font=("Segoe UI", 12, "bold")).pack(
+                           side="right", padx=10)
+        tk.Label(win, text="الوقت الفعلي (ساعة:دقائق، مثل 9:05 "
+                           "أو ٩:٠٥ أو 18:10):",
+                 font=("Segoe UI", 11)).pack(pady=(12, 2))
+        entry = tk.Entry(win, font=("Segoe UI", 14), width=12,
+                         justify="center")
+        entry.pack()
+        entry.focus_set()
+        tk.Label(win, text="السبب:", font=("Segoe UI", 11, "bold")
+                 ).pack(pady=(12, 2))
+        reason_var = tk.StringVar(value="نسيان المشرف")
+        for reason in ("نسيان المشرف", "انشغال", "سبب آخر"):
+            tk.Radiobutton(win, text=reason, value=reason,
+                           variable=reason_var,
+                           font=("Segoe UI", 11)).pack(anchor="e",
+                                                        padx=70)
+        other = tk.Entry(win, font=("Segoe UI", 12), width=34,
+                         justify="right")
+        other.pack(pady=4)
+
+        def apply():
+            actual = parse_clock_time(entry.get())
+            if not actual:
+                messagebox.showwarning(
+                    "وقت غير صحيح",
+                    "اكتب الوقت الفعلي بالساعة والدقائق، مثل "
+                    "9:05 أو ٩:٠٥ أو 18:10. لم يُسجل شيء.",
+                    parent=win)
+                entry.focus_set()
+                return
+            reason = reason_var.get()
+            if reason == "سبب آخر":
+                reason = other.get().strip()
+                if not reason:
+                    messagebox.showwarning(
+                        "السبب", "اكتب سبب نسيان التحضير.",
+                        parent=win)
+                    other.focus_set()
+                    return
+            result = self.data.correct_punch(
+                idx, kind_var.get(), day, actual, by="البرنامج",
+                reason=reason, source="البرنامج")
+            if not result.get("ok"):
+                messagebox.showwarning(
+                    "نسيت تحضيره",
+                    result.get("error", "لم يُسجل شيء."),
+                    parent=win)
+                entry.focus_set()
+                return
+            win.destroy()
+            self._draw_visible()
+            self._summary()
+            today = datetime.date.today()
+            if result["day"] == today.day or day == today.day:
+                try:
+                    for key in list(self.bot._absent_local()):
+                        if key.startswith(today.isoformat() + "|"):
+                            self.bot.refresh_absent_alert(key, today)
+                except Exception:
+                    pass
+            messagebox.showinfo(
+                "نسيت تحضيره",
+                "✓ %s\nيوم %d: %s — %s"
+                % (result["text"], result["day"], result["label"],
+                   result["status"] or "—"))
+
+        tk.Button(win, text="حفظ التصحيح",
+                  font=("Segoe UI", 12, "bold"),
+                  command=apply).pack(pady=10)
+        entry.bind("<Return>", lambda _e: apply())
+        tk.Button(win, text="إغلاق", font=("Segoe UI", 11),
+                  command=win.destroy).pack(pady=2)
 
     def _period_locked(self):
         """شهر انتهى مقفل: لا تعديل إلا بكود المدير."""
@@ -5808,11 +6321,13 @@ class App(tk.Tk):
                     punches.get("in1", "—"), punches.get("out1", "—"),
                     punches.get("in2", "—"), punches.get("out2", "—"),
                     result, ("%d دقيقة" % late) if late else "—",
-                    ((emp.get("exit_reasons", {}).get(day, "")
-                      + (" | " if emp.get("exit_reasons", {}).get(day)
-                         and exc else "")
-                      + ("🌙 " + night_exception_text(exc) if exc else ""))
-                     or "—"),
+                    (" | ".join(part for part in (
+                        emp.get("exit_reasons", {}).get(day, ""),
+                        "🌙 " + night_exception_text(exc) if exc else "",
+                        " | ".join(correction_text(
+                            emp_number(i), name, item)
+                            for item in corrections_of(emp, day)))
+                        if part) or "—"),
                     supervisor or "—"))
             totals.config(
                 text="إجمالي التأخيرات يوم %s: %d عاملاً — "
@@ -5849,6 +6364,7 @@ class App(tk.Tk):
             emp["times"] = {}
             emp["punches"] = {}
             emp["marked_by"] = {}
+            emp["corrections"] = {}
         self.data.save()
         self.data.log("مسح تفاصيل الشهر %s كاملة بأمر المدير" % period)
         self.refresh_grid()
