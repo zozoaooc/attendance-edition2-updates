@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.74"
+EDITION2_VERSION = "2.75"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
                      "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
@@ -1583,30 +1583,36 @@ class Bot:
         return self.settings.get("names", {}).get(str(chat_id), "مشرف")
 
     def main_buttons(self, chat_id=None):
-        rows = [[("🟢 دخول جماعي لليوم", "bulk_entry"),
-                 ("🔴 خروج جماعي لليوم", "bulk_exit")]]
+        """رئيسية أربعة أزرار فقط وزر المزيد، والباقي في «المزيد»."""
+        return [[("🟢 دخول جماعي لليوم", "bulk_entry"),
+                 ("🔴 خروج جماعي لليوم", "bulk_exit")],
+                [("✏️ تعديل تحضير عامل", "edit"),
+                 ("❌ غياب جماعي", "bulk_absent")],
+                [("المزيد ⬇", "more")]]
+
+    def more_buttons(self, chat_id=None):
+        """قائمة «المزيد» الفرعية بالباقي بحسب صلاحيات المشرف."""
+        if self.has_names(chat_id):
+            rows = [[("👥 الأسماء", "names_menu"),
+                     ("⏳ لم يُحضّروا اليوم", "missing")]]
+        else:
+            rows = [[("⏳ لم يُحضّروا اليوم", "missing")]]
+        rows.append([("🚪 من لم يخرج", "no_exit"),
+                     ("📊 ملخص اليوم", "summary")])
         if self.has_bulk(chat_id):
             rows.append([("📅 تحضير يوم معين", "mode:day"),
                          ("📝 تحضير جماعي ليوم", "bulk")])
         else:
             rows.append([("📅 تحضير يوم معين", "mode:day")])
-        rows += [
-                [("❌ غياب جماعي", "bulk_absent"),
-                 ("✏️ تعديل تحضير عامل", "edit")],
-                [("⏳ لم يُحضّروا اليوم", "missing"),
-                 ("🚪 من لم يخرج", "no_exit")],
-                [("📊 ملخص اليوم", "summary")],
-                [("🔁 تغيير شفت عامل", "change_shift"),
-                 ("➕ إضافة عامل", "add_worker")]]
-        if self.has_names(chat_id):
-            rows.append([("👥 الأسماء", "names_menu")])
-        rows.append([("🔄 تحديث", "refresh")])
+        rows.append([("➕ إضافة عامل", "add_worker"),
+                     ("🔁 تغيير شفت عامل", "change_shift")])
         if self.is_manager(chat_id):
             pending = len(self.settings.get("pending_supervisors", []))
             rows.append([("👑 المشرفون", "admin_supervisors"),
                          ("📥 طلبات معلقة (%d)" % pending
                           if pending else "📥 طلبات معلقة",
                           "admin_pending")])
+        rows.append([("🔄 تحديث", "refresh")])
         return rows
 
     def names_buttons(self):
@@ -1991,6 +1997,7 @@ class Bot:
                 "✔ انتهاء": "انتهاء",
                 "👑 المشرفون": "المشرفون",
                 "👥 الأسماء": "الأسماء", "الأسماء 👥": "الأسماء",
+                "المزيد ⬇": "المزيد", "⬇ المزيد": "المزيد",
                 "📥 طلبات معلقة": "طلبات معلقة",
                 "↩ رجوع للمشرفين": "رجوع للمشرفين",
                 "↩ رجوع للطلبات": "رجوع للطلبات",
@@ -2050,6 +2057,11 @@ class Bot:
             self.send(chat_id,
                       "انتهى: %d عاملاً ✓" % count if count else "انتهى ✓",
                       buttons=self.main_buttons(chat_id))
+            return
+        if text == "المزيد":
+            self.states.pop(chat_id, None)
+            self.send(chat_id, "المزيد:",
+                      buttons=self.more_buttons(chat_id))
             return
         admin_texts = ("المشرفون", "طلبات معلقة", "رجوع للمشرفين",
                        "رجوع للطلبات", "منح صلاحية التحضير الكامل",
