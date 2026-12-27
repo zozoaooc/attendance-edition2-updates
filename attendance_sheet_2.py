@@ -42,31 +42,62 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.81"
-SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
-                     "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
-                     "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
-                     "#BAE6FD", "#D9F99D", "#F5D0FE", "#FED7AA"]
+EDITION2_VERSION = "2.82"
+# ألوان مميزة لا تتكرر داخل القائمة، ولا تشبه أصفر نصف الدوام
+# ولا برتقالي التأخير حتى لا يلتبس لون المشرف بحالة العامل.
+SUPERVISOR_COLORS = ["#86EFAC", "#93C5FD", "#F9A8D4", "#C4B5FD",
+                     "#5EEAD4", "#FCA5A5", "#A3E635", "#67E8F9",
+                     "#F0ABFC", "#6EE7B7", "#818CF8", "#FDBA74",
+                     "#38BDF8", "#BEF264", "#E879F9", "#2DD4BF"]
+
+
+def _supervisor_name(source):
+    """اسم المشرف وحده من صيغة «البوت — فلان» أو الاسم مجرداً."""
+    name = " ".join(str(source or "").split("—")[-1].split())
+    if not name or name in ("البوت", "البرنامج", "لوحة الجوال"):
+        return ""
+    return name
 
 
 def supervisor_color(source):
-    """لون ثابت لكل مشرف من اسمه، حتى يُعرف من حضّر من لون الخلية."""
-    name = str(source or "").split("—")[-1].strip()
-    if not name or name in ("البوت", "البرنامج"):
+    """لون ثابت مميز لكل مشرف بترتيبه في قائمة المشرفين."""
+    name = _supervisor_name(source)
+    if not name:
         return None
-    # لون فريد لكل مشرف بترتيبه في قائمة المشرفين، لا يتكرر
     try:
-        settings = json.loads(open(
-            os.path.join(BASE, "kashf2_bot.json"),
-            encoding="utf-8").read())
+        with open(os.path.join(BASE, "kashf2_bot.json"),
+                  encoding="utf-8") as fh:
+            settings = json.load(fh)
         names = settings.get("names", {})
         for index, chat_id in enumerate(settings.get("supervisors", [])):
-            if names.get(str(chat_id)) == name:
+            if _supervisor_name(names.get(str(chat_id))) == name:
                 return SUPERVISOR_COLORS[index % len(SUPERVISOR_COLORS)]
     except Exception:
         pass
     return SUPERVISOR_COLORS[sum(name.encode("utf-8"))
                               % len(SUPERVISOR_COLORS)]
+
+
+def supervisor_name_of(emp, day):
+    """من يظهر لونه واسمه لعامل في يوم: من حضّره فعلاً أولاً،
+    فإن لم يدخل بعد فمن صحّح أو ضبط دوام اليوم/الليلي، حتى
+    يظهر لون سعد الوصابي في صف ليلي بلا دخول كما في صف دخوله."""
+    day = str(day)
+    name = _supervisor_name((emp.get("marked_by") or {}).get(day, ""))
+    if name:
+        return name
+    for item in reversed(corrections_of(emp, day)):
+        name = _supervisor_name(item.get("by", ""))
+        if name:
+            return name
+    found = today_exception_of(emp, int(day))
+    if found:
+        return _supervisor_name(found[1].get("by", ""))
+    return ""
+
+
+def supervisor_color_of(emp, day):
+    return supervisor_color(supervisor_name_of(emp, day))
 
 
 UPDATE_SOURCES = [
@@ -1992,8 +2023,7 @@ def export_excel(employees, year, month, path):
             if col > 2:
                 day_x = days[col - 3]
                 punches_x = emp.get("punches", {}).get(str(day_x), {})
-                sup_x = supervisor_color(
-                    emp.get("marked_by", {}).get(str(day_x), ""))
+                sup_x = supervisor_color_of(emp, day_x)
                 if punches_x.get("late1") or punches_x.get("late2"):
                     cell.fill = PatternFill("solid", fgColor="FED7AA")
                 elif sup_x:
@@ -6278,8 +6308,7 @@ class App(tk.Tk):
                 x1 = x2 - self.DAY_W
                 status = emp.get("days", {}).get(str(day), "")
                 punches_cell = emp.get("punches", {}).get(str(day), {})
-                sup_color = supervisor_color(
-                    emp.get("marked_by", {}).get(str(day), ""))
+                sup_color = supervisor_color_of(emp, day)
                 cell_bg = ("#FED7AA" if punches_cell.get("late1")
                            or punches_cell.get("late2")
                            else sup_color or STATUS_BG.get(status, band))
@@ -6332,8 +6361,8 @@ class App(tk.Tk):
                     continue
                 canvas.create_rectangle(
                     x1, y1, x2, y2, outline="#D1D5DB",
-                    fill="#EDE9FE" if today_exc and not status
-                    else cell_bg)
+                    fill=(sup_color or "#EDE9FE")
+                    if today_exc and not status else cell_bg)
                 if today_exc and not status and not self.official:
                     if night_exc:
                         lines = ["🌙 عمل ليلاً",
@@ -7107,6 +7136,11 @@ class App(tk.Tk):
         tree.tag_configure("late", background="#FED7AA")
         tree.tag_configure("half", background="#FEF3C7")
         tree.tag_configure("full", background="#BBF7D0")
+        # لون كل مشرف وسماً خاصاً: بدونه كان جدول التفاصيل يلوّن
+        # بنصف الدوام وحده فيظهر كل المشرفين بلون واحد أصفر.
+        for sup_color in SUPERVISOR_COLORS:
+            tree.tag_configure("sup_" + sup_color.lstrip("#"),
+                               background=sup_color)
 
         def fill():
             day = str(day_var.get())
@@ -7134,13 +7168,13 @@ class App(tk.Tk):
                     result = "🌙 " + result
                 elif sched:
                     result = "◷ " + result
-                supervisor = str(emp.get("marked_by", {}).get(
-                    day, "")).split("—")[-1].strip()
-                if not supervisor:
-                    found = today_exception_of(emp, int(day))
-                    if found:
-                        supervisor = str(found[1].get("by", "") or "")
-                tag = ("late" if late else "full" if status == "حاضر"
+                supervisor = supervisor_name_of(emp, day)
+                sup_color = supervisor_color(supervisor)
+                # التأخير برتقالي دائماً، وغيره بلون المشرف، ومن
+                # بلا مشرف يبقى بلون حالته بلا لون مشرف.
+                tag = ("late" if late
+                       else "sup_" + sup_color.lstrip("#") if sup_color
+                       else "full" if status == "حاضر"
                        else "half" if status == "نصف دوام" else "")
                 tree.insert("", "end", tags=(tag,), values=(
                     emp_number(i), name,
