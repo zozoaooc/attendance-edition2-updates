@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.71"
+EDITION2_VERSION = "2.72"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
                      "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
@@ -1529,9 +1529,7 @@ class Bot:
                 [("🔁 تغيير شفت عامل", "change_shift"),
                  ("➕ إضافة عامل", "add_worker")]]
         if self.has_names(chat_id):
-            rows.append([("تحضير بالأسماء", "names_in"),
-                         ("خروج بالأسماء", "names_out")])
-            rows.append([("غياب بالأسماء", "names_absent")])
+            rows.append([("👥 الأسماء", "names_menu")])
         rows.append([("🔄 تحديث", "refresh")])
         if self.is_manager(chat_id):
             pending = len(self.settings.get("pending_supervisors", []))
@@ -1540,6 +1538,12 @@ class Bot:
                           if pending else "📥 طلبات معلقة",
                           "admin_pending")])
         return rows
+
+    def names_buttons(self):
+        """القائمة الفرعية لمجموعة الأسماء كاملة."""
+        return [[("تحضير بالأسماء", "names_in"),
+                 ("خروج بالأسماء", "names_out")],
+                [("غياب بالأسماء", "names_absent")]]
 
     def push_buttons_silent(self, exclude=None):
         """تحديث أزرار كل مشرف مرتبط برسالة صامتة بلا إشعار."""
@@ -1916,6 +1920,7 @@ class Bot:
                 "✖ إلغاء": "إلغاء",
                 "✔ انتهاء": "انتهاء",
                 "👑 المشرفون": "المشرفون",
+                "👥 الأسماء": "الأسماء", "الأسماء 👥": "الأسماء",
                 "📥 طلبات معلقة": "طلبات معلقة",
                 "↩ رجوع للمشرفين": "رجوع للمشرفين",
                 "↩ رجوع للطلبات": "رجوع للطلبات",
@@ -2000,6 +2005,15 @@ class Bot:
                 self.send(chat_id,
                           "افتح «👑 المشرفون» أو «📥 طلبات معلقة» أولاً.",
                           buttons=self.main_buttons(chat_id))
+            return
+        if text == "الأسماء":
+            if not self.has_names(chat_id):
+                self.send(chat_id,
+                          "التحضير بالأسماء بصلاحية المدير فقط، "
+                          "وليست ممنوحة لك.",
+                          buttons=self.main_buttons(chat_id))
+                return
+            self.send(chat_id, "الأسماء:", buttons=self.names_buttons())
             return
         if text in ("تحضير بالأسماء", "خروج بالأسماء", "غياب بالأسماء"):
             if not self.has_names(chat_id):
