@@ -44,7 +44,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "سكليف": "سكليف", "إجازة": "إجازة",
           "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.84"
+EDITION2_VERSION = "2.85"
 # ألوان مميزة لا تتكرر داخل القائمة، ولا تشبه أصفر نصف الدوام
 # ولا برتقالي التأخير حتى لا يلتبس لون المشرف بحالة العامل.
 SUPERVISOR_COLORS = ["#86EFAC", "#93C5FD", "#F9A8D4", "#C4B5FD",
@@ -1036,6 +1036,23 @@ class Data:
         self.employees = sheet2["periods"][period_key(year, month)]["employees"]
         self.apply_shifts()
         self.save()
+
+    def employees_for_date(self, date):
+        """عمال فترة تاريخ معين دون تبديل الكشف المعروض، لحد
+        الشهر: فجر يوم 26 عمال أمس 25 في الفترة السابقة."""
+        year, month = self._period_of_date(date)
+        if (year, month) == (self.year, self.month):
+            return self.employees
+        data = self._read_file()
+        period = self._sheet2(data).get("periods", {}).get(
+            period_key(year, month)) or {}
+        employees = period.get("employees") or []
+        mapping = self.shifts_map()
+        for i, emp in enumerate(employees):
+            value = mapping.get(str(emp_number(i)))
+            if value in (1, 2):
+                emp["shifts"] = int(value)
+        return employees
 
     def save(self):
         with _FILE_LOCK:
@@ -5982,11 +5999,16 @@ class Bot:
         return "\n".join(lines)
 
     def no_exit_text(self):
-        """الشكل 3: مجموعات بموعد الخروج المتوقع من دوام اليوم."""
-        today = self._today()
-        day = today.day
+        """الشكل 3: مجموعات بموعد الخروج المتوقع. قبل 6 فجراً
+        يعرض عمال أمس الذين دخلوا ولم يخرجوا بتاريخ أمس،
+        وخروجهم يُسجل على أمس، وبعدها يعرض اليوم الحالي."""
+        now = self._now()
+        date = now.date()
+        if now.hour < 6:
+            date -= datetime.timedelta(days=1)
+        day = date.day
         groups = {}
-        for i, emp in enumerate(self.data.employees):
+        for i, emp in enumerate(self.data.employees_for_date(date)):
             if not emp.get("name", "").strip():
                 continue
             punches = emp.get("punches", {}).get(str(day), {})
@@ -6004,7 +6026,10 @@ class Bot:
                 emp_number(i), self._esc(emp["name"]),
                 self._time_ar(entered), " متأخراً" if late else "")
             groups.setdefault(end_min, []).append(line)
-        lines = ["<b>من لم يخرج</b> — %s" % self._today_label()]
+        weekdays = ["الاثنين", "الثلاثاء", "الأربعاء", "الخميس",
+                    "الجمعة", "السبت", "الأحد"]
+        lines = ["<b>من لم يخرج</b> — %s %d/%d"
+                 % (weekdays[date.weekday()], date.day, date.month)]
         if not groups:
             lines.append("لا عمال داخلين الآن")
             return "\n".join(lines)
