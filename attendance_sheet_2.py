@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.77"
+EDITION2_VERSION = "2.78"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
                      "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
@@ -496,6 +496,23 @@ class Data:
             notified.pop(str(emp_number(idx)), None)
             self._save_shifts_map(mapping)
 
+    def absent_alerts(self):
+        """حالة إشعارات «لم يحضر»: من أُرسل له ومن عولج وبماذا.
+        في ملف الشفتات المزامن سحابياً حتى لا يتكرر الإشعار
+        بإعادة تشغيل ولا من الجهاز الآخر. معرّفات الرسائل وحدها
+        محلية في ملف البوت ولا تدخل السحابة."""
+        alerts = self.shifts_map().get("_absent_alerts")
+        return alerts if isinstance(alerts, dict) else {}
+
+    def save_absent_alerts(self, alerts):
+        mapping = self.shifts_map()
+        # تنقية القديم: آخر ثلاثة أيام فقط حتى لا يكبر الملف
+        keys = sorted(alerts)
+        for key in keys[:-12]:
+            alerts.pop(key, None)
+        mapping["_absent_alerts"] = alerts
+        self._save_shifts_map(mapping)
+
     def shift_label(self, idx):
         value = self.shift_of(idx)
         return ("شفتان" if value == 2 else "شفت واحد" if value == 1
@@ -807,6 +824,20 @@ class Data:
         new_mapping = {}
         if mapping.get("_reset_2026_12_25"):
             new_mapping["_reset_2026_12_25"] = mapping["_reset_2026_12_25"]
+        alerts = mapping.get("_absent_alerts")
+        if isinstance(alerts, dict):
+            remap = {str(emp_number(old)): str(emp_number(new))
+                     for new, (old, _e) in enumerate(named)}
+            new_alerts = {}
+            for key, entry in alerts.items():
+                if not isinstance(entry, dict):
+                    continue
+                workers = {}
+                for num, info in (entry.get("workers") or {}).items():
+                    if num in remap:
+                        workers[remap[num]] = info
+                new_alerts[key] = dict(entry, workers=workers)
+            new_mapping["_absent_alerts"] = new_alerts
         for new_idx, (old_idx, _e) in enumerate(named):
             value = mapping.get(str(emp_number(old_idx)))
             if value in (1, 2):
@@ -844,7 +875,7 @@ class Data:
             json.dump(removed, f, ensure_ascii=False, indent=2)
         os.replace(tmp, REMOVED_FILE)
 
-    def remove_worker(self, idx):
+    def remove_worker(self, idx, source="البرنامج"):
         """إزالة عامل من الكشف إلى قائمة المزالين حتى إرجاعه."""
         emp = self.employees[idx]
         name = emp.get("name", "").strip()
@@ -870,7 +901,8 @@ class Data:
         self.clear_shift(idx)
         self.save()
         self.clear_worker_forward(name)
-        self.log("إزالة من الكشف رقم %d — %s" % (emp_number(idx), name))
+        self.log("إزالة من الكشف رقم %d — %s" % (emp_number(idx), name),
+                 source=source)
         return record
 
     def restore_worker(self, pos):
@@ -964,6 +996,21 @@ class Data:
                     store.pop(b, None)
                 else:
                     store[b] = va
+            alerts = mapping.get("_absent_alerts")
+            if isinstance(alerts, dict):
+                for entry in alerts.values():
+                    workers = (entry.get("workers")
+                               if isinstance(entry, dict) else None)
+                    if isinstance(workers, dict):
+                        va, vb = workers.get(a), workers.get(b)
+                        if vb is None:
+                            workers.pop(a, None)
+                        else:
+                            workers[a] = vb
+                        if va is None:
+                            workers.pop(b, None)
+                        else:
+                            workers[b] = va
             self._save_shifts_map(mapping)
             self.apply_shifts()
             self.save()
@@ -1329,6 +1376,7 @@ class Bot:
             except Exception:
                 pass
         self.running = False
+        self._today_override = None  # للاختبار بمحاكاة وقت وهمي فقط
         self.queue = queue.Queue()
         self.states = {}   # chat_id -> حالة المحادثة
 
@@ -1547,6 +1595,463 @@ class Bot:
             return self.delete_no_shift_alerts(
                 idx, value, by or "مشرف آخر")
         return set()
+
+
+    # ---- إشعار «لم يحضر» بعد 15 دقيقة من بداية الشفت ----
+    ABSENT_SLOTS = {
+        "two_am": ("شفتان صباحاً", 9 * 60 + 15, 12 * 60),
+        "one": ("شفت واحد", 12 * 60 + 15, 24 * 60),
+        "two_pm": ("شفتان عصراً", 16 * 60 + 15, 24 * 60),
+        "friday": ("الجمعة", 14 * 60 + 15, 24 * 60),
+    }
+    ABSENT_CODES = {"a": "two_am", "o": "one", "p": "two_pm",
+                    "f": "friday"}
+
+    def _absent_targets(self):
+        targets = []
+        for chat_id in list(self.settings.get("supervisors", [])):
+            if str(chat_id) not in [str(t) for t in targets]:
+                targets.append(chat_id)
+        manager = self.settings.get("manager_id")
+        if manager and str(manager) not in [str(t) for t in targets]:
+            targets.append(manager)
+        return targets
+
+    @staticmethod
+    def _period_of(date):
+        if date.day >= 26:
+            return date.year, date.month
+        if date.month == 1:
+            return date.year - 1, 12
+        return date.year, date.month - 1
+
+    def absent_candidates(self, slot, date):
+        """[(idx, number, name)] من لم يدخلوا لهذا الشفت اليوم.
+        لا يشمل من دخل أو غائب أو سكليف أو إجازة أو بلا شفت."""
+        day = str(date.day)
+        out = []
+        for idx, emp in enumerate(self.data.employees):
+            name = emp.get("name", "").strip()
+            if not name:
+                continue
+            shifts = self.data.shift_of(idx)
+            if shifts is None:
+                continue
+            if slot == "two_am" and shifts != 2:
+                continue
+            if slot == "one" and shifts != 1:
+                continue
+            if slot == "two_pm" and shifts != 2:
+                continue
+            status = emp.get("days", {}).get(day, "")
+            punches = emp.get("punches", {}).get(day, {})
+            if slot == "two_pm":
+                if punches.get("in2"):
+                    continue
+                if status not in ("", "نصف دوام"):
+                    continue
+            else:
+                if punches.get("in1") or punches.get("in2"):
+                    continue
+                if status:
+                    continue
+            out.append((idx, emp_number(idx), name))
+        return out
+
+    def _absent_key(self, slot, date):
+        return "%s|%s" % (date.isoformat(), slot)
+
+    def _absent_local(self):
+        store = self.settings.get("absent_alert_messages")
+        if not isinstance(store, dict):
+            store = {}
+            self.settings["absent_alert_messages"] = store
+        return store
+
+    def _absent_remaining(self, key, date):
+        """عمال الإشعار الباقون بلا معالجة وما زالوا لم يدخلوا."""
+        alerts = self.data.absent_alerts()
+        entry = alerts.get(key) or {}
+        slot = entry.get("slot", "")
+        workers = entry.get("workers") or {}
+        current = {number: (idx, name) for idx, number, name
+                   in self.absent_candidates(slot, date)}
+        remaining = []
+        for num_text, info in workers.items():
+            if not isinstance(info, dict) or info.get("handled_by"):
+                continue
+            number = int(num_text)
+            if number in current and current[number][1] == info.get("name"):
+                remaining.append((current[number][0], number,
+                                  info.get("name", "")))
+        remaining.sort(key=lambda c: c[1])
+        return remaining
+
+    def _absent_list_view(self, key, date, page):
+        entry = self.data.absent_alerts().get(key) or {}
+        label = self.ABSENT_SLOTS.get(entry.get("slot", ""), ("",))[0]
+        remaining = self._absent_remaining(key, date)
+        pages = max(1, (len(remaining) + 7) // 8)
+        page = max(0, min(page, pages - 1))
+        code = [c for c, s in self.ABSENT_CODES.items()
+                if s == entry.get("slot")][0]
+        stamp = date.strftime("%Y%m%d")
+        lines = ["⚠️ لم يحضروا بعد — %s (%d)" % (label, len(remaining))]
+        lines += ["%d — %s" % (number, name)
+                  for _idx, number, name in remaining]
+        lines.append("اختر عاملاً:")
+        if pages > 1:
+            lines.append("الدفعة %d من %d" % (page + 1, pages))
+        rows = [[("%d — %s" % (number, name[:34]),
+                  "absent:%s:%s:pick:%d" % (code, stamp, number))]
+                for _idx, number, name
+                in remaining[page * 8:(page + 1) * 8]]
+        nav = []
+        if page > 0:
+            nav.append(("السابق",
+                        "absent:%s:%s:page:%d" % (code, stamp, page - 1)))
+        if page < pages - 1:
+            nav.append(("التالي",
+                        "absent:%s:%s:page:%d" % (code, stamp, page + 1)))
+        if nav:
+            rows.append(nav)
+        return "\n".join(lines), rows, page
+
+    def refresh_absent_alert(self, key, date=None):
+        """تحديث رسائل الإشعار عند الكل: من عولج أو دخل يختفي،
+        وإن لم يبقَ أحد تُحذف الرسالة."""
+        date = date or datetime.date.today()
+        store = self._absent_local()
+        local = store.get(key)
+        if not isinstance(local, dict):
+            return
+        messages = local.get("messages") or {}
+        views = local.setdefault("views", {})
+        remaining = self._absent_remaining(key, date)
+        changed = False
+        for chat_text in list(messages):
+            message_id = messages[chat_text]
+            view = views.get(chat_text) or {}
+            if not remaining:
+                if not self.delete_inline(chat_text, message_id):
+                    self.edit_inline(
+                        chat_text, message_id,
+                        "انتهى إشعار لم يحضروا: عولج الجميع أو دخلوا ✓",
+                        [])
+                messages.pop(chat_text, None)
+                views.pop(chat_text, None)
+                changed = True
+                continue
+            if view.get("mode") in ("action", "shift", "confirm"):
+                number = view.get("number")
+                if number in [n for _i, n, _nm in remaining]:
+                    continue  # ما زال يعالجه: لا نسحب الرسالة منه
+                # عولج أو دخل وهو ينظر: أعد رسالته لقائمة الباقين
+                view = {"mode": "list", "page": view.get("page", 0)}
+                views[chat_text] = view
+            text, rows, page = self._absent_list_view(
+                key, date, view.get("page", 0))
+            view["page"] = page
+            signature = text + "|" + str(rows)
+            if view.get("signature") == signature:
+                continue
+            view["signature"] = signature
+            views[chat_text] = view
+            self.edit_inline(chat_text, message_id, text, rows)
+            changed = True
+        if not messages:
+            store.pop(key, None)
+            changed = True
+        if changed:
+            try:
+                self.save_settings()
+            except Exception:
+                pass
+
+    def send_absent_alert(self, slot, date, candidates):
+        """إرسال إشعار شفت لكل المشرفين والمدير مرة واحدة لكل عامل."""
+        key = self._absent_key(slot, date)
+        targets = self._absent_targets()
+        if not candidates or not targets or not self.settings.get(
+                "token", "").strip():
+            return 0
+        alerts = self.data.absent_alerts()
+        entry = alerts.get(key)
+        if not isinstance(entry, dict):
+            entry = {"date": date.isoformat(), "slot": slot, "workers": {}}
+            alerts[key] = entry
+        workers = entry.setdefault("workers", {})
+        fresh = []
+        for idx, number, name in candidates:
+            info = workers.get(str(number))
+            if isinstance(info, dict) and info.get("name") == name:
+                continue  # أُرسل له من قبل: لا تكرار لنفس العامل
+            workers[str(number)] = {"name": name}
+            fresh.append((idx, number, name))
+        if not fresh:
+            return 0
+        # العلامة قبل الإرسال حتى لا يكرره جهاز آخر في اللحظة نفسها
+        self.data.save_absent_alerts(alerts)
+        try:
+            self.data.save()
+        except Exception:
+            pass
+        store = self._absent_local()
+        local = store.get(key)
+        if not isinstance(local, dict):
+            local = {"messages": {}, "views": {}}
+            store[key] = local
+        sent = 0
+        for chat_id in targets:
+            if str(chat_id) in local["messages"]:
+                # رسالته موجودة: حدّثها بالجدد بدل رسالة ثانية
+                view = local["views"].get(str(chat_id)) or {}
+                if view.get("mode", "list") == "list":
+                    view.pop("signature", None)
+                    local["views"][str(chat_id)] = view
+                sent += 1
+                continue
+            text, rows, page = self._absent_list_view(key, date, 0)
+            message_id = self.send_inline(chat_id, text, rows)
+            if message_id:
+                sent += 1
+                local["messages"][str(chat_id)] = message_id
+                local["views"][str(chat_id)] = {
+                    "mode": "list", "page": page,
+                    "signature": text + "|" + str(rows)}
+        try:
+            self.save_settings()
+        except Exception:
+            pass
+        if not sent:
+            # لم يصل أحد: امسح علامة الجدد ليُعاد الإرسال لاحقاً
+            alerts = self.data.absent_alerts()
+            entry = alerts.get(key) or {}
+            for _idx, number, _name in fresh:
+                (entry.get("workers") or {}).pop(str(number), None)
+            self.data.save_absent_alerts(alerts)
+            return 0
+        self.refresh_absent_alert(key, date)
+        return len(fresh)
+
+    def check_absent_alerts(self, now=None):
+        """فحص دوري: إرسال ما حان وقته (ولو فات والشفت لم ينتهِ
+        فيُرسل فوراً عند التشغيل)، وتحديث المفتوح بمن دخل."""
+        now = now or datetime.datetime.now()
+        date = now.date()
+        if (self.data.year, self.data.month) != self._period_of(date):
+            return 0  # الكشف المعروض ليس كشف اليوم: لا إشعار خاطئ
+        minutes = now.hour * 60 + now.minute
+        if date.weekday() == 4:  # الجمعة للكل 2:15
+            slots = ["friday"]
+        else:
+            slots = ["two_am", "one", "two_pm"]
+        sent = 0
+        for slot in slots:
+            _label, start, end = self.ABSENT_SLOTS[slot]
+            if start <= minutes < end:
+                sent += self.send_absent_alert(
+                    slot, date, self.absent_candidates(slot, date))
+        # تحديث إشعارات اليوم المفتوحة: من دخل يختفي من عند الكل
+        for key in list(self._absent_local()):
+            if key.startswith(date.isoformat() + "|"):
+                self.refresh_absent_alert(key, date)
+        return sent
+
+    def _absent_alert_loop(self):
+        while self.running:
+            try:
+                self.check_absent_alerts()
+            except Exception:
+                pass
+            threading.Event().wait(30)
+
+    def _absent_handled_text(self, info, number, name):
+        return ("عالج المشرف %s العامل %d — %s قبلك: %s، "
+                "ولم يتغير شيء."
+                % (info.get("handled_by", "مشرف آخر"), number, name,
+                   info.get("action", "معالجة")))
+
+    def handle_absent_callback(self, chat_id, data, callback_id,
+                               message_id, time_text):
+        """أزرار إشعار لم يحضر داخل الرسالة. يرجع True إن عولج."""
+        parts = str(data).split(":")
+        alert = ""
+        supervisor_ok = (chat_id in self.settings.get("supervisors", [])
+                         or self.is_manager(chat_id))
+        if not supervisor_ok:
+            alert = "هذا بوت المشرفين فقط."
+        try:
+            _tag, code, stamp, action = parts[:4]
+            slot = self.ABSENT_CODES[code]
+            date = datetime.datetime.strptime(stamp, "%Y%m%d").date()
+            number = int(parts[4]) if len(parts) > 4 else 0
+        except Exception:
+            slot, date, action, number = "", None, "", 0
+            alert = alert or "انتهت هذه الرسالة."
+        today = self._today_override or datetime.date.today()
+        key = self._absent_key(slot, date) if date else ""
+        info = {}
+        name = ""
+        if date and date != today:
+            alert = alert or "انتهت هذه الرسالة، لم يُسجل شيء."
+        if date == today and number:
+            entry = self.data.absent_alerts().get(key) or {}
+            info = (entry.get("workers") or {}).get(str(number)) or {}
+            name = info.get("name", "")
+            if not alert and info.get("handled_by"):
+                alert = self._absent_handled_text(info, number, name)
+        try:
+            payload = {"callback_query_id": callback_id}
+            if alert:
+                payload["text"] = alert
+                payload["show_alert"] = True
+            self.api("answerCallbackQuery", payload, timeout=10)
+        except Exception:
+            pass
+        if not supervisor_ok or date != today or not slot:
+            if date != today or not slot:
+                self.edit_inline(chat_id, message_id,
+                                 "انتهت هذه الرسالة، لم يُسجل شيء.", [])
+            return True
+        store = self._absent_local()
+        local = store.get(key)
+        if not isinstance(local, dict):
+            local = {"messages": {}, "views": {}}
+            store[key] = local
+        if message_id:
+            local["messages"][str(chat_id)] = message_id
+        views = local.setdefault("views", {})
+        view = views.get(str(chat_id)) or {"mode": "list", "page": 0}
+
+        def show_list(page=None):
+            text, rows, page = self._absent_list_view(
+                key, today, view.get("page", 0) if page is None else page)
+            views[str(chat_id)] = {
+                "mode": "list", "page": page,
+                "signature": text + "|" + str(rows)}
+            self.save_settings()
+            self.edit_inline(chat_id, message_id, text, rows)
+
+        if action == "page":
+            show_list(number)  # number هنا رقم الدفعة
+            return True
+        if action == "back":
+            show_list()
+            return True
+        if action == "leave":
+            # تركها الآن: يغلق عند هذا المشرف فقط ويبقى عند الباقين
+            if not self.delete_inline(chat_id, message_id):
+                self.edit_inline(chat_id, message_id,
+                                 "أُغلق إشعار لم يحضروا عندك.", [])
+            local["messages"].pop(str(chat_id), None)
+            views.pop(str(chat_id), None)
+            if not local["messages"]:
+                store.pop(key, None)
+            self.save_settings()
+            return True
+        # بقية الإجراءات على عامل بعينه
+        remaining = {n: (i, nm) for i, n, nm
+                     in self._absent_remaining(key, today)}
+        if info.get("handled_by"):
+            self.refresh_absent_alert(key, today)
+            if self._absent_remaining(key, today):
+                show_list()
+            return True
+        if number not in remaining:
+            # دخل بعد الإشعار أو لم يعد معنياً: يختفي من عند الكل
+            self.refresh_absent_alert(key, today)
+            if self._absent_remaining(key, today):
+                show_list()
+            return True
+        idx, name = remaining[number]
+        supervisor = self.sup_name(chat_id)
+        source = "البوت — %s" % supervisor
+        base = "absent:%s:%s" % (code, stamp)
+        if action == "pick":
+            views[str(chat_id)] = {"mode": "action", "number": number,
+                                   "page": view.get("page", 0)}
+            self.save_settings()
+            self.edit_inline(
+                chat_id, message_id,
+                "%d — %s لم يحضر، ما الإجراء؟" % (number, name),
+                [[("❌ غياب", "%s:absent:%d" % (base, number)),
+                  ("🔁 تغيير شفته", "%s:shift:%d" % (base, number))],
+                 [("إزالة العامل", "%s:remove:%d" % (base, number)),
+                  ("تركها الآن", "%s:leave" % base)],
+                 [("رجوع", "%s:back" % base)]])
+            return True
+        if action == "shift":
+            views[str(chat_id)] = {"mode": "shift", "number": number,
+                                   "page": view.get("page", 0)}
+            self.save_settings()
+            self.edit_inline(
+                chat_id, message_id,
+                "%d — %s: اختر شفته الجديد:" % (number, name),
+                [[("شفت واحد", "%s:setshift1:%d" % (base, number)),
+                  ("شفتان", "%s:setshift2:%d" % (base, number))],
+                 [("رجوع", "%s:back" % base)]])
+            return True
+        if action == "remove":
+            views[str(chat_id)] = {"mode": "confirm", "number": number,
+                                   "page": view.get("page", 0)}
+            self.save_settings()
+            self.edit_inline(
+                chat_id, message_id,
+                "تأكيد إزالة %d — %s من الكشف إلى قسم المزالين؟ "
+                "يمكن استرجاعه لاحقاً." % (number, name),
+                [[("✔ تأكيد الإزالة",
+                   "%s:remove_yes:%d" % (base, number))],
+                 [("رجوع", "%s:back" % base)]])
+            return True
+        done_action = ""
+        confirm = ""
+        if action == "absent":
+            emp = self.data.employees[idx]
+            self.data.set_status(emp, today.day, "غائب", source=source,
+                                 number=number, time_text=time_text)
+            done_action = "غياب"
+            confirm = "سُجّل %d — %s غائباً اليوم ✓" % (number, name)
+        elif action in ("setshift1", "setshift2"):
+            value = 2 if action == "setshift2" else 1
+            self.assign_shift(idx, value, by=supervisor)
+            self.data.log(
+                "تغيير شفت رقم %d — %s إلى %s من إشعار لم يحضر"
+                % (number, name, "شفتان" if value == 2 else "شفت واحد"),
+                source=source)
+            done_action = ("تغيير شفته إلى %s"
+                           % ("شفتين" if value == 2 else "شفت واحد"))
+            confirm = ("حُفظ: رقم %d — %s صار %s ✓"
+                       % (number, name,
+                          "شفتان" if value == 2 else "شفت واحد"))
+        elif action == "remove_yes":
+            record = self.data.remove_worker(idx, source=source)
+            if record is None:
+                self.refresh_absent_alert(key, today)
+                return True
+            self.data.log(
+                "إزالة رقم %d — %s إلى المزالين من إشعار لم يحضر"
+                % (number, name), source=source)
+            done_action = "إزالة العامل إلى المزالين"
+            confirm = ("أُزيل %d — %s من الكشف إلى قسم المزالين ✓ "
+                       "ويمكن استرجاعه." % (number, name))
+        else:
+            return True
+        alerts = self.data.absent_alerts()
+        entry = alerts.get(key) or {}
+        worker = (entry.get("workers") or {}).setdefault(
+            str(number), {"name": name})
+        worker["handled_by"] = supervisor
+        worker["action"] = done_action
+        alerts[key] = entry
+        self.data.save_absent_alerts(alerts)
+        self.on_change()
+        # يختفي من إشعار الكل، وتُحذف الرسالة إن لم يبقَ أحد
+        views[str(chat_id)] = {"mode": "list", "page": view.get("page", 0)}
+        self.save_settings()
+        self.refresh_absent_alert(key, today)
+        self.send(chat_id, confirm, buttons=self.main_buttons(chat_id))
+        return True
 
     # ---- التحضير بالأسماء (أزرار داخل الرسالة، بصلاحية المدير) ----
     NAMES_TITLES = {"in": "تحضير بالأسماء", "out": "خروج بالأسماء",
@@ -2120,6 +2625,10 @@ class Bot:
             threading.Thread(target=self.push_buttons_silent,
                              daemon=True).start()
         threading.Thread(target=self.notify_existing_no_shift,
+                         daemon=True).start()
+        # إشعار لم يحضر: فحص فوري عند التشغيل ثم كل 30 ثانية،
+        # فيظهر الآن لمن فات وقته والشفت لم ينتهِ
+        threading.Thread(target=self._absent_alert_loop,
                          daemon=True).start()
         threading.Thread(target=self._poll, daemon=True).start()
 
@@ -3327,6 +3836,10 @@ class Bot:
                     "تم تعيين شفت رقم %d — %s: %s ✓"
                     % (number, name,
                        "شفتان" if value == 2 else "شفت واحد"), [])
+            return
+        if str(data).startswith("absent:"):
+            self.handle_absent_callback(chat_id, data, callback_id,
+                                        message_id, time_text)
             return
         if str(data).startswith("names:"):
             # التحضير بالأسماء: تحقق الصلاحية أولاً، وجواب دائماً
