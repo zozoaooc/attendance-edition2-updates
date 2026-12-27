@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.66"
+EDITION2_VERSION = "2.67"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
                      "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
@@ -1178,19 +1178,34 @@ class Bot:
                              for row in buttons],
                 "resize_keyboard": True, "is_persistent": True}
         try:
-            self.api("sendMessage", payload, timeout=15)
+            result = self.api("sendMessage", payload, timeout=15)
+            return (result.get("result") or {}).get("message_id")
         except Exception:
-            pass
+            return None
+
+    def is_manager(self, chat_id):
+        manager = self.settings.get("manager_id")
+        return bool(manager) and str(chat_id) == str(manager)
+
+    def has_bulk(self, chat_id):
+        return (self.is_manager(chat_id)
+                or chat_id in self.settings.get("bulk_permission", []))
+
+    def sup_name(self, chat_id):
+        if self.is_manager(chat_id):
+            return self.settings.get("names", {}).get(
+                str(chat_id)) or "المدير"
+        return self.settings.get("names", {}).get(str(chat_id), "مشرف")
 
     def main_buttons(self, chat_id=None):
         rows = [[("🟢 دخول جماعي لليوم", "bulk_entry"),
                  ("🔴 خروج جماعي لليوم", "bulk_exit")]]
-        if chat_id in self.settings.get("bulk_permission", []):
+        if self.has_bulk(chat_id):
             rows.append([("📅 تحضير يوم معين", "mode:day"),
                          ("📝 تحضير جماعي ليوم", "bulk")])
         else:
             rows.append([("📅 تحضير يوم معين", "mode:day")])
-        return rows + [
+        rows += [
                 [("❌ غياب جماعي", "bulk_absent"),
                  ("✏️ تعديل تحضير عامل", "edit")],
                 [("⏳ لم يُحضّروا اليوم", "missing"),
@@ -1199,14 +1214,247 @@ class Bot:
                 [("🔁 تغيير شفت عامل", "change_shift"),
                  ("➕ إضافة عامل", "add_worker")],
                 [("🔄 تحديث", "refresh")]]
+        if self.is_manager(chat_id):
+            pending = len(self.settings.get("pending_supervisors", []))
+            rows.append([("👑 المشرفون", "admin_supervisors"),
+                         ("📥 طلبات معلقة (%d)" % pending
+                          if pending else "📥 طلبات معلقة",
+                          "admin_pending")])
+        return rows
 
     def push_buttons_silent(self, exclude=None):
         """تحديث أزرار كل مشرف مرتبط برسالة صامتة بلا إشعار."""
-        for chat_id in list(self.settings.get("supervisors", [])):
+        targets = list(self.settings.get("supervisors", []))
+        manager = self.settings.get("manager_id")
+        if manager and manager not in targets:
+            targets.append(manager)
+        for chat_id in targets:
             if chat_id == exclude:
                 continue
-            self.send(chat_id, "حُدّثت الأزرار",
-                      buttons=self.main_buttons(chat_id), silent=True)
+            self._push_one_silent(chat_id)
+
+
+    # ---- إدارة المدير من البوت نفسه ----
+    def _admin_log(self, action):
+        self.data.log(action, source="البوت — المدير")
+
+    def _push_one_silent(self, chat_id):
+        # لوحة جديدة صامتاً ثم حذف الرسالة فوراً: تبقى الأزرار
+        # دون أي رسالة تحديث ظاهرة في محادثة المشرف
+        message_id = self.send(chat_id, "حُدّثت الأزرار",
+                               buttons=self.main_buttons(chat_id),
+                               silent=True)
+        if message_id:
+            try:
+                self.api("deleteMessage",
+                         {"chat_id": chat_id, "message_id": message_id},
+                         timeout=15)
+            except Exception:
+                pass  # فشل الحذف لا يعني إعادة الإرسال
+
+    def admin_supervisors(self, chat_id, note=""):
+        supervisors = list(self.settings.get("supervisors", []))
+        self.states[chat_id] = {"step": "admin_sup_list"}
+        lines = ["👑 المشرفون المرتبطون: %d" % len(supervisors),
+                 "اختر مشرفاً برقمه في القائمة:"]
+        rows = []
+        for i, target in enumerate(supervisors, 1):
+            granted = self.has_bulk(target)
+            crown = " 👑 المدير" if self.is_manager(target) else ""
+            label = "%d. %s%s — %s" % (
+                i, self.sup_name(target), crown,
+                "✓ تحضير كامل" if granted else "عادي")
+            lines.append(label)
+            rows.append([(label, "admin_sup:%d" % i)])
+        if not supervisors:
+            lines.append("لا مشرفين مرتبطين بعد.")
+        if note:
+            lines.insert(0, note)
+        self.send(chat_id, "\n".join(lines), buttons=rows)
+
+    def admin_sup_detail(self, chat_id, target, note=""):
+        if target not in self.settings.get("supervisors", []):
+            self.admin_supervisors(chat_id, "هذا المشرف لم يعد مرتبطاً.")
+            return
+        self.states[chat_id] = {"step": "admin_sup_detail",
+                                "target": target}
+        granted = target in self.settings.get("bulk_permission", [])
+        lines = []
+        if note:
+            lines.append(note)
+        lines.append("👑 %s — %s" % (self.sup_name(target), target))
+        if self.is_manager(target):
+            lines.append("هذا أنت، المدير: صلاحية التحضير الكامل دائماً، "
+                         "ولا يُلغى ربطك من هنا.")
+            rows = [[("↩ رجوع للمشرفين", "admin_back_sup")]]
+        else:
+            lines.append("صلاحية التحضير الكامل: %s"
+                         % ("✓ ممنوحة" if granted else "غير ممنوحة"))
+            rows = [[(("🚫 سحب صلاحية التحضير الكامل" if granted
+                       else "✅ منح صلاحية التحضير الكامل"),
+                      "admin_toggle_bulk")],
+                    [("🔌 إلغاء الربط", "admin_unlink")],
+                    [("↩ رجوع للمشرفين", "admin_back_sup")]]
+        self.send(chat_id, "\n".join(lines), buttons=rows)
+
+    def admin_pending(self, chat_id, note=""):
+        pending = list(self.settings.get("pending_supervisors", []))
+        self.states[chat_id] = {"step": "admin_pending_list"}
+        lines = ["📥 طلبات مشرفين معلقة: %d" % len(pending)]
+        rows = []
+        for i, request in enumerate(pending, 1):
+            label = "%d. %s — %s" % (i, request.get("name", "مشرف"),
+                                      request.get("date", ""))
+            lines.append(label)
+            rows.append([(label, "admin_req:%d" % i)])
+        if not pending:
+            lines.append("لا طلبات معلقة.")
+        else:
+            lines.append("اختر طلباً برقمه في القائمة:")
+        if note:
+            lines.insert(0, note)
+        self.send(chat_id, "\n".join(lines), buttons=rows)
+
+    def admin_pending_detail(self, chat_id, target, note=""):
+        pending = self.settings.get("pending_supervisors", [])
+        request = next((r for r in pending
+                        if r.get("chat_id") == target), None)
+        if request is None:
+            self.admin_pending(chat_id, "هذا الطلب لم يعد موجوداً.")
+            return
+        self.states[chat_id] = {"step": "admin_pending_detail",
+                                "target": target}
+        lines = []
+        if note:
+            lines.append(note)
+        lines.append("📥 طلب ربط مشرف: %s — %s"
+                     % (request.get("name", "مشرف"),
+                        request.get("date", "")))
+        self.send(chat_id, "\n".join(lines), buttons=[
+            [("✅ موافقة", "admin_approve"), ("❌ رفض", "admin_reject")],
+            [("↩ رجوع للطلبات", "admin_back_pending")]])
+
+    def handle_admin(self, chat_id, text, state):
+        """يرجع True إن عولج النص إدارةً. المدير وحده يصل هنا."""
+        step = (state or {}).get("step", "")
+        if text in ("المشرفون", "رجوع للمشرفين"):
+            self.admin_supervisors(chat_id)
+            return True
+        if text.startswith("طلبات معلقة") or text == "رجوع للطلبات":
+            self.admin_pending(chat_id)
+            return True
+        if step == "admin_sup_list":
+            match = re.match(r"^(\d+)", text)
+            supervisors = self.settings.get("supervisors", [])
+            if match and 1 <= int(match.group(1)) <= len(supervisors):
+                self.admin_sup_detail(
+                    chat_id, supervisors[int(match.group(1)) - 1])
+            else:
+                self.admin_supervisors(
+                    chat_id, "اختر رقم مشرف من القائمة.")
+            return True
+        if step == "admin_pending_list":
+            match = re.match(r"^(\d+)", text)
+            pending = self.settings.get("pending_supervisors", [])
+            if match and 1 <= int(match.group(1)) <= len(pending):
+                self.admin_pending_detail(
+                    chat_id, pending[int(match.group(1)) - 1].get("chat_id"))
+            else:
+                self.admin_pending(chat_id, "اختر رقم طلب من القائمة.")
+            return True
+        if step == "admin_sup_detail":
+            target = state.get("target")
+            if "صلاحية التحضير الكامل" in text and \
+                    not self.is_manager(target):
+                granted = self.settings.setdefault("bulk_permission", [])
+                if target in granted:
+                    granted.remove(target)
+                    action = "سحب"
+                else:
+                    granted.append(target)
+                    action = "منح"
+                self.save_settings()
+                self._admin_log("%s صلاحية التحضير الكامل للمشرف %s"
+                                % (action, self.sup_name(target)))
+                self._push_one_silent(target)
+                self.admin_sup_detail(
+                    chat_id, target,
+                    "%s صلاحية التحضير الكامل ✓ وحُدّثت أزراره صامتاً."
+                    % action)
+                return True
+            if text == "إلغاء الربط" and not self.is_manager(target):
+                self.states[chat_id] = {"step": "admin_unlink_confirm",
+                                        "target": target}
+                self.send(chat_id,
+                          "تأكيد إلغاء ربط المشرف %s؟ لن يستطيع التحضير "
+                          "بعدها إلا بطلب جديد وموافقتك."
+                          % self.sup_name(target),
+                          buttons=[[("✔ تأكيد إلغاء الربط",
+                                     "admin_unlink_yes")],
+                                   [("✖ إلغاء", "admin_unlink_no")]])
+                return True
+            self.admin_sup_detail(chat_id, target)
+            return True
+        if step == "admin_unlink_confirm":
+            target = state.get("target")
+            if text == "تأكيد إلغاء الربط":
+                label = self.sup_name(target)
+                self.settings["supervisors"] = [
+                    c for c in self.settings.get("supervisors", [])
+                    if c != target]
+                self.settings["bulk_permission"] = [
+                    c for c in self.settings.get("bulk_permission", [])
+                    if c != target]
+                self.settings.get("names", {}).pop(str(target), None)
+                self.save_settings()
+                self._admin_log("إلغاء ربط مشرف %s" % label)
+                self.send(target, "أُلغي ربطك مشرفاً من المدير.")
+                self.admin_supervisors(
+                    chat_id, "أُلغي ربط %s ✓" % label)
+                return True
+            self.admin_sup_detail(chat_id, target, "لم يُلغَ الربط.")
+            return True
+        if step == "admin_pending_detail":
+            target = state.get("target")
+            pending = self.settings.get("pending_supervisors", [])
+            request = next((r for r in pending
+                            if r.get("chat_id") == target), None)
+            if request is None:
+                self.admin_pending(chat_id, "هذا الطلب لم يعد موجوداً.")
+                return True
+            if text == "موافقة":
+                pending.remove(request)
+                self.settings["pending_supervisors"] = pending
+                if target not in self.settings.setdefault(
+                        "supervisors", []):
+                    self.settings["supervisors"].append(target)
+                self.settings.setdefault("names", {})[str(target)] = \
+                    request.get("name", "مشرف")
+                self.save_settings()
+                self._admin_log("موافقة المدير على مشرف %s"
+                                % request.get("name", "مشرف"))
+                self.send(target,
+                          "وافق المدير على ربطك مشرفاً على كشف الأجانب "
+                          "(الإصدار الثاني).\nأرسل رقم العامل فقط "
+                          "للتحضير، أو اضغط زراً:",
+                          buttons=self.main_buttons(target))
+                self.push_buttons_silent(exclude=target)
+                self.admin_pending(
+                    chat_id, "وُوفق على %s ✓" % request.get("name", "مشرف"))
+                return True
+            if text == "رفض":
+                pending.remove(request)
+                self.settings["pending_supervisors"] = pending
+                self.save_settings()
+                self._admin_log("رفض المدير مشرف %s"
+                                % request.get("name", "مشرف"))
+                self.send(target, "رفض المدير طلب ربطك مشرفاً.")
+                self.admin_pending(
+                    chat_id, "رُفض %s." % request.get("name", "مشرف"))
+                return True
+            self.admin_pending_detail(chat_id, target)
+            return True
+        return False
 
     def status_buttons(self, edit=False):
         rows = []
@@ -1313,9 +1561,28 @@ class Bot:
                 "🔴 اعتماد خروج": "اعتماد خروج",
                 "✖ إلغاء": "إلغاء",
                 "✔ انتهاء": "انتهاء",
+                "👑 المشرفون": "المشرفون",
+                "📥 طلبات معلقة": "طلبات معلقة",
+                "↩ رجوع للمشرفين": "رجوع للمشرفين",
+                "↩ رجوع للطلبات": "رجوع للطلبات",
+                "✅ منح صلاحية التحضير الكامل":
+                    "منح صلاحية التحضير الكامل",
+                "🚫 سحب صلاحية التحضير الكامل":
+                    "سحب صلاحية التحضير الكامل",
+                "🔌 إلغاء الربط": "إلغاء الربط",
+                "✔ تأكيد إلغاء الربط": "تأكيد إلغاء الربط",
+                "✅ موافقة": "موافقة",
+                "❌ رفض": "رفض",
                 "📅 اليوم": "اليوم"}.get(text, text)
+        if text.startswith("📥 طلبات معلقة"):
+            text = "طلبات معلقة"
         supervisors = self.settings.setdefault("supervisors", [])
         code = self.settings.get("code", "").strip()
+        if self.is_manager(chat_id) and chat_id not in supervisors:
+            supervisors.append(chat_id)
+            self.settings.setdefault("names", {}).setdefault(
+                str(chat_id), sender_name or "المدير")
+            self.save_settings()
         if chat_id not in supervisors:
             pending = self.settings.setdefault("pending_supervisors", [])
             if code and text == code:
@@ -1350,6 +1617,29 @@ class Bot:
             self.send(chat_id,
                       "انتهى: %d عاملاً ✓" % count if count else "انتهى ✓",
                       buttons=self.main_buttons(chat_id))
+            return
+        admin_texts = ("المشرفون", "طلبات معلقة", "رجوع للمشرفين",
+                       "رجوع للطلبات", "منح صلاحية التحضير الكامل",
+                       "سحب صلاحية التحضير الكامل", "إلغاء الربط",
+                       "تأكيد إلغاء الربط", "موافقة", "رفض")
+        in_admin = bool(state) and str(
+            state.get("step", "")).startswith("admin_")
+        if text in admin_texts or in_admin:
+            if not self.is_manager(chat_id):
+                self.states.pop(chat_id, None)
+                self.send(chat_id, "هذه الإدارة للمدير فقط.",
+                          buttons=self.main_buttons(chat_id))
+                return
+            if self.handle_admin(chat_id, text, state):
+                return
+            if text in ("المشرفون", "رجوع للمشرفين"):
+                self.admin_supervisors(chat_id)
+            elif text in ("طلبات معلقة", "رجوع للطلبات"):
+                self.admin_pending(chat_id)
+            else:
+                self.send(chat_id,
+                          "افتح «👑 المشرفون» أو «📥 طلبات معلقة» أولاً.",
+                          buttons=self.main_buttons(chat_id))
             return
         if state and state.get("step") == "assign_shift":
             if text in ("شفت واحد", "شفتان"):
@@ -1772,8 +2062,7 @@ class Bot:
                                     and 1 <= int(text) <= len(STATUSES)):
                 status = (text if text in STATUSES
                           else STATUSES[int(text) - 1])
-                if status == "حاضر" and chat_id not in self.settings.get(
-                        "bulk_permission", []):
+                if status == "حاضر" and not self.has_bulk(chat_id):
                     self.states.pop(chat_id, None)
                     self.send(chat_id,
                               "التحضير الكامل صلاحية تُمنح من المدير "
@@ -1799,8 +2088,7 @@ class Bot:
                       buttons=self.status_buttons(edit=True))
             return
         if text == "جماعي":
-            if chat_id not in self.settings.get(
-                    "bulk_permission", []):
+            if not self.has_bulk(chat_id):
                 self.send(chat_id,
                           "«تحضير جماعي ليوم» صلاحية تُمنح من المدير "
                           "فقط، وليست ممنوحة لك.",
@@ -2058,8 +2346,7 @@ class Bot:
                                    "(26 إلى 25).")
                 return
             emp, status = state["emp"], state["status"]
-            if status == "حاضر" and chat_id not in self.settings.get(
-                    "bulk_permission", []):
+            if status == "حاضر" and not self.has_bulk(chat_id):
                 self.states.pop(chat_id, None)
                 self.send(chat_id,
                           "التحضير الكامل صلاحية تُمنح من المدير فقط، "
@@ -3971,10 +4258,10 @@ class App(tk.Tk):
         for chat_id in supervisors:
             label = names.get(str(chat_id)) or "مشرف"
             perm = (" — ✓ صلاحية التحضير الكامل"
-                    if chat_id in self.bot.settings.get(
-                        "bulk_permission", []) else "")
-            box.insert("end", "%s — %s (لونه في الكشف)%s"
-                       % (label, chat_id, perm))
+                    if self.bot.has_bulk(chat_id) else "")
+            crown = " 👑 المدير" if self.bot.is_manager(chat_id) else ""
+            box.insert("end", "%s%s — %s (لونه في الكشف)%s"
+                       % (label, crown, chat_id, perm))
             color = supervisor_color("البوت — %s" % label)
             if color:
                 box.itemconfig("end", bg=color)
@@ -4096,7 +4383,7 @@ class App(tk.Tk):
                     chat_id,
                     "وافق المدير على ربطك مشرفاً على كشف الأجانب "
                     "(الإصدار الثاني).\nأرسل رقم العامل فقط للتحضير، "
-                    "أو اضغط زراً:", buttons=self.bot.main_buttons())
+                    "أو اضغط زراً:", buttons=self.bot.main_buttons(chat_id))
                 self.data.log("موافقة المدير على مشرف %s"
                               % request.get("name", "مشرف"))
                 self.bot.push_buttons_silent(exclude=chat_id)
@@ -4133,7 +4420,7 @@ class App(tk.Tk):
         if win is None:
             return
         win.title("بوت الإصدار الثاني — الأجانب")
-        win.geometry("520x330")
+        win.geometry("520x430")
         tk.Label(win, text="توكن البوت الجديد (من BotFather):",
                  font=("Segoe UI", 12)).pack(anchor="e", padx=12, pady=(14, 2))
         token_var = tk.StringVar(value=self.bot.settings.get("token", ""))
@@ -4143,6 +4430,16 @@ class App(tk.Tk):
                  font=("Segoe UI", 12)).pack(anchor="e", padx=12, pady=(14, 2))
         code_var = tk.StringVar(value=self.bot.settings.get("code", ""))
         tk.Entry(win, textvariable=code_var, width=30).pack(padx=12)
+        tk.Label(win, text="رقم المدير في تلقرام (chat id) — يدير المشرفين "
+                           "من البوت نفسه:",
+                 font=("Segoe UI", 12)).pack(anchor="e", padx=12,
+                                             pady=(14, 2))
+        manager_var = tk.StringVar(
+            value=str(self.bot.settings.get("manager_id") or ""))
+        tk.Entry(win, textvariable=manager_var, width=30).pack(padx=12)
+        tk.Label(win, text="رقمك يظهر بجانب اسمك في خانة المشرفين بعد "
+                           "ربطك مشرفاً. يُحفظ في هذا الكمبيوتر فقط.",
+                 font=("Segoe UI", 10)).pack(pady=(2, 0))
         count = len(self.bot.settings.get("supervisors", []))
         tk.Label(win, text="المشرفون المربوطون الآن: %d" % count,
                  font=("Segoe UI", 12)).pack(pady=10)
@@ -4150,7 +4447,17 @@ class App(tk.Tk):
         def save_and_start():
             self.bot.settings["token"] = token_var.get().strip()
             self.bot.settings["code"] = code_var.get().strip()
+            manager_text = manager_var.get().strip().translate(
+                str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹",
+                              "01234567890123456789"))
+            self.bot.settings["manager_id"] = (
+                int(manager_text) if manager_text.isdigit() else "")
             self.bot.save_settings()
+            if self.bot.settings["manager_id"]:
+                threading.Thread(
+                    target=self.bot._push_one_silent,
+                    args=(self.bot.settings["manager_id"],),
+                    daemon=True).start()
             if self.bot.settings["token"]:
                 try:
                     me = self.bot.api("getMe", timeout=15)
