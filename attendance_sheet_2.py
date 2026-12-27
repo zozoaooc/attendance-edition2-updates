@@ -45,7 +45,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "سكليف": "سكليف", "إجازة": "إجازة",
           "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.87"
+EDITION2_VERSION = "2.88"
 # ألوان مميزة لا تتكرر داخل القائمة، ولا تشبه أصفر نصف الدوام
 # ولا برتقالي التأخير حتى لا يلتبس لون المشرف بحالة العامل.
 SUPERVISOR_COLORS = ["#86EFAC", "#93C5FD", "#F9A8D4", "#C4B5FD",
@@ -1573,12 +1573,37 @@ class Data:
 
     def rename(self, idx, name):
         old = self.employees[idx].get("name", "")
-        self.employees[idx]["name"] = name.strip()
+        new_name = name.strip()
+        self.employees[idx]["name"] = new_name
         if self.no_shift_notified(idx, old.strip()):
-            self.mark_no_shift_notified(idx, name.strip())
+            self.mark_no_shift_notified(idx, new_name)
         self.save()
+        # الاسم الجديد في الشهور التالية بنفس الرقم مكان الاسم
+        # القديم، وإلا ظن إصلاح الظهور أنه عامل جديد فأضافه
+        # برقم آخر وبقي القديم (تكرار 1025/1002 يوم 28/12)
+        if old.strip() and new_name and old.strip() != new_name:
+            data = self._read_file()
+            periods = self._sheet2(data).get("periods", {})
+            from_key = period_key(self.year, self.month)
+            changed = 0
+            for key in sorted(periods):
+                if key <= from_key:
+                    continue
+                emps = periods[key].get("employees", [])
+                if idx < len(emps) and emps[idx].get(
+                        "name", "").strip() == old.strip():
+                    emps[idx]["name"] = new_name
+                    changed += 1
+            if changed:
+                tmp = DATA_FILE + ".tmp2"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False,
+                              separators=(",", ":"))
+                os.replace(tmp, DATA_FILE)
+                self._file_cache = data
+                self._file_stamp = self._stamp(DATA_FILE)
         self.log("تعديل اسم رقم %d: %s ← %s"
-                 % (emp_number(idx), old, name.strip()))
+                 % (emp_number(idx), old, new_name))
 
     def swap(self, idx, other):
         """تحريك عامل: يتبادل مكانه ورقمه مع خانة أخرى."""
@@ -2356,6 +2381,53 @@ class Data:
         self.log("سبب خروج مبكر رقم %d — %s يوم %d: %s"
                  % (emp_number(idx), emp.get("name", ""), day, reason),
                  source="البوت — %s" % supervisor)
+
+    def exit_reject_reason(self, idx, day):
+        """سبب رفض الخروج الحقيقي لهذا العامل بعينه، لا عبارة
+        عامة: خرج أصلاً بوقته، أو خرج ظهراً ولا دخول ثانٍ له،
+        أو لا دخول مسجل له اليوم (ليلي أو غيره). تدقيق 28/12:
+        رفض 14 عاملاً بعبارة واحدة فظن المشرف أن الداخل رُفض."""
+        emp = self.employees[idx]
+        day = int(day)
+        days = period_days(self.year, self.month)
+        # خروج فجر اليوم عن دوام أمس: الحكم على أمس إن كان فيه
+        # دخول، وإلا على اليوم نفسه
+        check = day
+        if day in days and days.index(day) > 0:
+            prev = days[days.index(day) - 1]
+            prev_p = emp.get("punches", {}).get(str(prev), {})
+            today_p = emp.get("punches", {}).get(str(day), {})
+            if ((prev_p.get("in1") or prev_p.get("in2")
+                    or night_exception_of(emp, prev)
+                    or day_schedule_of(emp, prev)) and not (
+                    today_p.get("in1") or today_p.get("in2"))):
+                check = prev
+        punches = emp.get("punches", {}).get(str(check), {})
+        in1, out1 = punches.get("in1"), punches.get("out1")
+        in2, out2 = punches.get("in2"), punches.get("out2")
+        if out2:
+            return "خرج أصلاً الساعة %s، فهذا خروج مكرر" % arabic_clock(out2)
+        if in2 and not out2:
+            return "داخل من %s" % arabic_clock(in2)
+        if in1 and out1 and not in2:
+            periods = self.effective_periods(emp, check)
+            if len(periods) == 2:
+                return ("دخل صباحاً %s وخرج ظهراً %s، ولا دخول "
+                        "ثانٍ مسجل له، فلا خروج له الآن؛ إن دخل "
+                        "العصرية فصحّح دخوله بـ«نسيت تحضيره» ثم "
+                        "خرّجه" % (arabic_clock(in1),
+                                    arabic_clock(out1)))
+            return "خرج أصلاً الساعة %s، فهذا خروج مكرر" % arabic_clock(out1)
+        if in1 and not out1:
+            return "داخل من %s" % arabic_clock(in1)
+        exc = night_exception_of(emp, check)
+        if exc:
+            return ("دوامه ليلي يبدأ %s ولا دخول مسجل له اليوم، "
+                    "فلا خروج بلا دخول" % arabic_clock(exc["start"]))
+        if emp.get("days", {}).get(str(check)) in (
+                "غائب", "سكليف", "إجازة", "إجازة أسبوعية"):
+            return "محضّر %s اليوم، فلا خروج له" % emp["days"][str(check)]
+        return "لا دخول مسجل له اليوم، فلا خروج بلا دخول"
 
     def punch(self, idx, kind, day, time_text, source="البوت", _back=0):
         """دخول أو خروج بمنطق فترات دوام اليوم الفعلي: واحد/
@@ -3799,7 +3871,10 @@ class Bot:
                 label = self.data.punch(idx, kind, day, time_text,
                                         source=source)
                 if label is None:
-                    skipped.append("%d %s (لم يُسجل)" % (number, emp["name"]))
+                    reason = (self.data.exit_reject_reason(idx, day)
+                              if kind == "out" else "دخوله مسجل من قبل")
+                    skipped.append("%d %s (%s)"
+                                   % (number, emp["name"], reason))
                 else:
                     done.append("%d %s %s" % (number, emp["name"], label))
                     if kind == "out" and self.data.early_exit(
@@ -5043,8 +5118,10 @@ class Bot:
                                 source="البوت — %s" % supervisor)
                             if label is None:
                                 skipped.append(
-                                    "%d %s (لا خروج متاح: مسجل من قبل "
-                                    "أو بلا دخول)" % (number, emp["name"]))
+                                    "%d %s (%s)" % (
+                                        number, emp["name"],
+                                        self.data.exit_reject_reason(
+                                            i, day)))
                             else:
                                 state["count"] = state.get("count", 0) + 1
                                 done.append("%d %s %s"
