@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.72"
+EDITION2_VERSION = "2.73"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
                      "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
@@ -1353,7 +1353,8 @@ class Bot:
                 py = cur[0] - (1 if cur[1] == 1 else 0)
                 self.data.switch(py, pm)
                 try:
-                    prev = [(i, emp_number(i), e["name"])
+                    prev = [(i, emp_number(i), e["name"],
+                             self.data.shift_of(i) or 0)
                             for i, e in enumerate(self.data.employees)
                             if e.get("name", "").strip()
                             and self._inside(e, 25)]
@@ -1368,10 +1369,12 @@ class Bot:
             shifts = int(emp.get("shifts", 1) or 1)
             if kind == "absent":
                 if not status:
-                    out.append((i, emp_number(i), emp["name"]))
+                    out.append((i, emp_number(i), emp["name"],
+                                self.data.shift_of(i) or 0))
             elif kind == "out":
                 if self._inside(emp, check_day):
-                    out.append((i, emp_number(i), emp["name"]))
+                    out.append((i, emp_number(i), emp["name"],
+                                self.data.shift_of(i) or 0))
             else:  # دخول: من لم يدخل بعد (أو لم يدخل شفته الثاني)
                 if status in ("حاضر", "غائب", "سكليف", "إجازة أسبوعية"):
                     continue
@@ -1382,7 +1385,8 @@ class Bot:
                         shifts == 2 and not friday
                         and punches.get("out1") and not punches.get("in2")):
                     continue
-                out.append((i, emp_number(i), emp["name"]))
+                out.append((i, emp_number(i), emp["name"],
+                                self.data.shift_of(i) or 0))
         return out
 
     @staticmethod
@@ -1402,7 +1406,7 @@ class Bot:
         rows = []
         for j in range(0, len(chunk), 2):
             row = []
-            for idx, number, name in chunk[j:j + 2]:
+            for idx, number, name, _sh in chunk[j:j + 2]:
                 mark = "✓ " if number in selected else ""
                 row.append(("%s%d %s" % (mark, number, name),
                             "names:t:%d" % number))
@@ -1417,17 +1421,46 @@ class Bot:
         verb = {"in": "تحضير", "out": "خروج", "absent": "غياب"}[state["kind"]]
         rows.append([("تم — %s المختارين (%d)" % (verb, len(selected)),
                       "names:done")])
+        if state["kind"] == "in":
+            rows.append([("رجوع", "names:back"),
+                         ("إلغاء", "names:cancel")])
+        else:
+            rows.append([("إلغاء", "names:cancel")])
+        return rows
+
+    SHIFT_GROUPS = ((1, "شفت واحد"), (2, "شفتان"),
+                    (0, "لم يُحدد شفته"))
+
+    def names_shift_keyboard(self, state):
+        rows = []
+        for value, label in self.SHIFT_GROUPS:
+            count = sum(1 for c in state["all_candidates"]
+                        if c[3] == value)
+            if value == 0 and not count:
+                continue
+            rows.append([("%s (%d)" % (label, count),
+                          "names:shift:%d" % value)])
         rows.append([("إلغاء", "names:cancel")])
         return rows
+
+    def names_shift_text(self, state):
+        return ("تحضير بالأسماء — اختر الشفت أولاً\n"
+                "المختارون حتى الآن: %d\n"
+                "المعنيون ممن لم يدخلوا بعد: %d"
+                % (len(state["selected"]),
+                   len(state["all_candidates"])))
 
     def names_text(self, state):
         candidates = state["candidates"]
         pages = max(1, (len(candidates) + 9) // 10)
         hint = {"in": "اختر من حضر", "out": "اختر من خرج",
                 "absent": "اختر الغائبين"}[state["kind"]]
-        return ("%s — %s ثم اضغط تم\nالمختارون حتى الآن: %d"
+        group = ""
+        if state["kind"] == "in" and state.get("shift_filter") is not None:
+            group = " — " + dict(self.SHIFT_GROUPS)[state["shift_filter"]]
+        return ("%s%s — %s ثم اضغط تم\nالمختارون حتى الآن: %d"
                 "\nالدفعة %d من %d — المعنيون %d"
-                % (self.NAMES_TITLES[state["kind"]], hint,
+                % (self.NAMES_TITLES[state["kind"]], group, hint,
                    len(state["selected"]), state["page"] + 1, pages,
                    len(candidates)))
 
@@ -1440,11 +1473,34 @@ class Bot:
             self.send(chat_id, empty, buttons=self.main_buttons(chat_id))
             return
         state = {"step": "names_pick", "kind": kind,
-                 "candidates": candidates, "selected": [], "page": 0}
+                 "candidates": candidates, "selected": [], "page": 0,
+                 "all_candidates": candidates, "shift_filter": None}
         self.states[chat_id] = state
-        message_id = self.send_inline(chat_id, self.names_text(state),
-                                      self.names_keyboard(state))
+        if kind == "in":
+            state["candidates"] = []
+            message_id = self.send_inline(
+                chat_id, self.names_shift_text(state),
+                self.names_shift_keyboard(state))
+        else:
+            message_id = self.send_inline(chat_id, self.names_text(state),
+                                          self.names_keyboard(state))
         state["message_id"] = message_id
+
+    def ask_names_shift(self, chat_id, state, message_id):
+        """سؤال شفت كل مختار لم يُحدد شفته قبل تسجيل الدخول."""
+        pending = state.get("shift_pending") or []
+        if not pending:
+            self.finish_names(chat_id, state, message_id,
+                              state.get("done_time", ""))
+            return
+        idx, number, name, _sh = pending[0]
+        self.edit_inline(
+            chat_id, message_id,
+            "%d — %s: لم يُحدد شفته بعد. اختر شفته ليُسجل دخوله:"
+            % (number, name),
+            [[("شفت واحد", "names:setshift:1"),
+              ("شفتان", "names:setshift:2")],
+             [("إلغاء", "names:cancel")]])
 
     def finish_names(self, chat_id, state, message_id, time_text):
         kind = state["kind"]
@@ -1460,7 +1516,7 @@ class Bot:
         day = datetime.date.today().day
         done, skipped, early = [], [], []
         # إعادة تحقق على البيانات الحالية قبل التسجيل الجماعي
-        valid = {number for _, number, _ in
+        valid = {number for _, number, _, _sh in
                  self.names_candidates(kind, time_text)}
         for number in selected:
             idx = next((i for i, e in enumerate(self.data.employees)
@@ -2984,7 +3040,8 @@ class Bot:
                 number = int(data.rsplit(":", 1)[1])
                 if number in state["selected"]:
                     state["selected"].remove(number)
-                elif number in [n for _, n, _ in state["candidates"]]:
+                elif number in [n for _, n, _nm, _sh
+                                in state["candidates"]]:
                     state["selected"].append(number)
                 self.edit_inline(chat_id, message_id,
                                  self.names_text(state),
@@ -2994,12 +3051,49 @@ class Bot:
                 self.edit_inline(chat_id, message_id,
                                  self.names_text(state),
                                  self.names_keyboard(state))
+            elif data.startswith("names:shift:"):
+                value = int(data.rsplit(":", 1)[1])
+                state["shift_filter"] = value
+                state["candidates"] = [
+                    c for c in state.get("all_candidates", [])
+                    if c[3] == value]
+                state["page"] = 0
+                self.edit_inline(chat_id, message_id,
+                                 self.names_text(state),
+                                 self.names_keyboard(state))
+            elif data == "names:back":
+                self.edit_inline(chat_id, message_id,
+                                 self.names_shift_text(state),
+                                 self.names_shift_keyboard(state))
+            elif data.startswith("names:setshift:"):
+                value = int(data.rsplit(":", 1)[1])
+                pending = state.get("shift_pending") or []
+                if pending:
+                    idx, number, name, _sh = pending.pop(0)
+                    self.data.set_shifts(idx, value)
+                    supervisor = self.settings.get("names", {}).get(
+                        str(chat_id), "مشرف")
+                    self.data.log(
+                        "اعتماد شفت رقم %d — %s: %s"
+                        % (number, name,
+                           "شفتان" if value == 2 else "شفت واحد"),
+                        source="البوت — %s" % supervisor)
+                    self.on_change()
+                self.ask_names_shift(chat_id, state, message_id)
             elif data == "names:cancel":
                 self.states.pop(chat_id, None)
                 self.edit_inline(chat_id, message_id,
                                  "أُلغي التحضير بالأسماء، لم يُسجل شيء.", [])
             elif data == "names:done":
-                self.finish_names(chat_id, state, message_id, time_text)
+                unset = [c for c in state.get("all_candidates", [])
+                         if c[3] == 0 and c[1] in state["selected"]]
+                if state["kind"] == "in" and unset:
+                    state["shift_pending"] = unset
+                    state["done_time"] = time_text
+                    self.ask_names_shift(chat_id, state, message_id)
+                else:
+                    self.finish_names(chat_id, state, message_id,
+                                      time_text)
             return
         try:
             self.api("answerCallbackQuery",
