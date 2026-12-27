@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.65"
+EDITION2_VERSION = "2.66"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
                      "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
@@ -1157,8 +1157,10 @@ class Bot:
     # فكرة 14: صف ثابت أسفل كل قائمة/خطوة
     FIXED_ROW = [("✔ انتهاء", "finish"), ("🏠 القائمة الرئيسية", "home")]
 
-    def send(self, chat_id, text, buttons=None):
+    def send(self, chat_id, text, buttons=None, silent=False):
         payload = {"chat_id": chat_id, "text": text}
+        if silent:
+            payload["disable_notification"] = True
         if buttons is None and chat_id in self.states:
             buttons = []
         if buttons is not None:
@@ -1198,6 +1200,14 @@ class Bot:
                  ("➕ إضافة عامل", "add_worker")],
                 [("🔄 تحديث", "refresh")]]
 
+    def push_buttons_silent(self, exclude=None):
+        """تحديث أزرار كل مشرف مرتبط برسالة صامتة بلا إشعار."""
+        for chat_id in list(self.settings.get("supervisors", [])):
+            if chat_id == exclude:
+                continue
+            self.send(chat_id, "حُدّثت الأزرار",
+                      buttons=self.main_buttons(chat_id), silent=True)
+
     def status_buttons(self, edit=False):
         rows = []
         for i in range(0, len(STATUSES), 2):
@@ -1220,6 +1230,11 @@ class Bot:
         if self.running:
             return
         self.running = True
+        if self.settings.get("buttons_version") != EDITION2_VERSION:
+            self.settings["buttons_version"] = EDITION2_VERSION
+            self.save_settings()
+            threading.Thread(target=self.push_buttons_silent,
+                             daemon=True).start()
         threading.Thread(target=self._poll, daemon=True).start()
 
     def stop(self):
@@ -4034,6 +4049,7 @@ class App(tk.Tk):
             self.bot.save_settings()
             self.data.log("%s صلاحية التحضير الكامل للمشرف %s"
                           % (action, label))
+            self.bot.push_buttons_silent()
             win.destroy()
             self._supervisors_window()
 
@@ -4083,6 +4099,7 @@ class App(tk.Tk):
                     "أو اضغط زراً:", buttons=self.bot.main_buttons())
                 self.data.log("موافقة المدير على مشرف %s"
                               % request.get("name", "مشرف"))
+                self.bot.push_buttons_silent(exclude=chat_id)
             else:
                 self.bot.save_settings()
                 self.bot.send(chat_id, "رفض المدير طلب ربطك مشرفاً.")
