@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.70"
+EDITION2_VERSION = "2.71"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
                      "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
@@ -508,6 +508,10 @@ class Data:
             with open(marker, "w", encoding="utf-8") as f:
                 json.dump({"seeded": key}, f)
         self.employees = period["employees"]
+        try:
+            self.heal_forward_once()
+        except Exception:
+            pass
         self.reset_shifts_once()
         self.apply_shifts()
 
@@ -587,6 +591,77 @@ class Data:
                 self.on_save()
             except Exception:
                 pass
+
+    def propagate_worker_forward(self, name, idx, from_key=None):
+        """العامل المضاف يظهر في كل الفترات التالية لفترة إضافته،
+        بنفس رقمه إن كان فارغاً، وإلا أول خانة فارغة مع تسجيل.
+        لا مساس بحضور أي فترة ولا حذف ولا إعادة ترتيب."""
+        name = (name or "").strip()
+        if not name:
+            return 0
+        from_key = from_key or period_key(self.year, self.month)
+        data = self._read_file()
+        sheet2 = self._sheet2(data)
+        periods = sheet2.get("periods", {})
+        added = 0
+        for key in sorted(periods):
+            if key <= from_key:
+                continue
+            emps = periods[key].setdefault("employees", [])
+            while len(emps) < 100:
+                emps.append({"name": "", "off": "", "section": "الرجال",
+                             "days": {}})
+            if any(e.get("name", "").strip() == name for e in emps):
+                continue
+            target = idx
+            if not (0 <= target < len(emps)) or emps[target].get(
+                    "name", "").strip():
+                target = next((i for i, e in enumerate(emps)
+                               if not e.get("name", "").strip()), None)
+                if target is None:
+                    self.log("تعذر إظهار %s في كشف %s: الكشف ممتلئ"
+                             % (name, key))
+                    continue
+                self.log("أُظهر %s في كشف %s برقم %d لأن رقمه %d مشغول"
+                         % (name, key, emp_number(target),
+                            emp_number(idx)))
+            emps[target] = {"name": name, "off": "", "section": "الرجال",
+                            "days": {}, "times": {}, "punches": {},
+                            "marked_by": {}}
+            added += 1
+        if added:
+            tmp = DATA_FILE + ".tmp2"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, DATA_FILE)
+        return added
+
+    def heal_forward_once(self):
+        """إصلاح مرة واحدة: عمال فترة اليوم المضافون قبل هذا الإصلاح
+        يظهرون في الفترات التالية الموجودة. المحذوف والمزال والمصفّى
+        لا يعود، ولا حضور يُمس."""
+        data = self._read_file()
+        sheet2 = self._sheet2(data)
+        if sheet2.get("forward_healed_2_71"):
+            return 0
+        key = period_key(self.year, self.month)
+        excluded = {r.get("name", "").strip()
+                    for r in self.removed_list() + self.settled_list()}
+        total = 0
+        for idx, emp in enumerate(self.employees):
+            name = emp.get("name", "").strip()
+            if name and name not in excluded:
+                total += self.propagate_worker_forward(name, idx, key)
+        data = self._read_file()
+        sheet2 = self._sheet2(data)
+        sheet2["forward_healed_2_71"] = True
+        tmp = DATA_FILE + ".tmp2"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, DATA_FILE)
+        if total:
+            self.log("إصلاح ظهور العمال في الشهور التالية: %d خانة" % total)
+        return total
 
     def log_list(self):
         if os.path.exists(LOG_FILE):
@@ -735,6 +810,7 @@ class Data:
         removed.pop(pos)
         self._save_removed(removed)
         self.save()
+        self.propagate_worker_forward(emp["name"], idx)
         self.log("إرجاع إلى الكشف رقم %d — %s"
                  % (emp_number(idx), emp["name"]))
         return emp_number(idx)
@@ -746,6 +822,7 @@ class Data:
         emp["off"] = ""
         emp["days"] = {str(d): "" for d in period_days(self.year, self.month)}
         self.save()
+        self.propagate_worker_forward(emp["name"], idx)
         self.log("إضافة عامل على رقم %d — %s" % (emp_number(idx), emp["name"]))
         return emp
 
@@ -2182,6 +2259,7 @@ class Bot:
                     "name": name, "off": "", "section": "", "days": {},
                     "times": {}, "punches": {}, "marked_by": {}}
                 self.data.save()
+                self.data.propagate_worker_forward(name, idx)
                 self.data.set_shifts(idx, 2 if text == "شفتان" else 1)
                 supervisor = self.settings.get("names", {}).get(
                     str(chat_id), "مشرف")
