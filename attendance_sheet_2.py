@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.67"
+EDITION2_VERSION = "2.68"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
                      "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
@@ -2616,42 +2616,62 @@ class Bot:
             self.handle(chat_id, data.split(":", 1)[1])
 
     def summary_text(self):
-        day = datetime.date.today().day
+        today = datetime.date.today()
+        day = today.day
         days = period_days(self.data.year, self.data.month)
         if day not in days:
             return "اليوم خارج فترة الكشف المفتوحة (%d/%d)." % (
                 self.data.month, self.data.year)
-        counts, missing = {}, []
-        for emp in self.data.employees:
-            if not emp.get("name", "").strip():
-                continue
-            status = emp.get("days", {}).get(str(day), "")
-            if status:
-                counts[status] = counts.get(status, 0) + 1
-            else:
-                missing.append(emp["name"])
-        lines = ["ملخص اليوم %d (%d/%d) — الأجانب:"
-                 % (day, self.data.month, self.data.year)]
-        lines += ["%s: %d" % (s, counts[s]) for s in STATUSES if s in counts]
-        lines.append("لم يُحضَّروا بعد: %d" % len(missing))
-        no_exit = []
+        counts = {"حاضر": 0, "نصف دوام": 0, "غائب": 0}
+        missing, late_list, no_exit = [], [], []
         for i, emp in enumerate(self.data.employees):
             if not emp.get("name", "").strip():
                 continue
+            status = emp.get("days", {}).get(str(day), "")
+            if status in counts:
+                counts[status] += 1
+            elif not status:
+                missing.append((i, emp))
             punches = emp.get("punches", {}).get(str(day), {})
+            late_min = (punches.get("late1_min", 0) or 0) + \
+                (punches.get("late2_min", 0) or 0)
+            if late_min or status == "تأخير":
+                late_list.append((i, emp, late_min))
             shifts = int(emp.get("shifts", 1) or 1)
             if punches.get("in1") and not punches.get("out1"):
-                no_exit.append("%d %s بلا خروج" % (emp_number(i),
-                                                    emp["name"]))
+                no_exit.append((i, emp, punches["in1"]))
             elif shifts == 2 and punches.get("in2") and not punches.get(
                     "out2"):
-                no_exit.append("%d %s بلا خروج الشفت الثاني"
-                               % (emp_number(i), emp["name"]))
+                no_exit.append((i, emp, punches["in2"]))
+        weekdays = ["الاثنين", "الثلاثاء", "الأربعاء", "الخميس",
+                    "الجمعة", "السبت", "الأحد"]
+        lines = ["ملخص اليوم — %s %d/%d" % (
+                     weekdays[today.weekday()], day, today.month),
+                 "حاضر كامل %d • نصف دوام %d" % (
+                     counts["حاضر"], counts["نصف دوام"]),
+                 "غائب %d • لم يُحضّر %d" % (
+                     counts["غائب"], len(missing))]
+        if late_list:
+            lines.append("متأخرون %d، مجموع التأخير %d دقيقة" % (
+                len(late_list), sum(m for _, _, m in late_list)))
+        else:
+            lines.append("لا متأخرين اليوم")
+        if late_list or missing or no_exit:
+            lines.append("━━━━━━━━━━━━")
+        if late_list:
+            lines.append("المتأخرون:")
+            lines += ["%d %s — تأخير %d دقيقة" % (
+                emp_number(i), emp["name"], m) for i, emp, m in late_list]
+        if missing:
+            lines.append("لم يُحضّروا:")
+            lines += ["%d %s — %s" % (
+                emp_number(i), emp["name"], self.data.shift_label(i))
+                for i, emp in missing]
         if no_exit:
-            lines.append("حاضرون بلا خروج: %d" % len(no_exit))
-            lines += ["- " + n for n in no_exit[:20]]
-        lines += ["- " + n for n in missing[:20]]
-        return "\n".join(lines)
+            lines.append("لم يخرجوا بعد:")
+            lines += ["%d %s — دخل %s" % (
+                emp_number(i), emp["name"], t) for i, emp, t in no_exit]
+        return chr(10).join(lines)
 
 
 # ---------------------------------------------------------------------------
