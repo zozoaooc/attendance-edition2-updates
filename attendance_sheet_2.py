@@ -44,13 +44,17 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "سكليف": "سكليف", "إجازة": "إجازة",
           "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.83"
+EDITION2_VERSION = "2.84"
 # ألوان مميزة لا تتكرر داخل القائمة، ولا تشبه أصفر نصف الدوام
 # ولا برتقالي التأخير حتى لا يلتبس لون المشرف بحالة العامل.
 SUPERVISOR_COLORS = ["#86EFAC", "#93C5FD", "#F9A8D4", "#C4B5FD",
                      "#5EEAD4", "#FCA5A5", "#A3E635", "#67E8F9",
                      "#F0ABFC", "#6EE7B7", "#818CF8", "#FDBA74",
                      "#38BDF8", "#BEF264", "#E879F9", "#2DD4BF"]
+
+# قفل كتابة واحد: خيوط البوت/الإشعارات/السحابة لا تكتب الملف
+# نفسه في اللحظة نفسها فلا تتصادم على ملف مؤقت واحد في ويندوز.
+_FILE_LOCK = threading.RLock()
 
 
 def _supervisor_name(source):
@@ -558,7 +562,7 @@ def _urllib_transport(method, url, headers, body):
     req = urllib.request.Request(url, method=method, headers=headers,
                                  data=body)
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=10) as resp:
             raw = resp.read().decode("utf-8")
             return resp.status, json.loads(raw) if raw else None
     except urllib.error.HTTPError as exc:
@@ -826,10 +830,12 @@ class Data:
         return {}
 
     def _save_shifts_map(self, mapping):
-        tmp = SHIFTS_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(mapping, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, SHIFTS_FILE)
+        with _FILE_LOCK:
+            tmp = SHIFTS_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(mapping, f, ensure_ascii=False,
+                          separators=(",", ":"))
+            os.replace(tmp, SHIFTS_FILE)
 
     def set_shifts(self, idx, value, by=None):
         """حفظ شفتات العامل في ملف خاص بها حتى لا تضيع بأي حفظ آخر.
@@ -1032,6 +1038,10 @@ class Data:
         self.save()
 
     def save(self):
+        with _FILE_LOCK:
+            self._save_locked()
+
+    def _save_locked(self):
         """يكتب قسم الأجانب فقط، ويعيد قراءة الملف قبل الكتابة حتى
         لا يمس أي شيء آخر من بيانات الإصدار الأول."""
         data = self._read_file()
@@ -1048,7 +1058,7 @@ class Data:
         sheet2.setdefault("current_period", key)
         tmp = DATA_FILE + ".tmp2"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+            json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
         os.replace(tmp, DATA_FILE)
         try:
             shutil.copy(DATA_FILE,
@@ -1102,7 +1112,7 @@ class Data:
         if added:
             tmp = DATA_FILE + ".tmp2"
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+                json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
             os.replace(tmp, DATA_FILE)
         return added
 
@@ -1130,7 +1140,7 @@ class Data:
         if cleared:
             tmp = DATA_FILE + ".tmp2"
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+                json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
             os.replace(tmp, DATA_FILE)
         return cleared
 
@@ -1155,7 +1165,7 @@ class Data:
         sheet2["forward_healed_2_71"] = True
         tmp = DATA_FILE + ".tmp2"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+            json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
         os.replace(tmp, DATA_FILE)
         if total:
             self.log("إصلاح ظهور العمال في الشهور التالية: %d خانة" % total)
@@ -1171,13 +1181,17 @@ class Data:
         return []
 
     def log(self, action, source="البرنامج"):
+        with _FILE_LOCK:
+            self._log_locked(action, source)
+
+    def _log_locked(self, action, source="البرنامج"):
         entries = self.log_list()
         entries.append({
             "time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "source": source, "action": action})
         tmp = LOG_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(entries, f, ensure_ascii=False, indent=2)
+            json.dump(entries, f, ensure_ascii=False, separators=(",", ":"))
         os.replace(tmp, LOG_FILE)
 
     def settled_list(self):
@@ -1535,9 +1549,13 @@ class Data:
         return leave_days
 
     def _write_data_file(self, data):
+        with _FILE_LOCK:
+            self._write_data_file_locked(data)
+
+    def _write_data_file_locked(self, data):
         tmp = DATA_FILE + ".tmp2"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+            json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
         os.replace(tmp, DATA_FILE)
         try:
             shutil.copy(DATA_FILE, os.path.join(
@@ -2519,6 +2537,12 @@ class Bot:
         self._now_override = None    # للاختبار بمحاكاة وقت وهمي فقط
         self.queue = queue.Queue()
         self.states = {}   # chat_id -> حالة المحادثة
+        # إرسال تلقرام في خيط خلفي واحد مرتب: بطء الشبكة أو
+        # انقطاعها لا يحبس واجهة Tkinter ولا معالجة رسائل البوت
+        self._out_queue = queue.Queue()
+        self._out_thread = None
+        self._out_lock = threading.Lock()
+        self._poll_error_at = 0
 
     def _now(self):
         return self._now_override or datetime.datetime.now()
@@ -2527,12 +2551,54 @@ class Bot:
         return self._today_override or self._now().date()
 
     def save_settings(self):
-        tmp = BOT_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.settings, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, BOT_FILE)
+        with _FILE_LOCK:
+            tmp = BOT_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.settings, f, ensure_ascii=False,
+                          separators=(",", ":"))
+            os.replace(tmp, BOT_FILE)
+
+    def _enqueue_api(self, method, payload, timeout=10, on_done=None):
+        """طلب تلقرام صادر في الخلفية بمهلة قصيرة، بالترتيب.
+        on_done(result أو None) يُستدعى في خيط الإرسال."""
+        with self._out_lock:
+            if self._out_thread is None or not self._out_thread.is_alive():
+                self._out_thread = threading.Thread(
+                    target=self._out_worker, daemon=True)
+                self._out_thread.start()
+        self._out_queue.put((method, payload, timeout, on_done))
+
+    def _out_worker(self):
+        while True:
+            method, payload, timeout, on_done = self._out_queue.get()
+            try:
+                result = self.api(method, payload, timeout=timeout)
+            except Exception:
+                result = None
+            if on_done:
+                try:
+                    on_done(result)
+                except Exception:
+                    pass
+            self._out_queue.task_done()
+
+    def flush_outgoing(self, timeout=10):
+        """انتظار فراغ طابور الإرسال (للاختبار فقط)."""
+        done = threading.Event()
+        self._enqueue_api("__flush__", {}, timeout=0,
+                          on_done=lambda _r: done.set())
+        return done.wait(timeout)
+
+    def answer_callback(self, callback_id, alert=""):
+        payload = {"callback_query_id": callback_id}
+        if alert:
+            payload["text"] = alert
+            payload["show_alert"] = True
+        self._enqueue_api("answerCallbackQuery", payload, timeout=5)
 
     def api(self, method, payload=None, timeout=30):
+        if method == "__flush__":
+            return {"ok": True}
         token = self.settings.get("token", "").strip()
         if not token:
             raise RuntimeError("لا يوجد توكن")
@@ -2546,8 +2612,9 @@ class Bot:
     # فكرة 14: صف ثابت أسفل كل قائمة/خطوة
     FIXED_ROW = [("✔ انتهاء", "finish"), ("🏠 القائمة الرئيسية", "home")]
 
-    def send(self, chat_id, text, buttons=None, silent=False, html=False):
-        payload = {"chat_id": chat_id, "text": text}
+    def send(self, chat_id, text, buttons=None, silent=False, html=False,
+             on_sent=None):
+        payload = {"chat_id": chat_id, "text": text, "_on_sent": on_sent}
         if html:
             payload["parse_mode"] = "HTML"
         if silent:
@@ -2568,11 +2635,13 @@ class Bot:
                 "keyboard": [[{"text": label} for label, _ in row]
                              for row in buttons],
                 "resize_keyboard": True, "is_persistent": True}
-        try:
-            result = self.api("sendMessage", payload, timeout=15)
-            return (result.get("result") or {}).get("message_id")
-        except Exception:
-            return None
+        on_sent = payload.pop("_on_sent", None)
+        self._enqueue_api(
+            "sendMessage", payload, timeout=10,
+            on_done=(lambda result: on_sent(
+                (result.get("result") or {}).get("message_id")
+                if result else None)) if on_sent else None)
+        return None  # الإرسال في الخلفية: لا حبس للواجهة أبداً
 
     def is_manager(self, chat_id):
         manager = self.settings.get("manager_id")
@@ -2587,41 +2656,48 @@ class Bot:
         return (self.is_manager(chat_id)
                 or chat_id in self.settings.get("names_permission", []))
 
-    def send_inline(self, chat_id, text, rows):
-        """رسالة بأزرار داخلها (inline) للتحضير بالأسماء فقط."""
+    def send_inline(self, chat_id, text, rows, on_sent=None):
+        """رسالة بأزرار داخلها، تُرسل في الخلفية؛ on_sent(message_id)
+        عند الوصول، فلا تحبس بطء الشبكة الواجهة ولا البوت."""
         payload = {"chat_id": chat_id, "text": text,
                    "reply_markup": {"inline_keyboard": [
                        [{"text": label, "callback_data": data}
                         for label, data in row] for row in rows]}}
-        try:
-            result = self.api("sendMessage", payload, timeout=15)
-            return (result.get("result") or {}).get("message_id")
-        except Exception:
-            return None
+        self._enqueue_api(
+            "sendMessage", payload, timeout=10,
+            on_done=lambda result: on_sent(
+                (result.get("result") or {}).get("message_id")
+                if result else None) if on_sent else None)
+        return None
 
-    def edit_inline(self, chat_id, message_id, text, rows):
+    def edit_inline(self, chat_id, message_id, text, rows,
+                    on_done=None):
+        if not message_id:
+            return False
         payload = {"chat_id": chat_id, "message_id": message_id,
                    "text": text,
                    "reply_markup": {"inline_keyboard": [
                        [{"text": label, "callback_data": data}
                         for label, data in row] for row in rows]}}
-        try:
-            self.api("editMessageText", payload, timeout=15)
-            return True
-        except Exception:
-            return False
+        self._enqueue_api(
+            "editMessageText", payload, timeout=10,
+            on_done=(lambda result: on_done(bool(result)))
+            if on_done else None)
+        return True
 
-    def delete_inline(self, chat_id, message_id):
-        """حذف رسالة الاختيار مرة واحدة؛ فشل الحذف لا يعيد التسجيل."""
+    def delete_inline(self, chat_id, message_id, on_fail=None):
+        """حذف في الخلفية مرة واحدة؛ فشل الحذف لا يعيد التسجيل،
+        وon_fail() عندها لتعديل الرسالة بدل بقائها بأزرارها."""
         if not message_id:
+            if on_fail:
+                on_fail()
             return False
-        try:
-            self.api("deleteMessage",
-                     {"chat_id": chat_id, "message_id": message_id},
-                     timeout=15)
-            return True
-        except Exception:
-            return False
+        self._enqueue_api(
+            "deleteMessage",
+            {"chat_id": chat_id, "message_id": message_id}, timeout=10,
+            on_done=(lambda result: None if result else on_fail())
+            if on_fail else None)
+        return True
 
     # ---- إشعار العامل بلا شفت لكل المشرفين ----
     def notify_no_shift(self, idx):
@@ -2653,37 +2729,36 @@ class Bot:
             self.data.save()
         except Exception:
             pass
-        sent = 0
         messages = {}
+        pending = [len(targets)]
+
+        def _sent(chat_id, message_id):
+            if message_id:
+                messages[str(chat_id)] = message_id
+                store = self.settings.get("no_shift_messages")
+                if not isinstance(store, dict):
+                    store = {}
+                store[str(number)] = {"name": name,
+                                      "messages": dict(messages)}
+                self.settings["no_shift_messages"] = store
+                try:
+                    self.save_settings()
+                except Exception:
+                    pass
+            pending[0] -= 1
+            if pending[0] <= 0 and not messages:
+                self.data.unmark_no_shift_notified(idx)
+                try:
+                    self.data.save()
+                except Exception:
+                    pass
         for chat_id in targets:
-            message_id = self.send_inline(
+            self.send_inline(
                 chat_id,
                 "⚠️ عامل بلا شفت\n%d — %s\nحدد شفته:" % (number, name),
                 [[("شفت واحد", "noshift:%d:1" % number),
-                  ("شفتان", "noshift:%d:2" % number)]])
-            if message_id:
-                sent += 1
-                messages[str(chat_id)] = message_id
-        if messages:
-            # معرّفات رسائل الإشعار محلياً في ملف البوت (لا تدخل
-            # السحابة) حتى تُحذف من عند الكل عند أول تعيين، وتبقى
-            # بعد إعادة تشغيل البرنامج
-            store = self.settings.get("no_shift_messages")
-            if not isinstance(store, dict):
-                store = {}
-            store[str(number)] = {"name": name, "messages": messages}
-            self.settings["no_shift_messages"] = store
-            try:
-                self.save_settings()
-            except Exception:
-                pass
-        if not sent:
-            self.data.unmark_no_shift_notified(idx)
-            try:
-                self.data.save()
-            except Exception:
-                pass
-            return False
+                  ("شفتان", "noshift:%d:2" % number)]],
+                on_sent=lambda mid, c=chat_id: _sent(c, mid))
         return True
 
     def notify_existing_no_shift(self):
@@ -2728,8 +2803,10 @@ class Bot:
         text = ("تم تعيين %s لهذا العامل من قبل المشرف %s"
                 % ("شفتين" if value == 2 else "شفت واحد", by))
         for chat_id, message_id in messages.items():
-            if not self.delete_inline(chat_id, message_id):
-                self.edit_inline(chat_id, message_id, text, [])
+            self.delete_inline(
+                chat_id, message_id,
+                on_fail=lambda c=chat_id, m=message_id:
+                self.edit_inline(c, m, text, []))
         return {str(c) for c in messages}
 
     def assign_shift(self, idx, value, by=None):
@@ -2906,11 +2983,13 @@ class Bot:
             message_id = messages[chat_text]
             view = views.get(chat_text) or {}
             if not remaining:
-                if not self.delete_inline(chat_text, message_id):
+                self.delete_inline(
+                    chat_text, message_id,
+                    on_fail=lambda c=chat_text, m=message_id:
                     self.edit_inline(
-                        chat_text, message_id,
+                        c, m,
                         "انتهى إشعار لم يحضروا: عولج الجميع أو دخلوا ✓",
-                        [])
+                        []))
                 messages.pop(chat_text, None)
                 views.pop(chat_text, None)
                 changed = True
@@ -2929,9 +3008,15 @@ class Bot:
             signature = text + "|" + str(rows)
             if view.get("signature") == signature:
                 continue
-            view["signature"] = signature
             views[chat_text] = view
-            self.edit_inline(chat_text, message_id, text, rows)
+
+            def _edited(ok, v=view, sig=signature):
+                if ok:
+                    v["signature"] = sig
+                else:
+                    v.pop("signature", None)
+            self.edit_inline(chat_text, message_id, text, rows,
+                             on_done=_edited)
             changed = True
         if not messages:
             store.pop(key, None)
@@ -2986,13 +3071,19 @@ class Bot:
                 sent += 1
                 continue
             text, rows, page = self._absent_list_view(key, date, 0)
-            message_id = self.send_inline(chat_id, text, rows)
-            if message_id:
-                sent += 1
-                local["messages"][str(chat_id)] = message_id
-                local["views"][str(chat_id)] = {
-                    "mode": "list", "page": page,
-                    "signature": text + "|" + str(rows)}
+            sent += 1
+
+            def _sent(message_id, c=chat_id, t=text, r=rows, pg=page):
+                if message_id:
+                    local["messages"][str(c)] = message_id
+                    local["views"][str(c)] = {
+                        "mode": "list", "page": pg,
+                        "signature": t + "|" + str(r)}
+                    try:
+                        self.save_settings()
+                    except Exception:
+                        pass
+            self.send_inline(chat_id, text, rows, on_sent=_sent)
         try:
             self.save_settings()
         except Exception:
@@ -3092,14 +3183,7 @@ class Bot:
             name = info.get("name", "")
             if not alert and info.get("handled_by"):
                 alert = self._absent_handled_text(info, number, name)
-        try:
-            payload = {"callback_query_id": callback_id}
-            if alert:
-                payload["text"] = alert
-                payload["show_alert"] = True
-            self.api("answerCallbackQuery", payload, timeout=10)
-        except Exception:
-            pass
+        self.answer_callback(callback_id, alert)
         if not supervisor_ok or date != today or not slot:
             if date != today or not slot:
                 self.edit_inline(chat_id, message_id,
@@ -3132,9 +3216,11 @@ class Bot:
             return True
         if action == "leave":
             # تركها الآن: يغلق عند هذا المشرف فقط ويبقى عند الباقين
-            if not self.delete_inline(chat_id, message_id):
-                self.edit_inline(chat_id, message_id,
-                                 "أُغلق إشعار لم يحضروا عندك.", [])
+            self.delete_inline(
+                chat_id, message_id,
+                on_fail=lambda: self.edit_inline(
+                    chat_id, message_id,
+                    "أُغلق إشعار لم يحضروا عندك.", []))
             local["messages"].pop(str(chat_id), None)
             views.pop(str(chat_id), None)
             if not local["messages"]:
@@ -3494,15 +3580,17 @@ class Bot:
                  "candidates": candidates, "selected": [], "page": 0,
                  "all_candidates": candidates, "shift_filter": None}
         self.states[chat_id] = state
+        def _sent(message_id):
+            if self.states.get(chat_id) is state:
+                state["message_id"] = message_id
         if kind == "in":
             state["candidates"] = []
-            message_id = self.send_inline(
-                chat_id, self.names_shift_text(state),
-                self.names_shift_keyboard(state))
+            self.send_inline(chat_id, self.names_shift_text(state),
+                             self.names_shift_keyboard(state),
+                             on_sent=_sent)
         else:
-            message_id = self.send_inline(chat_id, self.names_text(state),
-                                          self.names_keyboard(state))
-        state["message_id"] = message_id
+            self.send_inline(chat_id, self.names_text(state),
+                             self.names_keyboard(state), on_sent=_sent)
 
     def ask_names_shift(self, chat_id, state, message_id):
         """سؤال شفت كل مختار لم يُحدد شفته قبل تسجيل الدخول."""
@@ -3648,16 +3736,11 @@ class Bot:
     def _push_one_silent(self, chat_id):
         # لوحة جديدة صامتاً ثم حذف الرسالة فوراً: تبقى الأزرار
         # دون أي رسالة تحديث ظاهرة في محادثة المشرف
-        message_id = self.send(chat_id, "حُدّثت الأزرار",
-                               buttons=self.main_buttons(chat_id),
-                               silent=True)
-        if message_id:
-            try:
-                self.api("deleteMessage",
-                         {"chat_id": chat_id, "message_id": message_id},
-                         timeout=15)
-            except Exception:
-                pass  # فشل الحذف لا يعني إعادة الإرسال
+        self.send(
+            chat_id, "حُدّثت الأزرار",
+            buttons=self.main_buttons(chat_id), silent=True,
+            on_sent=lambda mid: self.delete_inline(chat_id, mid)
+            if mid else None)  # فشل الحذف لا يعني إعادة الإرسال
 
     def admin_supervisors(self, chat_id, note=""):
         supervisors = list(self.settings.get("supervisors", []))
@@ -4188,7 +4271,17 @@ class Bot:
                             self._now().strftime("%H:%M"))
                         self.queue.put((chat, text, name, time_text))
                 self.save_settings()
-            except Exception:
+            except Exception as exc:
+                # 409 = بوت آخر (التابلت) يستطلع بالتوكن نفسه
+                now_ts = time.time()
+                if now_ts - self._poll_error_at > 300:
+                    self._poll_error_at = now_ts
+                    try:
+                        self.data.log(
+                            "تعذر استطلاع تلقرام: %r" % (exc,),
+                            source="البوت")
+                    except Exception:
+                        pass
                 threading.Event().wait(3)
 
     # ---- منطق المحادثة (يُستدعى من الخيط الرئيسي فقط) ----
@@ -5562,7 +5655,7 @@ class Bot:
         if not time_text:
             time_text = self._now().strftime("%H:%M")
         try:
-            info = self.api("getFile", {"file_id": file_id}, timeout=20)
+            info = self.api("getFile", {"file_id": file_id}, timeout=10)
             file_path = info["result"]["file_path"]
             token = self.settings.get("token", "").strip()
             url = ("https://api.telegram.org/file/bot%s/%s"
@@ -5571,7 +5664,7 @@ class Bot:
             last_error = None
             for _attempt in range(4):
                 try:
-                    with urllib.request.urlopen(url, timeout=30) as resp:
+                    with urllib.request.urlopen(url, timeout=10) as resp:
                         data = resp.read()
                     break
                 except Exception as exc:  # انقطاع اتصال مؤقت
@@ -5682,14 +5775,7 @@ class Bot:
                             by)) if by else (
                     "تم تعيين %s لهذا العامل من قبل مشرف آخر"
                     % ("شفتين" if current == 2 else "شفت واحد"))
-            try:
-                payload = {"callback_query_id": callback_id}
-                if alert:
-                    payload["text"] = alert
-                    payload["show_alert"] = True
-                self.api("answerCallbackQuery", payload, timeout=10)
-            except Exception:
-                pass
+            self.answer_callback(callback_id, alert)
             if chat_id not in self.settings.get("supervisors", []) \
                     and not self.is_manager(chat_id):
                 return
@@ -5732,14 +5818,7 @@ class Bot:
                 alert = "التحضير بالأسماء بصلاحية المدير فقط."
             if data == "names:cancel":
                 alert = ""  # إغلاق الرسالة لا يحتاج صلاحية
-            try:
-                payload = {"callback_query_id": callback_id}
-                if alert:
-                    payload["text"] = alert
-                    payload["show_alert"] = True
-                self.api("answerCallbackQuery", payload, timeout=10)
-            except Exception:
-                pass
+            self.answer_callback(callback_id, alert)
             state = self.states.get(chat_id)
             if message_id is None and state:
                 message_id = state.get("message_id")
@@ -5815,11 +5894,7 @@ class Bot:
                     self.finish_names(chat_id, state, message_id,
                                       time_text)
             return
-        try:
-            self.api("answerCallbackQuery",
-                     {"callback_query_id": callback_id}, timeout=10)
-        except Exception:
-            pass
+        self.answer_callback(callback_id)
         if chat_id not in self.settings.setdefault("supervisors", []):
             self.send(chat_id, "هذا بوت كشف الأجانب للمشرفين فقط.\n"
                                "أرسل كود المشرفين للربط.")
@@ -6016,7 +6091,7 @@ class App(tk.Tk):
         self.title("كشف تحضير — الإصدار الثاني — الأجانب (المبسط) — نسخة %s" % EDITION2_VERSION)
         self.geometry("1250x720")
         self.data = Data()
-        self.bot = Bot(self.data, self.refresh_grid)
+        self.bot = Bot(self.data, self._bot_changed)
         self.mode = tk.StringVar(value="حاضر")
         self.official = True  # الكشف الرسمي صغير، والتفاصيل خلفه بزر
         self.ROW_H, self.DAY_W = 28, 36
@@ -6049,10 +6124,20 @@ class App(tk.Tk):
     # الجديدة، يتحقق منها، يستبدل ملف البرنامج وحده (لا يمس البيانات
     # ولا إعدادات البوت ولا الشفتات) ثم يعيد التشغيل ----
     def _check_update(self):
-        threading.Thread(target=self._update_worker, daemon=True).start()
+        # لا تراكم خيوط: فحص واحد جارٍ يكفي ولو بطؤت الشبكة
+        if not getattr(self, "_update_busy", False):
+            self._update_busy = True
+            threading.Thread(target=self._update_worker,
+                             daemon=True).start()
         self.after(2000, self._check_update)
 
     def _update_worker(self):
+        try:
+            self._update_worker_inner()
+        finally:
+            self._update_busy = False
+
+    def _update_worker_inner(self):
         # حل جذري: نسأل كل المصادر ونأخذ أعلى نسخة، فلا يخدعنا
         # تخزين مؤقت قديم عند مصدر واحد
         def parts(v):
@@ -6065,7 +6150,7 @@ class App(tk.Tk):
                 headers={"User-Agent": "attendance-edition2",
                          "Cache-Control": "no-cache",
                          "Pragma": "no-cache"})
-            with urllib.request.urlopen(request, timeout=8) as resp:
+            with urllib.request.urlopen(request, timeout=5) as resp:
                 return resp.read()
 
         best = None
@@ -6087,7 +6172,7 @@ class App(tk.Tk):
                     "attendance-edition2-updates/contents/version.txt",
                     headers={"User-Agent": "attendance-edition2",
                              "Accept": "application/vnd.github.raw"})
-                with urllib.request.urlopen(request, timeout=8) as resp:
+                with urllib.request.urlopen(request, timeout=5) as resp:
                     results.append((resp.read().decode(
                         "utf-8").strip(), UPDATE_SOURCES[0]))
             except Exception as exc:
@@ -8414,7 +8499,7 @@ class App(tk.Tk):
                     daemon=True).start()
             if self.bot.settings["token"]:
                 try:
-                    me = self.bot.api("getMe", timeout=15)
+                    me = self.bot.api("getMe", timeout=5)
                     username = me.get("result", {}).get("username", "")
                 except Exception as exc:
                     messagebox.showerror(
@@ -8438,22 +8523,55 @@ class App(tk.Tk):
                   command=save_and_start).pack(pady=8)
         tk.Button(win, text="فصل كل المشرفين", command=unlink_all).pack()
 
+    def _bot_changed(self):
+        # تجميع تحديثات الشبكة: إعادة رسم واحدة لا لكل رسالة
+        if getattr(self, "_refresh_pending", False):
+            return
+        self._refresh_pending = True
+
+        def _do():
+            self._refresh_pending = False
+            self.refresh_grid()
+        self.after_idle(_do)
+
     def _drain_bot_queue(self):
+        # خطأ في رسالة لا يوقف تصريف الطابور أبداً، وعدد محدود
+        # في كل دورة حتى تتنفس الواجهة بين الرسائل
         try:
-            while True:
-                item = self.bot.queue.get_nowait()
-                if item and item[0] == "photo":
-                    self.bot.handle_photo(item[1], item[2], item[3])
-                elif item and item[0] == "cb":
-                    self.bot.handle_callback(item[1], item[2], item[3],
-                                         item[4] if len(item) > 4 else None,
-                                         item[5] if len(item) > 5 else "")
-                else:
-                    chat_id, text, name = item[:3]
-                    self.bot.handle(chat_id, text, name,
-                                    time_text=item[3] if len(item) > 3
-                                    else "")
-        except queue.Empty:
+            for _ in range(20):
+                try:
+                    item = self.bot.queue.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    if item and item[0] == "photo":
+                        # تنزيل الصورة وقراءتها في الخلفية: لا حبس
+                        threading.Thread(
+                            target=self.bot.handle_photo,
+                            args=(item[1], item[2], item[3]),
+                            daemon=True).start()
+                    elif item and item[0] == "cb":
+                        self.bot.handle_callback(
+                            item[1], item[2], item[3],
+                            item[4] if len(item) > 4 else None,
+                            item[5] if len(item) > 5 else "")
+                    else:
+                        chat_id, text, name = item[:3]
+                        self.bot.handle(
+                            chat_id, text, name,
+                            time_text=item[3] if len(item) > 3 else "")
+                except Exception:
+                    try:
+                        import traceback
+                        with open(os.path.join(
+                                script_dir(), "kashf2_error.log"), "a",
+                                encoding="utf-8") as f:
+                            f.write("\n--- %s ---\n"
+                                    % datetime.datetime.now().isoformat())
+                            traceback.print_exc(file=f)
+                    except Exception:
+                        pass
+        except Exception:
             pass
         pdf_queue = getattr(self, "_pdf_queue", None)
         if pdf_queue is not None:
@@ -8467,6 +8585,8 @@ class App(tk.Tk):
                         messagebox.showerror(
                             "PDF", "لم يُجهز ملف PDF.\n%s" % payload)
             except queue.Empty:
+                pass
+            except Exception:
                 pass
         self.after(300, self._drain_bot_queue)
 
