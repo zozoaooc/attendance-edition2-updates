@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.73"
+EDITION2_VERSION = "2.74"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
                      "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
@@ -1329,6 +1329,18 @@ class Bot:
         except Exception:
             return False
 
+    def delete_inline(self, chat_id, message_id):
+        """حذف رسالة الاختيار مرة واحدة؛ فشل الحذف لا يعيد التسجيل."""
+        if not message_id:
+            return False
+        try:
+            self.api("deleteMessage",
+                     {"chat_id": chat_id, "message_id": message_id},
+                     timeout=15)
+            return True
+        except Exception:
+            return False
+
     # ---- التحضير بالأسماء (أزرار داخل الرسالة، بصلاحية المدير) ----
     NAMES_TITLES = {"in": "تحضير بالأسماء", "out": "خروج بالأسماء",
                     "absent": "غياب بالأسماء"}
@@ -1550,7 +1562,9 @@ class Bot:
         if skipped:
             lines.append("لم يُسجل:")
             lines += skipped
-        self.edit_inline(chat_id, message_id, "\n".join(lines), [])
+        self.send(chat_id, "\n".join(lines),
+                  buttons=self.main_buttons(chat_id))
+        self.delete_inline(chat_id, message_id)
         if early:
             # سبب الخروج المبكر يُسأل جماعياً بالتتابع كما في الخروج الجماعي
             self.states[chat_id] = {"step": "exit_reason",
@@ -3021,6 +3035,8 @@ class Bot:
                 alert = "هذا بوت المشرفين فقط."
             elif not self.has_names(chat_id):
                 alert = "التحضير بالأسماء بصلاحية المدير فقط."
+            if data == "names:cancel":
+                alert = ""  # إغلاق الرسالة لا يحتاج صلاحية
             try:
                 payload = {"callback_query_id": callback_id}
                 if alert:
@@ -3029,13 +3045,26 @@ class Bot:
                 self.api("answerCallbackQuery", payload, timeout=10)
             except Exception:
                 pass
+            state = self.states.get(chat_id)
+            if message_id is None and state:
+                message_id = state.get("message_id")
+            if data == "names:cancel":
+                # الإلغاء يعمل دائماً ولو ضاعت الحالة بإعادة تشغيل
+                # البرنامج أو تحديثه والرسالة مفتوحة، فلا يبقى زر ميت
+                if state and state.get("step") == "names_pick":
+                    self.states.pop(chat_id, None)
+                self.edit_inline(
+                    chat_id, message_id,
+                    "أُلغي التحضير بالأسماء، لم يُسجل شيء.", [])
+                return
             if alert:
                 return
-            state = self.states.get(chat_id)
             if not state or state.get("step") != "names_pick":
+                self.edit_inline(
+                    chat_id, message_id,
+                    "انتهت هذه الرسالة، لم يُسجل شيء. "
+                    "افتح الأسماء من جديد.", [])
                 return
-            if message_id is None:
-                message_id = state.get("message_id")
             if data.startswith("names:t:"):
                 number = int(data.rsplit(":", 1)[1])
                 if number in state["selected"]:
@@ -3080,10 +3109,6 @@ class Bot:
                         source="البوت — %s" % supervisor)
                     self.on_change()
                 self.ask_names_shift(chat_id, state, message_id)
-            elif data == "names:cancel":
-                self.states.pop(chat_id, None)
-                self.edit_inline(chat_id, message_id,
-                                 "أُلغي التحضير بالأسماء، لم يُسجل شيء.", [])
             elif data == "names:done":
                 unset = [c for c in state.get("all_candidates", [])
                          if c[3] == 0 and c[1] in state["selected"]]
