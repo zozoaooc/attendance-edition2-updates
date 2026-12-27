@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.68"
+EDITION2_VERSION = "2.69"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
                      "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
@@ -1157,8 +1157,10 @@ class Bot:
     # فكرة 14: صف ثابت أسفل كل قائمة/خطوة
     FIXED_ROW = [("✔ انتهاء", "finish"), ("🏠 القائمة الرئيسية", "home")]
 
-    def send(self, chat_id, text, buttons=None, silent=False):
+    def send(self, chat_id, text, buttons=None, silent=False, html=False):
         payload = {"chat_id": chat_id, "text": text}
+        if html:
+            payload["parse_mode"] = "HTML"
         if silent:
             payload["disable_notification"] = True
         if buttons is None and chat_id in self.states:
@@ -2189,34 +2191,13 @@ class Bot:
             return
         if text == "لم يحضروا":
             self.states.pop(chat_id, None)
-            day = datetime.date.today().day
-            lines = ["⏳ لم يُحضّروا اليوم %d:" % day]
-            for i, emp in enumerate(self.data.employees):
-                if (emp.get("name", "").strip()
-                        and not emp.get("days", {}).get(str(day))):
-                    lines.append("%d — %s" % (emp_number(i), emp["name"]))
-            if len(lines) == 1:
-                lines.append("الكل محضّر ✓")
-            self.send(chat_id, "\n".join(lines),
-                      buttons=self.main_buttons(chat_id))
+            self.send(chat_id, self.missing_text(),
+                      buttons=self.main_buttons(chat_id), html=True)
             return
         if text == "من لم يخرج":
             self.states.pop(chat_id, None)
-            day = datetime.date.today().day
-            lines = ["🚪 دخل ولم يخرج اليوم %d:" % day]
-            for i, emp in enumerate(self.data.employees):
-                if not emp.get("name", "").strip():
-                    continue
-                punches = emp.get("punches", {}).get(str(day), {})
-                shifts = int(emp.get("shifts", 1) or 1)
-                if ((punches.get("in1") and not punches.get("out1"))
-                        or (shifts == 2 and punches.get("in2")
-                            and not punches.get("out2"))):
-                    lines.append("%d — %s" % (emp_number(i), emp["name"]))
-            if len(lines) == 1:
-                lines.append("لا أحد، الكل خرج ✓")
-            self.send(chat_id, "\n".join(lines),
-                      buttons=self.main_buttons(chat_id))
+            self.send(chat_id, self.no_exit_text(),
+                      buttons=self.main_buttons(chat_id), html=True)
             return
         if text in ("دخول جماعي", "غياب جماعي"):
             kind = "in" if text == "دخول جماعي" else "absent"
@@ -2614,6 +2595,109 @@ class Bot:
             self.handle(chat_id, "اليوم", time_text=time_text)
         elif data.startswith("day:"):
             self.handle(chat_id, data.split(":", 1)[1])
+
+    @staticmethod
+    def _esc(text):
+        return (str(text).replace("&", "&amp;").replace("<", "&lt;")
+                .replace(">", "&gt;"))
+
+    @staticmethod
+    def _time_ar(time_text):
+        """09:04 تصبح 9:04 صباحاً، و16:02 تصبح 4:02 عصراً."""
+        try:
+            hour = int(str(time_text)[:2]); minute = str(time_text)[3:5]
+        except (ValueError, IndexError):
+            return str(time_text)
+        if hour < 12:
+            suffix = "صباحاً"
+        elif hour == 12:
+            suffix = "ظهراً"
+        elif hour < 18:
+            suffix = "عصراً"
+        else:
+            suffix = "مساءً"
+        return "%d:%s %s" % (hour % 12 or 12, minute, suffix)
+
+    def _today_label(self):
+        today = datetime.date.today()
+        weekdays = ["الاثنين", "الثلاثاء", "الأربعاء", "الخميس",
+                    "الجمعة", "السبت", "الأحد"]
+        return "%s %d/%d" % (weekdays[today.weekday()], today.day,
+                             today.month)
+
+    def missing_text(self):
+        """الشكل د: اقتباس لكل قسم، لم يدخلوا بعد / دخلوا ولم يكتمل."""
+        day = datetime.date.today().day
+        not_in, incomplete, total = [], [], 0
+        for i, emp in enumerate(self.data.employees):
+            if not emp.get("name", "").strip():
+                continue
+            total += 1
+            status = emp.get("days", {}).get(str(day), "")
+            punches = emp.get("punches", {}).get(str(day), {})
+            entered = punches.get("in2") or punches.get("in1")
+            if status == "حاضر":
+                continue
+            if entered or status == "نصف دوام":
+                line = "%d %s — %s" % (emp_number(i),
+                                        self._esc(emp["name"]),
+                                        self.data.shift_label(i))
+                if entered:
+                    line += "، دخل %s" % self._time_ar(entered)
+                incomplete.append(line)
+            elif not status:
+                not_in.append("%d %s — %s" % (
+                    emp_number(i), self._esc(emp["name"]),
+                    self.data.shift_label(i)))
+        lines = ["<b>لم يُحضّروا اليوم</b> — %s" % self._today_label()]
+        if not not_in and not incomplete:
+            lines.append("حُضّر جميع العمال اليوم")
+            return "\n".join(lines)
+        lines.append("المتبقي %d من %d" % (len(not_in) + len(incomplete),
+                                            total))
+        if not_in:
+            lines.append("<blockquote><b>لم يدخلوا بعد</b>\n%s</blockquote>"
+                         % "\n".join(not_in))
+        if incomplete:
+            lines.append(
+                "<blockquote><b>دخلوا ولم يكتمل حضورهم</b>\n%s</blockquote>"
+                % "\n".join(incomplete))
+        return "\n".join(lines)
+
+    def no_exit_text(self):
+        """الشكل 3: مجموعتان بموعد الخروج المتوقع."""
+        today = datetime.date.today()
+        day = today.day
+        friday = today.weekday() == 4
+        noon, night = [], []
+        for i, emp in enumerate(self.data.employees):
+            if not emp.get("name", "").strip():
+                continue
+            punches = emp.get("punches", {}).get(str(day), {})
+            shifts = int(emp.get("shifts", 1) or 1)
+            if punches.get("in2") and not punches.get("out2"):
+                entered, late, exits_noon = (punches["in2"],
+                                             punches.get("late2"), False)
+            elif punches.get("in1") and not punches.get("out1"):
+                entered, late = punches["in1"], punches.get("late1")
+                exits_noon = shifts == 2 and not friday
+            else:
+                continue
+            line = "%d %s — دخل %s%s" % (
+                emp_number(i), self._esc(emp["name"]),
+                self._time_ar(entered), " متأخراً" if late else "")
+            (noon if exits_noon else night).append(line)
+        lines = ["<b>من لم يخرج</b> — %s" % self._today_label()]
+        if not noon and not night:
+            lines.append("لا عمال داخلين الآن")
+            return "\n".join(lines)
+        if noon:
+            lines.append("<blockquote><b>يخرجون 12 ظهراً</b>\n%s</blockquote>"
+                         % "\n".join(noon))
+        if night:
+            lines.append("<blockquote><b>يخرجون 12 ليلاً</b>\n%s</blockquote>"
+                         % "\n".join(night))
+        return "\n".join(lines)
 
     def summary_text(self):
         today = datetime.date.today()
