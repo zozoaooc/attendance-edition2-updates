@@ -17,6 +17,8 @@
 حتى لا يكتب أحدهما فوق تعديل الآخر.
 """
 import calendar
+import copy
+import hashlib
 import datetime
 import json
 import os
@@ -45,7 +47,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "سكليف": "سكليف", "إجازة": "إجازة",
           "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.88"
+EDITION2_VERSION = "2.89"
 # ألوان مميزة لا تتكرر داخل القائمة، ولا تشبه أصفر نصف الدوام
 # ولا برتقالي التأخير حتى لا يلتبس لون المشرف بحالة العامل.
 SUPERVISOR_COLORS = ["#86EFAC", "#93C5FD", "#F9A8D4", "#C4B5FD",
@@ -56,6 +58,78 @@ SUPERVISOR_COLORS = ["#86EFAC", "#93C5FD", "#F9A8D4", "#C4B5FD",
 # قفل كتابة واحد: خيوط البوت/الإشعارات/السحابة لا تكتب الملف
 # نفسه في اللحظة نفسها فلا تتصادم على ملف مؤقت واحد في ويندوز.
 _FILE_LOCK = threading.RLock()
+
+
+class SaveError(Exception):
+    """فشل حفظ مؤكد: لا يُقال «تم» أبداً بعدها."""
+
+
+def _atomic_write_json(path, data, indent=None):
+    """كتابة ذرية بملف مؤقت فريد + flush + fsync قبل الاستبدال،
+    وقراءة تحقق من القرص بعدها. كاتب ثانٍ بملف مؤقت آخر لا
+    يتصادم معنا على اسم واحد في ويندوز."""
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".",
+                               suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False,
+                      separators=None if indent else (",", ":"),
+                      indent=indent)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        tmp = None
+        try:  # fsync للمجلد حتى يثبت الاستبدال نفسه عند انقطاع كهرباء
+            dfd = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except Exception:
+            pass
+        with open(path, encoding="utf-8") as f:
+            back = json.load(f)
+        if back != data:
+            raise SaveError("قراءة التحقق بعد الحفظ لا تطابق المكتوب: %s"
+                            % os.path.basename(path))
+        return back
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except Exception:
+                pass
+
+
+def _merge3(base, ours, theirs):
+    """دمج ثلاثي: تغييرنا على نسخة طازجة كتبها كاتب ثانٍ، فلا
+    تُدهس فترة كاملة. ما لم نغيّره يبقى كما كتبه الثاني، وما
+    غيّره وحده يبقى، وما غيّرناه وحده يُطبق، والتعارض على نفس
+    الخانة لآخر كاتب (نحن) مع بقاء بقية تغييراته."""
+    if ours == base:
+        return theirs
+    if theirs == base or ours == theirs:
+        return ours
+    if isinstance(base, dict) and isinstance(ours, dict) \
+            and isinstance(theirs, dict):
+        out = {}
+        for key in set(base) | set(ours) | set(theirs):
+            if key not in ours:
+                if key in theirs and theirs[key] != base.get(key):
+                    out[key] = theirs[key]
+                continue
+            if key not in theirs:
+                if ours[key] != base.get(key):
+                    out[key] = ours[key]
+                continue
+            out[key] = _merge3(base.get(key), ours[key], theirs[key])
+        return out
+    if isinstance(base, list) and isinstance(ours, list) \
+            and isinstance(theirs, list) and len(base) == len(ours) \
+            and len(theirs) == len(ours):
+        return [_merge3(b, o, t) for b, o, t in zip(base, ours, theirs)]
+    return ours
 
 
 def _supervisor_name(source):
@@ -679,11 +753,9 @@ class PendingQueue:
         self.path = path
 
     def save(self, data, expected_version, updated_by=""):
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"data": data, "expected_version": expected_version,
-                       "updated_by": updated_by}, f, ensure_ascii=False)
-        os.replace(tmp, self.path)
+        _atomic_write_json(self.path, {
+            "data": data, "expected_version": expected_version,
+            "updated_by": updated_by})
 
     def load(self):
         if not os.path.exists(self.path):
@@ -772,16 +844,78 @@ def cloud_apply(payload, base_dir=None):
     base_dir = base_dir or script_dir()
     backup = cloud_backup_local(base_dir)
     def write(name, value):
-        tmp = os.path.join(base_dir, name + ".cloudtmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(value, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, os.path.join(base_dir, name))
+        _atomic_write_json(os.path.join(base_dir, name), value, indent=2)
     write("kashf_data.json", payload["kashf_data"])
     for name, value in (payload.get("files") or {}).items():
         if name in CLOUD_SYNC_FILES:  # قائمة بيضاء صارمة
             write(name, value)
     return backup
 
+
+
+class _BatchContext:
+    def __init__(self, data):
+        self.data = data
+
+    def __enter__(self):
+        self.data.begin_batch()
+        return self.data
+
+    def __exit__(self, exc_type, exc, tb):
+        # حتى عند خطأ داخل الدفعة: يُحفظ ما تم أو يرتفع الخطأ،
+        # ولا يبقى Batch عالقاً يجعل الحفظ المفرد صامتاً
+        self.data.end_batch()
+        return False
+
+
+class _PeriodContext:
+    def __init__(self, data, date):
+        self.data = data
+        self.date = date
+
+    def __enter__(self):
+        data = self.data
+        target = Data._period_of_date(self.date)
+        data._period_ctx.append(
+            (data.year, data.month, data.employees,
+             data._baseline_employees, data._baseline_key))
+        if target != (data.year, data.month):
+            data.refresh_if_changed()
+            fresh, fp = data._read_fresh()
+            data._file_cache = fresh
+            data._file_stamp = data._stamp(DATA_FILE)
+            data._loaded_fingerprint = fp
+            sheet2 = data._sheet2(fresh)
+            data._ensure_period_in(sheet2, target[0], target[1])
+            data.year, data.month = target
+            data.employees = sheet2["periods"][
+                period_key(target[0], target[1])]["employees"]
+            data.apply_shifts()
+            data._set_baseline()
+        else:
+            data.refresh_if_changed()
+        return data
+
+    def __exit__(self, exc_type, exc, tb):
+        data = self.data
+        year, month, employees, baseline, key = data._period_ctx.pop()
+        if (year, month) != (data.year, data.month):
+            data.year, data.month = year, month
+            # المعروضة تُقرأ طازجة إن تغيرت أثناء السياق
+            stamp = data._stamp(DATA_FILE)
+            if stamp != data._file_stamp or \
+                    employees != baseline:
+                data.employees = employees
+                data._baseline_employees = baseline
+                data._baseline_key = key
+                if employees == baseline:
+                    data._file_stamp = None
+                    data.refresh_if_changed()
+            else:
+                data.employees = employees
+                data._baseline_employees = baseline
+                data._baseline_key = key
+        return False
 
 
 class Data:
@@ -803,6 +937,13 @@ class Data:
         self._batch_dirty = False
         self._batch_log_dirty = False
         self._last_backup = 0
+        # بصمة ما حُمّل ونسخته الأساسية لدمج كاتب ثانٍ بدل دهسه
+        self._loaded_fingerprint = None
+        self._baseline_employees = None
+        self._baseline_key = None
+        self._log_baseline = None
+        self._shifts_baseline = None
+        self._period_ctx = []
         self.load()
 
     @staticmethod
@@ -813,16 +954,66 @@ class Data:
         except Exception:
             return None
 
+    @staticmethod
+    def _fingerprint(path):
+        try:
+            with open(path, "rb") as f:
+                return hashlib.sha256(f.read()).hexdigest()
+        except Exception:
+            return None
+
+    def _read_fresh(self, path=DATA_FILE):
+        """قراءة من القرص متجاوزة الكاش تماماً (للتحقق والدمج)."""
+        if not os.path.exists(path):
+            return {}, None
+        with open(path, "rb") as f:
+            raw = f.read()
+        return json.loads(raw.decode("utf-8")), \
+            hashlib.sha256(raw).hexdigest()
+
     def _read_file(self):
         stamp = self._stamp(DATA_FILE)
         if stamp is None:
             return {}
         if self._file_cache is not None and stamp == self._file_stamp:
             return self._file_cache
-        with open(DATA_FILE, encoding="utf-8") as f:
-            data = json.load(f)
+        data, fp = self._read_fresh()
         self._file_cache, self._file_stamp = data, stamp
+        if self._loaded_fingerprint is None:
+            self._loaded_fingerprint = fp
         return data
+
+    def _set_baseline(self):
+        self._baseline_employees = copy.deepcopy(self.employees)
+        self._baseline_key = period_key(self.year, self.month)
+
+    def refresh_if_changed(self):
+        """كاتب ثانٍ غيّر الملف ولا تعديل محلي غير محفوظ: اعتمد
+        نسخته للفترة المعروضة حتى لا تعمل اللوحة على نسخة قديمة."""
+        if self._batch_depth or self._batch_dirty:
+            return False
+        stamp = self._stamp(DATA_FILE)
+        if stamp is None or stamp == self._file_stamp:
+            return False
+        if self._baseline_employees is not None and \
+                self.employees != self._baseline_employees:
+            return False  # عندنا غير محفوظ: الدمج عند الحفظ يحسم
+        data, fp = self._read_fresh()
+        self._file_cache, self._file_stamp = data, stamp
+        self._loaded_fingerprint = fp
+        sheet2 = self._sheet2(data)
+        self._ensure_period(sheet2)
+        self.employees = sheet2["periods"][
+            period_key(self.year, self.month)]["employees"]
+        self.apply_shifts()
+        self._set_baseline()
+        return True
+
+    def period_context(self, date):
+        """سياق فترة تاريخ الرسالة لا الفترة المعروضة: دخول 27/12
+        يُسجل في فترة 27/12 ولو اللوحة على شهر آخر، ثم تعود
+        اللوحة لعرضها كما كانت. قابل للتداخل."""
+        return _PeriodContext(self, date)
 
     def begin_batch(self):
         """عملية جماعية: الحفظ والسجل مرة واحدة في النهاية،
@@ -830,16 +1021,34 @@ class Data:
         self._batch_depth += 1
 
     def end_batch(self):
-        self._batch_depth = max(0, self._batch_depth - 1)
-        if self._batch_depth:
-            return
-        if self._batch_log_dirty:
-            self._batch_log_dirty = False
-            self._write_log()
-        if self._batch_dirty:
-            self._batch_dirty = False
-            with _FILE_LOCK:
-                self._save_locked()
+        # البيانات أولاً ثم السجل، وأعلام الاتساخ لا تُمسح إلا
+        # بعد نجاح الكتابة وقراءة التحقق؛ الفشل يبقيها ويرفع
+        # SaveError فلا «تم» كاذب ولا حفظ مفرد صامت بعده
+        try:
+            if self._batch_depth > 1:
+                return
+            if self._batch_dirty:
+                last = None
+                for _attempt in range(3):
+                    try:
+                        with _FILE_LOCK:
+                            self._save_locked()
+                        last = None
+                        break
+                    except Exception as exc:
+                        last = exc
+                        time.sleep(0.05)
+                if last is not None:
+                    raise SaveError("لم يُحفظ ملف البيانات: %s" % last)
+                self._batch_dirty = False
+            if self._batch_log_dirty:
+                self._write_log()
+                self._batch_log_dirty = False
+        finally:
+            self._batch_depth = max(0, self._batch_depth - 1)
+
+    def batch(self):
+        return _BatchContext(self)
 
     def _sheet2(self, data):
         sheets = data.setdefault("sheets", {})
@@ -864,10 +1073,10 @@ class Data:
         mapping = self.shifts_map()
         if mapping.get("_reset_2026_12_25"):
             return
-        tmp = SHIFTS_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"_reset_2026_12_25": 1}, f)
-        os.replace(tmp, SHIFTS_FILE)
+        _atomic_write_json(SHIFTS_FILE, {"_reset_2026_12_25": 1})
+        self._shifts_cache = {"_reset_2026_12_25": 1}
+        self._shifts_stamp = self._stamp(SHIFTS_FILE)
+        self._shifts_baseline = copy.deepcopy(self._shifts_cache)
         for emp in self.employees:
             emp["shifts"] = 1
         self.log("تصفير شفتات كل العمال بأمر المدير")
@@ -885,17 +1094,33 @@ class Data:
         except Exception:
             return {}
         self._shifts_cache, self._shifts_stamp = mapping, stamp
+        if self._shifts_baseline is None:
+            self._shifts_baseline = copy.deepcopy(mapping)
         return mapping
 
     def _save_shifts_map(self, mapping):
         with _FILE_LOCK:
-            tmp = SHIFTS_FILE + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(mapping, f, ensure_ascii=False,
-                          separators=(",", ":"))
-            os.replace(tmp, SHIFTS_FILE)
-            self._shifts_cache = mapping
-            self._shifts_stamp = self._stamp(SHIFTS_FILE)
+            last = None
+            for _attempt in range(3):
+                try:
+                    fresh, _fp = self._read_fresh(SHIFTS_FILE)
+                    if not isinstance(fresh, dict):
+                        fresh = {}
+                    merged = _merge3(self._shifts_baseline or {},
+                                     mapping, fresh)
+                    _atomic_write_json(SHIFTS_FILE, merged)
+                    self._shifts_cache = merged
+                    self._shifts_stamp = self._stamp(SHIFTS_FILE)
+                    self._shifts_baseline = copy.deepcopy(merged)
+                    # من يقرأ mapping بعد الحفظ يرى المدموج
+                    if merged is not mapping:
+                        mapping.clear()
+                        mapping.update(copy.deepcopy(merged))
+                    return
+                except Exception as exc:
+                    last = exc
+                    time.sleep(0.05)
+            raise SaveError("لم يُحفظ ملف الشفتات: %s" % last)
 
     def set_shifts(self, idx, value, by=None):
         """حفظ شفتات العامل في ملف خاص بها حتى لا تضيع بأي حفظ آخر.
@@ -1049,6 +1274,7 @@ class Data:
             pass
         self.reset_shifts_once()
         self.apply_shifts()
+        self._set_baseline()
 
     def _cleanup_bogus_periods(self, sheet2):
         """تنظيف مرة واحدة: فترات وهمية قبل 2026-09 أنشأها
@@ -1135,12 +1361,21 @@ class Data:
             self._apply_leaves_emp(emp, year, month)
 
     def switch(self, year, month):
+        # قبل التبديل: أي تعديل غير محفوظ في الفترة الحالية يُحفظ
+        # فيها أولاً، لا ينتقل ولا يضيع
+        if self._batch_dirty and not self._batch_depth:
+            self.save()
+        elif self._baseline_employees is not None and \
+                self.employees != self._baseline_employees and \
+                not self._batch_depth:
+            self.save()
         self.year, self.month = year, month
         data = self._read_file()
         sheet2 = self._sheet2(data)
         self._ensure_period(sheet2)
         self.employees = sheet2["periods"][period_key(year, month)]["employees"]
         self.apply_shifts()
+        self._set_baseline()
         self.save()
 
     def employees_for_date(self, date):
@@ -1165,29 +1400,55 @@ class Data:
             self._batch_dirty = True
             return
         with _FILE_LOCK:
-            self._save_locked()
+            last = None
+            for _attempt in range(3):  # إعادة محاولة تلقائية
+                try:
+                    self._save_locked()
+                    self._batch_dirty = False
+                    if self._batch_log_dirty:
+                        self._write_log()
+                        self._batch_log_dirty = False
+                    return
+                except Exception as exc:
+                    last = exc
+                    time.sleep(0.05)
+            self._batch_dirty = True  # يبقى متسخاً: الحفظ التالي يحاول
+            raise SaveError("لم يُحفظ ملف البيانات: %s" % last)
 
     def _save_locked(self):
-        """يكتب قسم الأجانب فقط، ويعيد قراءة الملف قبل الكتابة حتى
-        لا يمس أي شيء آخر من بيانات الإصدار الأول."""
-        data = self._read_file()
-        sheet2 = self._sheet2(data)
+        """يكتب قسم الأجانب فقط. قبل الاستبدال يقارن بصمة الملف
+        بما حُمّل: إن كتب كاتب ثانٍ أعيدت القراءة ودُمج تعديلنا
+        على نسخته الطازجة بدل دهس فترة كاملة. الكتابة ذرية
+        بملف مؤقت فريد وfsync، وبعدها قراءة تحقق من القرص."""
+        fresh, fp = self._read_fresh()
+        sheet2 = self._sheet2(fresh)
         key = period_key(self.year, self.month)
-        sheet2.setdefault("periods", {})[key] = {
-            "year": self.year, "month": self.month,
-            "employees": self.employees}
-        # أي تغيير في العمال يظهر نفسه في الكشوف التي بعده:
-        # حذف وإزالة وترتيب وإضافة تنعكس على الشهور التالية،
-        # وحضور كل عامل فيها يتبع اسمه.
-        pass  # لا مزامنة تلقائية بين الشهور
-        # لا نغيّر فترة فتح الإصدار الأول؛ نضعها فقط إن لم توجد.
+        periods = sheet2.setdefault("periods", {})
+        current = periods.get(key) or {}
+        theirs = current.get("employees") or []
+        if self._baseline_key == key and \
+                self._baseline_employees is not None:
+            merged = _merge3(self._baseline_employees,
+                             self.employees, theirs)
+        else:
+            merged = self.employees
+        periods[key] = {"year": self.year, "month": self.month,
+                        "employees": merged}
         sheet2.setdefault("current_period", key)
-        tmp = DATA_FILE + ".tmp2"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
-        os.replace(tmp, DATA_FILE)
-        self._file_cache, self._file_stamp = data, self._stamp(DATA_FILE)
-        # النسخة الاحتياطية مرة في الدقيقة لا مع كل ضغطة
+        back = _atomic_write_json(DATA_FILE, fresh)
+        # اعتماد المدموج مع الحفاظ على هوية خاناتنا التي لم تتغير
+        back_emps = back["sheets"]["sheet2"]["periods"][key]["employees"]
+        if back_emps != merged:
+            raise SaveError("قراءة التحقق لا تطابق الفترة المحفوظة")
+        if merged is not self.employees:
+            for i, emp in enumerate(merged):
+                if i < len(self.employees) and emp == self.employees[i]:
+                    merged[i] = self.employees[i]
+            self.employees = merged
+        self._file_cache = fresh
+        self._file_stamp = self._stamp(DATA_FILE)
+        self._loaded_fingerprint = self._fingerprint(DATA_FILE)
+        self._set_baseline()
         now = time.time()
         if now - self._last_backup >= 60:
             self._last_backup = now
@@ -1202,6 +1463,69 @@ class Data:
             except Exception:
                 pass
 
+    def verify_on_disk(self, idx, day, kind=None, time_text=None,
+                       status=None, date=None):
+        """قراءة تحقق متجاوزة الكاش: العامل واليوم والوقت كما
+        كُتبت فعلاً على القرص، في فترة التاريخ إن أُعطي."""
+        fresh, _fp = self._read_fresh()
+        if date is not None:
+            year, month = self._period_of_date(date)
+        else:
+            year, month = self.year, self.month
+        period = self._sheet2(fresh).get("periods", {}).get(
+            period_key(year, month)) or {}
+        emps = period.get("employees") or []
+        if not (0 <= idx < len(emps)):
+            return False
+        emp = emps[idx]
+        if not emp.get("name", "").strip():
+            return False
+        if status is not None:
+            return emp.get("days", {}).get(str(day), "") == status
+        punches = emp.get("punches", {}).get(str(day), {})
+        slots = ("in1", "in2") if kind == "in" else ("out1", "out2")
+        return any(punches.get(slot) == time_text for slot in slots)
+
+    def verify_many_on_disk(self, checks, date=None):
+        """قراءة تحقق واحدة لدفعة كاملة: [(idx, day, kind,
+        time_text, status)] ويرجع أرقام من لم يوجد على القرص."""
+        fresh, _fp = self._read_fresh()
+        if date is not None:
+            year, month = self._period_of_date(date)
+        else:
+            year, month = self.year, self.month
+        period = self._sheet2(fresh).get("periods", {}).get(
+            period_key(year, month)) or {}
+        emps = period.get("employees") or []
+        bad = []
+        for idx, day, kind, time_text, status in checks:
+            if not (0 <= idx < len(emps)):
+                bad.append(emp_number(idx))
+                continue
+            emp = emps[idx]
+            if status is not None:
+                ok = emp.get("days", {}).get(str(day), "") == status
+            else:
+                punches = emp.get("punches", {}).get(str(day), {})
+                slots = ("in1", "in2") if kind == "in" else ("out1", "out2")
+                ok = any(punches.get(slot) == time_text for slot in slots)
+            if not ok:
+                bad.append(emp_number(idx))
+        return bad
+
+    def verify_exception_on_disk(self, idx, day, date=None):
+        fresh, _fp = self._read_fresh()
+        if date is not None:
+            year, month = self._period_of_date(date)
+        else:
+            year, month = self.year, self.month
+        period = self._sheet2(fresh).get("periods", {}).get(
+            period_key(year, month)) or {}
+        emps = period.get("employees") or []
+        if not (0 <= idx < len(emps)):
+            return False
+        return bool(today_exception_of(emps[idx], int(day)))
+
     def propagate_worker_forward(self, name, idx, from_key=None):
         """العامل المضاف يظهر في كل الفترات التالية لفترة إضافته،
         بنفس رقمه إن كان فارغاً، وإلا أول خانة فارغة مع تسجيل.
@@ -1210,7 +1534,7 @@ class Data:
         if not name:
             return 0
         from_key = from_key or period_key(self.year, self.month)
-        data = self._read_file()
+        data, _fp = self._read_fresh()
         sheet2 = self._sheet2(data)
         periods = sheet2.get("periods", {})
         added = 0
@@ -1241,10 +1565,10 @@ class Data:
                             "night_exceptions": {}, "day_schedules": {}}
             added += 1
         if added:
-            tmp = DATA_FILE + ".tmp2"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
-            os.replace(tmp, DATA_FILE)
+            _atomic_write_json(DATA_FILE, data)
+            self._file_cache = data
+            self._file_stamp = self._stamp(DATA_FILE)
+            self._loaded_fingerprint = self._fingerprint(DATA_FILE)
         return added
 
     def clear_worker_forward(self, name, from_key=None):
@@ -1254,7 +1578,7 @@ class Data:
         if not name:
             return 0
         from_key = from_key or period_key(self.year, self.month)
-        data = self._read_file()
+        data, _fp = self._read_fresh()
         periods = self._sheet2(data).get("periods", {})
         cleared = 0
         for key in sorted(periods):
@@ -1269,10 +1593,10 @@ class Data:
                         "night_exceptions": {}, "day_schedules": {}}
                     cleared += 1
         if cleared:
-            tmp = DATA_FILE + ".tmp2"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
-            os.replace(tmp, DATA_FILE)
+            _atomic_write_json(DATA_FILE, data)
+            self._file_cache = data
+            self._file_stamp = self._stamp(DATA_FILE)
+            self._loaded_fingerprint = self._fingerprint(DATA_FILE)
         return cleared
 
     def heal_forward_once(self):
@@ -1294,10 +1618,10 @@ class Data:
         data = self._read_file()
         sheet2 = self._sheet2(data)
         sheet2["forward_healed_2_71"] = True
-        tmp = DATA_FILE + ".tmp2"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
-        os.replace(tmp, DATA_FILE)
+        _atomic_write_json(DATA_FILE, data)
+        self._file_cache = data
+        self._file_stamp = self._stamp(DATA_FILE)
+        self._loaded_fingerprint = self._fingerprint(DATA_FILE)
         if total:
             self.log("إصلاح ظهور العمال في الشهور التالية: %d خانة" % total)
         return total
@@ -1314,16 +1638,34 @@ class Data:
         except Exception:
             return []
         self._log_cache, self._log_stamp = entries, stamp
+        if self._log_baseline is None:
+            self._log_baseline = copy.deepcopy(entries)
         return entries
 
     def _write_log(self):
         with _FILE_LOCK:
-            tmp = LOG_FILE + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self._log_cache or [], f,
-                          ensure_ascii=False, separators=(",", ":"))
-            os.replace(tmp, LOG_FILE)
-            self._log_stamp = self._stamp(LOG_FILE)
+            last = None
+            for _attempt in range(3):
+                try:
+                    fresh, _fp = self._read_fresh(LOG_FILE)
+                    if not isinstance(fresh, list):
+                        fresh = []
+                    baseline = self._log_baseline or []
+                    ours = self._log_cache or []
+                    new = ours[len(baseline):] \
+                        if ours[:len(baseline)] == baseline else \
+                        [e for e in ours if e not in fresh]
+                    merged = fresh + [e for e in new if e not in fresh
+                                      or new.count(e) > fresh.count(e)]
+                    _atomic_write_json(LOG_FILE, merged)
+                    self._log_cache = merged
+                    self._log_stamp = self._stamp(LOG_FILE)
+                    self._log_baseline = copy.deepcopy(merged)
+                    return
+                except Exception as exc:
+                    last = exc
+                    time.sleep(0.05)
+            raise SaveError("لم يُحفظ السجل: %s" % last)
 
     def log(self, action, source="البرنامج"):
         entries = self.log_list()
@@ -1364,10 +1706,7 @@ class Data:
                       leave_records(emp)))}
         settled = self.settled_list()
         settled.append(record)
-        tmp = SETTLED_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(settled, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, SETTLED_FILE)
+        _atomic_write_json(SETTLED_FILE, settled, indent=2)
         emp["name"] = ""
         emp["off"] = ""
         emp["days"] = {str(d): "" for d in period_days(self.year, self.month)}
@@ -1418,10 +1757,10 @@ class Data:
                     new_mapping.setdefault(key, {})[
                         str(emp_number(new_idx))] = meta[
                             str(emp_number(old_idx))]
-        tmp = SHIFTS_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(new_mapping, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, SHIFTS_FILE)
+        _atomic_write_json(SHIFTS_FILE, new_mapping, indent=2)
+        self._shifts_cache = new_mapping
+        self._shifts_stamp = self._stamp(SHIFTS_FILE)
+        self._shifts_baseline = copy.deepcopy(new_mapping)
         self.employees = [e for _i, e in named] + empty
         self.apply_shifts()
         self.save()
@@ -1439,10 +1778,7 @@ class Data:
         return []
 
     def _save_removed(self, removed):
-        tmp = REMOVED_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(removed, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, REMOVED_FILE)
+        _atomic_write_json(REMOVED_FILE, removed, indent=2)
 
     def remove_worker(self, idx, source="البرنامج"):
         """إزالة عامل من الكشف إلى قائمة المزالين حتى إرجاعه."""
@@ -1582,7 +1918,7 @@ class Data:
         # القديم، وإلا ظن إصلاح الظهور أنه عامل جديد فأضافه
         # برقم آخر وبقي القديم (تكرار 1025/1002 يوم 28/12)
         if old.strip() and new_name and old.strip() != new_name:
-            data = self._read_file()
+            data, _fp = self._read_fresh()
             periods = self._sheet2(data).get("periods", {})
             from_key = period_key(self.year, self.month)
             changed = 0
@@ -1595,13 +1931,10 @@ class Data:
                     emps[idx]["name"] = new_name
                     changed += 1
             if changed:
-                tmp = DATA_FILE + ".tmp2"
-                with open(tmp, "w", encoding="utf-8") as f:
-                    json.dump(data, f, ensure_ascii=False,
-                              separators=(",", ":"))
-                os.replace(tmp, DATA_FILE)
+                _atomic_write_json(DATA_FILE, data)
                 self._file_cache = data
                 self._file_stamp = self._stamp(DATA_FILE)
+                self._loaded_fingerprint = self._fingerprint(DATA_FILE)
         self.log("تعديل اسم رقم %d: %s ← %s"
                  % (emp_number(idx), old, new_name))
 
@@ -1720,10 +2053,18 @@ class Data:
             self._write_data_file_locked(data)
 
     def _write_data_file_locked(self, data):
-        tmp = DATA_FILE + ".tmp2"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
-        os.replace(tmp, DATA_FILE)
+        _atomic_write_json(DATA_FILE, data)
+        self._file_cache = data
+        self._file_stamp = self._stamp(DATA_FILE)
+        self._loaded_fingerprint = self._fingerprint(DATA_FILE)
+        # الفترة الحالية من النسخة المكتوبة نفسها حتى لا تبقى
+        # اللوحة على خانات قديمة بعد مزامنة إجازة عبر الفترات
+        period = self._sheet2(data).get("periods", {}).get(
+            period_key(self.year, self.month))
+        if period is not None:
+            self.employees = period["employees"]
+            self.apply_shifts()
+            self._set_baseline()
         try:
             shutil.copy(DATA_FILE, os.path.join(
                 script_dir(), "kashf_data_backup.json"))
@@ -1734,7 +2075,7 @@ class Data:
         """تطبيق تعديل إجازة على سجل العامل بالاسم في كل الفترات
         الموجودة، وإنشاء الفترات المغطاة إن لزم، ثم الكتابة.
         mutate(emp, year, month) يعدّل leaves ثم يُملأ leave_days."""
-        data = self._read_file()
+        data, _fp = self._read_fresh()
         sheet2 = self._sheet2(data)
         periods = sheet2.setdefault("periods", {})
         for key in list(periods):
@@ -2429,6 +2770,127 @@ class Data:
             return "محضّر %s اليوم، فلا خروج له" % emp["days"][str(check)]
         return "لا دخول مسجل له اليوم، فلا خروج بلا دخول"
 
+    def entry_reject_reason(self, idx, day):
+        """سبب رفض الدخول الحقيقي لهذا العامل بعينه: داخل أصلاً
+        منذ كذا ولم يخرج ظهراً، أو خرج أصلاً، أو دوام ليلي بلا
+        دخول بعد فات موعده، أو محضّر غائب/إجازة."""
+        emp = self.employees[idx]
+        day = int(day)
+        punches = emp.get("punches", {}).get(str(day), {})
+        in1, out1 = punches.get("in1"), punches.get("out1")
+        in2, out2 = punches.get("in2"), punches.get("out2")
+        if in2 and not out2:
+            return ("داخل أصلاً منذ %s ولم يخرج، فهذا دخول مكرر"
+                    % arabic_clock(in2))
+        if out2:
+            return ("خرج أصلاً الساعة %s وأكمل دوامه، فلا دخول آخر"
+                    % arabic_clock(out2))
+        if in1 and not out1:
+            periods = self.effective_periods(emp, day)
+            if len(periods) == 2:
+                return ("داخل أصلاً منذ %s ولم يخرج ظهراً، فلا دخول "
+                        "ثانٍ له حتى يُسجل خروجه الظهر أولاً"
+                        % arabic_clock(in1))
+            return ("داخل أصلاً منذ %s ولم يخرج، فهذا دخول مكرر"
+                    % arabic_clock(in1))
+        if in1 and out1:
+            return ("خرج أصلاً الساعة %s، فلا دخول آخر اليوم"
+                    % arabic_clock(out1))
+        status = emp.get("days", {}).get(str(day), "")
+        if status in ("غائب", "سكليف", "إجازة", "إجازة أسبوعية"):
+            return "محضّر %s اليوم، فلا دخول له" % status
+        exc = night_exception_of(emp, day)
+        if exc:
+            return ("دوامه ليلي يبدأ %s ولا دخول مسجل له بعد"
+                    % arabic_clock(exc["start"]))
+        return "دخوله مسجل من قبل اليوم"
+
+    def noon_return_candidate(self, idx, day, time_text):
+        """شفتان داخل منذ الصباح بلا خروج ظهر، ومحاولة دخول
+        بعد الظهر: يرجع وقت دخوله الصباحي أو None."""
+        emp = self.employees[idx]
+        punches = emp.get("punches", {}).get(str(int(day)), {})
+        if not punches.get("in1") or punches.get("out1") or \
+                punches.get("in2"):
+            return None
+        if night_exception_of(emp, int(day)):
+            return None
+        sched = day_schedule_of(emp, int(day))
+        if sched:
+            if sched.get("type") != "two":
+                return None
+        elif self.shift_of(idx) != 2:
+            return None
+        if time_text < "12:00":
+            return None
+        return punches["in1"]
+
+    def reject_reason(self, idx, kind, day):
+        return (self.entry_reject_reason(idx, day) if kind == "in"
+                else self.exit_reject_reason(idx, day))
+
+    def log_rejection(self, idx, kind, day, reason, source):
+        """الرفض يترك أثراً في السجل دائماً، فلا يختفي بصمت."""
+        emp = self.employees[idx]
+        self.log("رفض %s رقم %d — %s — يوم %s (%d/%d): %s"
+                 % ("دخول" if kind == "in" else "خروج",
+                    emp_number(idx), emp.get("name", ""), day,
+                    self.month, self.year, reason), source=source)
+
+    def punch_verified(self, idx, kind, day, time_text, source="البوت",
+                       date=None):
+        """دخول/خروج لا يُقال عنه تم إلا بعد حفظ مؤكد وقراءة
+        تحقق من القرص تطابق العامل واليوم والوقت. يرجع dict:
+        ok/label/day أو ok=False/reason، ويرفع SaveError عند
+        فشل الحفظ بعد إعادة المحاولة مع تراجع الذاكرة لما على
+        القرص حتى تنفع إعادة الإرسال."""
+        day = int(day)
+        emp_before = copy.deepcopy(self.employees[idx])
+        log_before = copy.deepcopy(self._log_cache)
+        log_baseline_before = copy.deepcopy(self._log_baseline)
+        try:
+            label = self.punch(idx, kind, day, time_text, source=source)
+        except SaveError:
+            self.employees[idx] = emp_before
+            self._log_cache = log_before
+            self._log_baseline = log_baseline_before
+            raise
+        if label is None:
+            reason = self.reject_reason(idx, kind, day)
+            self.log_rejection(idx, kind, day, reason, source)
+            return {"ok": False, "reason": reason, "day": day}
+        # يوم التسجيل الفعلي: خروج بعد منتصف الليل على أمس
+        actual_day = day
+        match = re.search(r"ليوم (\d+)", label)
+        if match:
+            actual_day = int(match.group(1))
+        check_date = date
+        if actual_day != day and date is not None:
+            check_date = date - datetime.timedelta(days=1)
+        if not self._batch_depth and not self.verify_on_disk(
+                idx, actual_day, kind=kind, time_text=time_text,
+                date=check_date):
+            # الحفظ لم يصل القرص كما كُتب: محاولة أخيرة صريحة
+            try:
+                self.save()
+            except SaveError:
+                self.employees[idx] = emp_before
+                self._log_cache = log_before
+                self._log_baseline = log_baseline_before
+                raise
+            if not self.verify_on_disk(
+                    idx, actual_day, kind=kind, time_text=time_text,
+                    date=check_date):
+                self.employees[idx] = emp_before
+                self._log_cache = log_before
+                self._log_baseline = log_baseline_before
+                raise SaveError("قراءة التحقق لا تجد %s رقم %d يوم %d "
+                                "الساعة %s على القرص"
+                                % ("دخول" if kind == "in" else "خروج",
+                                   emp_number(idx), actual_day,
+                                   time_text))
+        return {"ok": True, "label": label, "day": actual_day}
+
     def punch(self, idx, kind, day, time_text, source="البوت", _back=0):
         """دخول أو خروج بمنطق فترات دوام اليوم الفعلي: واحد/
         ليلي/يدوي فترة واحدة، وشفتان فترتان ودخول ثانٍ فقط
@@ -2771,20 +3233,33 @@ class Bot:
         # صور الكرت: 3 قراءات متوازية كحد أقصى، فصورة بطيئة
         # لا تخنق المعالج ولا تحبس رسائل مشرف آخر
         self._photo_sem = threading.BoundedSemaphore(3)
+        self._local = threading.local()  # تاريخ الرسالة الجارية
 
     def _now(self):
-        return self._now_override or datetime.datetime.now()
+        return (self._now_override
+                or getattr(self._local, "now", None)
+                or datetime.datetime.now())
 
     def _today(self):
-        return self._today_override or self._now().date()
+        return (self._today_override
+                or getattr(self._local, "date", None)
+                or self._now().date())
+
+    def ack_offset(self, update_id):
+        """offset لا يتقدم إلا بعد معالجة الرسالة فعلاً، فلا تضيع
+        رسالة بين الاستطلاع والمعالجة عند إعادة التشغيل."""
+        if not update_id:
+            return
+        if int(update_id) + 1 > int(self.settings.get("offset", 0) or 0):
+            self.settings["offset"] = int(update_id) + 1
+            try:
+                self.save_settings()
+            except Exception:
+                pass
 
     def save_settings(self):
         with _FILE_LOCK:
-            tmp = BOT_FILE + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self.settings, f, ensure_ascii=False,
-                          separators=(",", ":"))
-            os.replace(tmp, BOT_FILE)
+            _atomic_write_json(BOT_FILE, self.settings)
 
     def _enqueue_api(self, method, payload, timeout=10, on_done=None):
         """طلب تلقرام صادر في الخلفية بمهلة قصيرة، بالترتيب.
@@ -3090,7 +3565,7 @@ class Bot:
         بل في إشعار دوام اليوم عند بداية دوامه المختار + 15."""
         day = str(date.day)
         out = []
-        for idx, emp in enumerate(self.data.employees):
+        for idx, emp in enumerate(self.data.employees_for_date(date)):
             name = emp.get("name", "").strip()
             if not name:
                 continue
@@ -3328,12 +3803,15 @@ class Bot:
         return len(fresh)
 
     def check_absent_alerts(self, now=None):
+        now = now or self._now()
+        with self.data.period_context(now.date()):
+            return self._check_absent_alerts_inner(now)
+
+    def _check_absent_alerts_inner(self, now=None):
         """فحص دوري: إرسال ما حان وقته (ولو فات والشفت لم ينتهِ
         فيُرسل فوراً عند التشغيل)، وتحديث المفتوح بمن دخل."""
         now = now or self._now()
         date = now.date()
-        if (self.data.year, self.data.month) != self._period_of(date):
-            return 0  # الكشف المعروض ليس كشف اليوم: لا إشعار خاطئ
         minutes = now.hour * 60 + now.minute
         if date.weekday() == 4:  # الجمعة للكل 2:15
             slots = ["friday"]
@@ -3603,7 +4081,7 @@ class Bot:
                 idx, today.day, sched_type, by=supervisor,
                 source=source)
             done_action = day_schedule_text(record)
-            confirm = ("سُجّل %d — %s: %s ✓"
+            confirm = ("ضُبط دوام %d — %s: %s"
                        % (number, name, day_schedule_text(record)))
         elif action == "todaycancel":
             cancelled = self.data.cancel_today_schedule(
@@ -3618,7 +4096,7 @@ class Bot:
             exc = self.data.set_night_exception(
                 idx, today.day, end, by=supervisor, source=source)
             done_action = "عمل ليلاً: %s" % night_exception_text(exc)
-            confirm = ("🌙 سُجّل %d — %s: %s ✓"
+            confirm = ("🌙 ضُبط دوام %d — %s: %s"
                        % (number, name, night_exception_text(exc)))
         elif action == "remove_yes":
             record = self.data.remove_worker(idx, source=source)
@@ -3633,20 +4111,32 @@ class Bot:
                        "ويمكن استرجاعه." % (number, name))
         else:
             return True
+        schedule_only = action in ("todayone", "todaytwo",
+                                   "nightset", "todaycancel")
         alerts = self.data.absent_alerts()
         entry = alerts.get(key) or {}
         worker = (entry.get("workers") or {}).setdefault(
             str(number), {"name": name})
-        worker["handled_by"] = supervisor
-        worker["action"] = done_action
+        if schedule_only and not self._entered(idx, today.day):
+            # ضبط الدوام لا يعالج الإشعار ولا يُسجل دخولاً:
+            # يبقى بلا معالجة حتى يدخل فعلاً
+            worker.pop("handled_by", None)
+            worker.pop("action", None)
+        else:
+            worker["handled_by"] = supervisor
+            worker["action"] = done_action
         alerts[key] = entry
         self.data.save_absent_alerts(alerts)
         self.on_change()
-        # يختفي من إشعار الكل، وتُحذف الرسالة إن لم يبقَ أحد
         views[str(chat_id)] = {"mode": "list", "page": view.get("page", 0)}
         self.save_settings()
         self.refresh_absent_alert(key, today)
-        self.send(chat_id, confirm, buttons=self.main_buttons(chat_id))
+        if schedule_only:
+            self._schedule_reply(chat_id, idx, number, name,
+                                 today.day, confirm)
+        else:
+            self.send(chat_id, confirm,
+                      buttons=self.main_buttons(chat_id))
         if action in ("todaycancel", "todayone", "todaytwo"):
             # رجع لأصليّه أو بدأ دوامه المختار: إن فات موعد
             # إشعار لم يحضر وصل الآن
@@ -3836,6 +4326,95 @@ class Bot:
               ("شفتان", "names:setshift:2")],
              [("إلغاء", "names:cancel")]])
 
+    def _bulk_punch(self, numbers, kind, day, time_text, supervisor):
+        """دخول/خروج جماعي: Batch ببيانات قبل سجل وtry/finally،
+        والمرفوض بسببه الحقيقي مسجلاً في السجل، ولا تم إلا بعد
+        قراءة تحقق من القرص لكل عامل. يرجع (done, skipped,
+        early) أو None عند فشل الحفظ بعد التراجع."""
+        source = "البوت — %s" % supervisor
+        today = self._today()
+        done, skipped, early, done_idx = [], [], [], []
+        self._noon_candidates = []
+        snapshot = copy.deepcopy(self.data.employees)
+        try:
+            with self.data.batch():
+                for number in numbers:
+                    idx = number - NUMBER_BASE
+                    emp = (self.data.employees[idx]
+                           if 0 <= idx < len(self.data.employees)
+                           else None)
+                    if emp is None or not emp.get("name", "").strip():
+                        skipped.append("%d (لا يوجد عامل)" % number)
+                        continue
+                    result = self.data.punch_verified(
+                        idx, kind, day, time_text, source=source,
+                        date=today)
+                    if not result["ok"]:
+                        skipped.append("%d %s (%s)"
+                                       % (number, emp["name"],
+                                          result["reason"]))
+                        if kind == "in" and \
+                                self.data.noon_return_candidate(
+                                    idx, day, time_text):
+                            self._noon_candidates.append(number)
+                    else:
+                        done.append("%d %s %s" % (number, emp["name"],
+                                                  result["label"]))
+                        done_idx.append((idx, result["day"]))
+                        if kind == "out" and self.data.early_exit(
+                                idx, result["day"], time_text):
+                            early.append((idx, number, result["day"]))
+        except SaveError:
+            self.data.employees = snapshot
+            self.data._set_baseline()
+            return None
+        same = [(idx, ad, kind, time_text, None)
+                for idx, ad in done_idx if ad == day]
+        prev = [(idx, ad, kind, time_text, None)
+                for idx, ad in done_idx if ad != day]
+        if self.data.verify_many_on_disk(same, date=today):
+            return None
+        if prev and self.data.verify_many_on_disk(
+                prev, date=today - datetime.timedelta(days=1)):
+            return None
+        return done, skipped, early
+
+    def _bulk_status(self, numbers, day, status, time_text, supervisor,
+                     skip_existing=True):
+        source = "البوت — %s" % supervisor
+        today = self._today()
+        done, skipped, missing, done_idx = [], [], [], []
+        snapshot = copy.deepcopy(self.data.employees)
+        try:
+            with self.data.batch():
+                for number in numbers:
+                    idx = number - NUMBER_BASE
+                    emp = (self.data.employees[idx]
+                           if 0 <= idx < len(self.data.employees)
+                           else None)
+                    if emp is None or not emp.get("name", "").strip():
+                        missing.append(str(number))
+                        continue
+                    existing = emp.get("days", {}).get(str(day), "")
+                    if skip_existing and existing:
+                        skipped.append("%d %s (%s)"
+                                       % (number, emp["name"], existing))
+                        continue
+                    self.data.set_status(
+                        emp, day, status, source=source,
+                        number=number, time_text=time_text)
+                    done.append("%d %s" % (number, emp["name"]))
+                    done_idx.append(idx)
+        except SaveError:
+            self.data.employees = snapshot
+            self.data._set_baseline()
+            return None
+        if self.data.verify_many_on_disk(
+                [(idx, day, None, None, status) for idx in done_idx],
+                date=today):
+            return None
+        return done, skipped, missing
+
     def finish_names(self, chat_id, state, message_id, time_text):
         kind = state["kind"]
         selected = list(state["selected"])
@@ -3847,44 +4426,84 @@ class Bot:
         supervisor = self.settings.get("names", {}).get(
             str(chat_id), "مشرف")
         source = "البوت — %s" % supervisor
-        day = self._today().day
-        done, skipped, early = [], [], []
-        # إعادة تحقق على البيانات الحالية قبل التسجيل الجماعي
+        today = self._today()
+        day = today.day
+        done, skipped, early, done_idx = [], [], [], []
         valid = {number for _, number, _, _sh in
                  self.names_candidates(kind, time_text)}
-        self.data.begin_batch()
-        for number in selected:
-            idx = next((i for i, e in enumerate(self.data.employees)
+        snapshot = copy.deepcopy(self.data.employees)
+        try:
+            with self.data.batch():
+                for number in selected:
+                    idx = next((i for i, e in enumerate(
+                        self.data.employees)
                         if emp_number(i) == number
                         and e.get("name", "").strip()), None)
-            if idx is None or number not in valid:
-                name = (self.data.employees[idx]["name"]
-                        if idx is not None else "")
-                skipped.append("%d %s (لم يعد معنياً)" % (number, name))
-                continue
-            emp = self.data.employees[idx]
-            if kind == "absent":
-                self.data.set_status(emp, day, "غائب", source=source,
-                                     number=number, time_text=time_text)
-                done.append("%d %s غائب" % (number, emp["name"]))
-            else:
-                label = self.data.punch(idx, kind, day, time_text,
-                                        source=source)
-                if label is None:
-                    reason = (self.data.exit_reject_reason(idx, day)
-                              if kind == "out" else "دخوله مسجل من قبل")
-                    skipped.append("%d %s (%s)"
-                                   % (number, emp["name"], reason))
-                else:
-                    done.append("%d %s %s" % (number, emp["name"], label))
-                    if kind == "out" and self.data.early_exit(
-                            idx, day, time_text):
-                        early.append((idx, number, day))
-        self.data.end_batch()
+                    if idx is None:
+                        skipped.append("%d (لا يوجد عامل)" % number)
+                        continue
+                    emp = self.data.employees[idx]
+                    if number not in valid:
+                        reason = (self.data.reject_reason(idx, kind, day)
+                                  if kind in ("in", "out") else
+                                  "محضّر من قبل: %s" % emp.get(
+                                      "days", {}).get(str(day), ""))
+                        skipped.append("%d %s (%s)"
+                                       % (number, emp["name"], reason))
+                        if kind in ("in", "out"):
+                            self.data.log_rejection(
+                                idx, kind, day, reason, source)
+                        continue
+                    if kind == "absent":
+                        self.data.set_status(
+                            emp, day, "غائب", source=source,
+                            number=number, time_text=time_text)
+                        done.append("%d %s غائب" % (number, emp["name"]))
+                        done_idx.append(idx)
+                    else:
+                        result = self.data.punch_verified(
+                            idx, kind, day, time_text, source=source,
+                            date=today)
+                        if not result["ok"]:
+                            skipped.append("%d %s (%s)"
+                                           % (number, emp["name"],
+                                              result["reason"]))
+                        else:
+                            done.append("%d %s %s"
+                                        % (number, emp["name"],
+                                           result["label"]))
+                            done_idx.append(idx)
+                            if kind == "out" and self.data.early_exit(
+                                    idx, result["day"], time_text):
+                                early.append((idx, number,
+                                              result["day"]))
+        except SaveError:
+            self.data.employees = snapshot
+            self.data._set_baseline()
+            self.send(chat_id,
+                      "⚠️ لم يُحفظ التحضير بالأسماء، أعد الإرسال. "
+                      "لم يُسجل شيء.",
+                      buttons=self.main_buttons(chat_id))
+            self.delete_inline(chat_id, message_id)
+            return
+        # قراءة تحقق من القرص لكل من قيل عنه تم
+        unverified = self.data.verify_many_on_disk(
+            [(idx, day, None, None, "غائب") if kind == "absent"
+             else (idx, day, kind, time_text, None)
+             for idx in done_idx], date=today)
+        if unverified:
+            self.send(chat_id,
+                      "⚠️ لم يُحفظ تحضير أرقام %s على القرص، "
+                      "أعد إرسالها. الباقي محفوظ ومؤكد."
+                      % "، ".join(str(n) for n in unverified),
+                      buttons=self.main_buttons(chat_id))
+            self.delete_inline(chat_id, message_id)
+            return
         self.on_change()
         verb = {"in": "دخول", "out": "خروج", "absent": "غياب"}[kind]
-        lines = ["سُجّل %s %d عمال — الساعة %s"
-                 % (verb, len(done), time_text)]
+        lines = ["سُجّل %s %d عمال — يوم %d (%d/%d) — الساعة %s"
+                 % (verb, len(done), day, today.month, today.year,
+                    time_text)]
         lines += done
         if skipped:
             lines.append("لم يُسجل:")
@@ -3893,7 +4512,6 @@ class Bot:
                   buttons=self.main_buttons(chat_id))
         self.delete_inline(chat_id, message_id)
         if early:
-            # سبب الخروج المبكر يُسأل جماعياً بالتتابع كما في الخروج الجماعي
             self.states[chat_id] = {"step": "exit_reason",
                                     "queue": early, "back": "names",
                                     "count": len(done)}
@@ -4288,11 +4906,34 @@ class Bot:
                    "التأخير %d دقيقة" % late if late
                    else "بلا تأخير"))
         elif status:
-            lines.append("حالته %s." % status)
+            lines.append("حالته %s، ولم يُسجل دخوله بعد." % status)
         else:
-            lines.append("لم يدخل بعد، وإشعار «لم يحضر» بعد "
-                         "بداية دوامه المختار + 15 دقيقة.")
+            lines.append(
+                "⚠️ ضُبط دوامه فقط، لم يُسجل دخوله بعد. إن كان "
+                "حاضراً الآن اضغط «🟢 حضّر دخوله الآن» فيُسجل "
+                "دخوله بوقت الرسالة، وإلا سيصلك إشعار «لم يحضر» "
+                "بعد بداية دوامه المختار + 15 دقيقة.")
         return "\n".join(lines)
+
+    def _entered(self, idx, day):
+        punches = self.data.employees[idx].get(
+            "punches", {}).get(str(day), {})
+        return bool(punches.get("in1") or punches.get("in2"))
+
+    def _schedule_reply(self, chat_id, idx, number, name, day, headline):
+        """رد ضبط الدوام: زر فوري لتحضير الدخول إن لم يدخل بعد،
+        فلا يظن المشرف أن «سُجّل» تعني دخولاً."""
+        text = self._today_result_text(idx, day, headline)
+        if self._entered(idx, day):
+            self.send(chat_id, text, buttons=self.main_buttons(chat_id))
+        else:
+            self.states[chat_id] = {
+                "step": "enter_now", "idx": idx, "number": number,
+                "name": name, "day": int(day),
+                "date": self._today().isoformat()}
+            self.send(chat_id, text, buttons=[
+                [("🟢 حضّر دخوله الآن", "enter_now")],
+                [("🏠 القائمة الرئيسية", "home")]])
 
     def _mark_absent_handled(self, state, action_text):
         if not state or not state.get("absent_key"):
@@ -4301,8 +4942,15 @@ class Bot:
         entry = alerts.get(state["absent_key"]) or {}
         worker = (entry.get("workers") or {}).setdefault(
             str(state["number"]), {"name": state.get("name", "")})
-        worker["handled_by"] = state.get("handled_by", "")
-        worker["action"] = action_text
+        # ضبط الدوام وحده لا يعالج إشعار لم يحضر: يبقى بلا
+        # معالجة حتى يدخل فعلاً أو يُحضّر غائباً
+        idx = state.get("idx")
+        if idx is not None and self._entered(idx, state.get("day", 0)):
+            worker["handled_by"] = state.get("handled_by", "")
+            worker["action"] = action_text
+        else:
+            worker.pop("handled_by", None)
+            worker.pop("action", None)
         alerts[state["absent_key"]] = entry
         self.data.save_absent_alerts(alerts)
 
@@ -4317,25 +4965,40 @@ class Bot:
     def _apply_day_schedule(self, chat_id, state, sched_type,
                             start=None, end=None):
         supervisor = self.sup_name(chat_id)
-        record = self.data.set_day_schedule(
-            state["idx"], state["day"], sched_type, by=supervisor,
-            source="البوت — %s" % supervisor,
-            start_text=start, end_text=end)
+        try:
+            record = self.data.set_day_schedule(
+                state["idx"], state["day"], sched_type, by=supervisor,
+                source="البوت — %s" % supervisor,
+                start_text=start, end_text=end)
+        except SaveError:
+            self.states.pop(chat_id, None)
+            self.send(chat_id,
+                      "⚠️ لم يُحفظ ضبط الدوام، أعد الإرسال. "
+                      "لم يُسجل شيء.",
+                      buttons=self.main_buttons(chat_id))
+            return None
         self.states.pop(chat_id, None)
         if record is None:
             self.send(chat_id,
                       "⚠️ الوقت غير صحيح، لم يُسجل شيء.",
                       buttons=self.main_buttons(chat_id))
             return None
+        if not self.data.verify_exception_on_disk(
+                state["idx"], state["day"], date=self._today()):
+            self.send(chat_id,
+                      "⚠️ لم يُحفظ ضبط الدوام، أعد الإرسال.",
+                      buttons=self.main_buttons(chat_id))
+            return None
         state = dict(state, handled_by=supervisor)
         self._mark_absent_handled(state, day_schedule_text(record))
         self.on_change()
-        self.send(chat_id, self._today_result_text(
-            state["idx"], state["day"],
-            "سُجّل %d — %s — يوم %d: %s ✓"
+        self._schedule_reply(
+            chat_id, state["idx"], state["number"], state["name"],
+            state["day"],
+            "ضُبط دوام %d — %s — يوم %d (%d/%d): %s"
             % (state["number"], state["name"], state["day"],
-               day_schedule_text(record))),
-            buttons=self.main_buttons(chat_id))
+               self._today().month, self._today().year,
+               day_schedule_text(record)))
         self._refresh_today_alerts(state["day"])
         return record
 
@@ -4355,29 +5018,43 @@ class Bot:
         self._mark_absent_handled(
             state, "إلغاء دوام اليوم والرجوع للشفت الأصلي")
         self.on_change()
-        self.send(chat_id, self._today_result_text(
-            state["idx"], state["day"],
+        self._schedule_reply(
+            chat_id, state["idx"], state["number"], state["name"],
+            state["day"],
             "أُلغي دوام اليوم لرقم %d — %s — يوم %d، ورجع "
-            "لشفته الأصلي ✓"
-            % (state["number"], state["name"], state["day"])),
-            buttons=self.main_buttons(chat_id))
+            "لشفته الأصلي"
+            % (state["number"], state["name"], state["day"]))
         self._refresh_today_alerts(state["day"])
         return cancelled
 
     def _apply_night(self, chat_id, idx, number, name, day, end):
-        """تطبيق الاستثناء الليلي من البوت وتأكيده بالكلمات،
-        وتحديث إشعارات اليوم فيختفي العامل من عند الكل."""
+        """تطبيق الاستثناء الليلي من البوت: الرد يوضح أن الدوام
+        ضُبط فقط ولم يُسجل الدخول، مع زر فوري لتحضيره إن حاضر."""
         supervisor = self.sup_name(chat_id)
-        exc = self.data.set_night_exception(
-            idx, day, end, by=supervisor,
-            source="البوت — %s" % supervisor)
+        try:
+            exc = self.data.set_night_exception(
+                idx, day, end, by=supervisor,
+                source="البوت — %s" % supervisor)
+        except SaveError:
+            self.states.pop(chat_id, None)
+            self.send(chat_id,
+                      "⚠️ لم يُحفظ العمل الليلي، أعد الإرسال. "
+                      "لم يُسجل شيء.",
+                      buttons=self.main_buttons(chat_id))
+            return None
         self.states.pop(chat_id, None)
+        if exc is None or not self.data.verify_exception_on_disk(
+                idx, day, date=self._today()):
+            self.send(chat_id,
+                      "⚠️ لم يُحفظ العمل الليلي، أعد الإرسال.",
+                      buttons=self.main_buttons(chat_id))
+            return None
         self.on_change()
-        self.send(chat_id, self._today_result_text(
-            idx, day,
-            "🌙 سُجّل %d — %s — يوم %d: %s ✓"
-            % (number, name, day, night_exception_text(exc))),
-            buttons=self.main_buttons(chat_id))
+        self._schedule_reply(
+            chat_id, idx, number, name, day,
+            "🌙 ضُبط دوام %d — %s — يوم %d (%d/%d): %s"
+            % (number, name, day, self._today().month,
+               self._today().year, night_exception_text(exc)))
         self._refresh_today_alerts(day)
         return exc
 
@@ -4465,45 +5142,52 @@ class Bot:
                     "offset": self.settings.get("offset", 0),
                     "timeout": 25}, timeout=35)
                 for update in result.get("result", []):
-                    self.settings["offset"] = update["update_id"] + 1
+                    # offset لا يتقدم هنا: يتقدم بعد معالجة الرسالة
+                    # في الخيط الرئيسي (ack_offset)، فإعادة تشغيل
+                    # بين الاستطلاع والمعالجة تعيد الرسالة ولا تضيع
+                    update_id = update.get("update_id")
                     callback = update.get("callback_query") or {}
                     if callback:
                         chat = ((callback.get("message") or {})
                                 .get("chat") or {}).get("id")
                         if chat:
-                            stamp = (callback.get("message") or {}).get(
-                                "date") or 0
                             self.queue.put((
                                 "cb", chat, callback.get("data", ""),
                                 callback.get("id", ""),
                                 (callback.get("message") or {}).get(
                                     "message_id"),
-                                self._now().strftime("%H:%M")))
+                                self._now().strftime("%H:%M"),
+                                update_id))
+                        else:
+                            self.ack_offset(update_id)
                         continue
                     msg = update.get("message") or {}
                     photos = msg.get("photo") or []
+                    stamp = msg.get("date") or 0
+                    msg_dt = (datetime.datetime.fromtimestamp(stamp)
+                              if stamp else self._now())
                     if photos:
                         chat = (msg.get("chat") or {}).get("id")
-                        stamp = msg.get("date") or 0
-                        time_text = (datetime.datetime.fromtimestamp(
-                            stamp).strftime("%H:%M") if stamp else
-                            self._now().strftime("%H:%M"))
                         if chat:
-                            self.queue.put(("photo", chat,
-                                            photos[-1].get("file_id", ""),
-                                            time_text))
+                            self.queue.put((
+                                "photo", chat,
+                                photos[-1].get("file_id", ""),
+                                msg_dt.strftime("%H:%M"),
+                                msg_dt.date().isoformat(), update_id))
+                        else:
+                            self.ack_offset(update_id)
                         continue
                     text = (msg.get("text") or "").strip()
                     chat = (msg.get("chat") or {}).get("id")
                     if chat and text:
                         name = ((msg.get("from") or {}).get("first_name")
                                 or "")
-                        stamp = msg.get("date") or 0
-                        time_text = (datetime.datetime.fromtimestamp(
-                            stamp).strftime("%H:%M") if stamp else
-                            self._now().strftime("%H:%M"))
-                        self.queue.put((chat, text, name, time_text))
-                self.save_settings()
+                        self.queue.put((chat, text, name,
+                                        msg_dt.strftime("%H:%M"),
+                                        msg_dt.date().isoformat(),
+                                        update_id))
+                    else:
+                        self.ack_offset(update_id)
             except Exception as exc:
                 # 409 = بوت آخر (التابلت) يستطلع بالتوكن نفسه
                 now_ts = time.time()
@@ -4518,7 +5202,31 @@ class Bot:
                 threading.Event().wait(3)
 
     # ---- منطق المحادثة (يُستدعى من الخيط الرئيسي فقط) ----
-    def handle(self, chat_id, text, sender_name="", time_text=""):
+    def handle(self, chat_id, text, sender_name="", time_text="",
+               msg_date=None):
+        """كل تسجيل في فترة تاريخ الرسالة لا الفترة المعروضة."""
+        date = msg_date or self._today()
+        if isinstance(date, str):
+            date = datetime.date.fromisoformat(date)
+        prev_date = getattr(self._local, "date", None)
+        prev_now = getattr(self._local, "now", None)
+        self._local.date = date
+        if time_text:
+            try:
+                hh, mm = time_text.split(":")[:2]
+                self._local.now = datetime.datetime.combine(
+                    date, datetime.time(int(hh), int(mm)))
+            except Exception:
+                pass
+        try:
+            with self.data.period_context(date):
+                return self._handle_inner(chat_id, text, sender_name,
+                                          time_text)
+        finally:
+            self._local.date = prev_date
+            self._local.now = prev_now
+
+    def _handle_inner(self, chat_id, text, sender_name="", time_text=""):
         # الأرقام العربية ٠١٢٣ تُقرأ مثل 0123 في الكود وأرقام العمال
         text = text.translate(str.maketrans(
             "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"))
@@ -4564,7 +5272,8 @@ class Bot:
                 "✔ تأكيد إلغاء الربط": "تأكيد إلغاء الربط",
                 "✅ موافقة": "موافقة",
                 "❌ رفض": "رفض",
-                "📅 اليوم": "اليوم"}.get(text, text)
+                "📅 اليوم": "اليوم",
+                "🟢 حضّر دخوله الآن": "حضّر دخوله الآن"}.get(text, text)
         if text.startswith("📥 طلبات معلقة"):
             text = "طلبات معلقة"
         supervisors = self.settings.setdefault("supervisors", [])
@@ -4595,6 +5304,88 @@ class Bot:
                                    "أرسل كود المشرفين للربط.")
             return
         state = self.states.get(chat_id)
+        if state and state.get("step") == "enter_now":
+            if text in ("🟢 حضّر دخوله الآن", "حضّر دخوله الآن"):
+                punch_state = {"step": "punch", "kind": "in",
+                               "count": 0}
+                self.states[chat_id] = punch_state
+                self._punch_number(chat_id, punch_state,
+                                   state["number"], time_text)
+                return
+            if text in ("الرئيسية", "إلغاء", "انتهاء"):
+                self.states.pop(chat_id, None)
+                self.send(chat_id,
+                          "لم يُسجل دخوله بعد. متى حضر أرسل رقمه "
+                          "من «دخول جماعي لليوم» أو صوّر كرته.",
+                          buttons=self.main_buttons(chat_id))
+                return
+            # أي رسالة أخرى تلغي حالة الزر وتكمل طريقها الطبيعي
+            self.states.pop(chat_id, None)
+            state = None
+        if state and state.get("step") in (
+                "noon_return", "noon_exit_time"):
+            number = state["queue"][0]
+            idx = number - NUMBER_BASE
+            with self.data.period_context(self._today()):
+                emp = self.data.employees[idx]
+                emp_name = emp["name"]
+            if text in ("بقي داخلاً", "الرئيسية", "إلغاء",
+                        "انتهاء"):
+                in1 = state.get("in1", "")
+                self.data.log(
+                    "بقي داخلاً رقم %d — %s — يوم %d: داخل منذ "
+                    "%s بلا خروج ظهر، وحسم المشرف أنه بقي داخلاً"
+                    % (number, emp_name, self._today().day, in1),
+                    "البوت — %s" % self.settings.get(
+                        "names", {}).get(str(chat_id), "مشرف"))
+                self.send(chat_id,
+                          "بقي %d — %s داخلاً منذ %s كما هو، ولم "
+                          "يُسجل له خروج ظهر ولا دخول عصرية."
+                          % (number, emp_name, in1),
+                          buttons=self.main_buttons(chat_id))
+                self._noon_next(chat_id, state)
+                return
+            if state["step"] == "noon_return" and \
+                    text == "خرج ظهراً وعاد":
+                state = dict(state, step="noon_exit_time")
+                self.states[chat_id] = state
+                self.send(chat_id,
+                          "%d — %s: متى خرج ظهراً؟ اضغط «12:00 "
+                          "ظهراً» أو اكتب الوقت ساعة:دقائق، ثم "
+                          "يُسجل دخوله العصرية بوقت رسالتك %s."
+                          % (number, emp_name,
+                             state["entry_time"]),
+                          buttons=[[("12:00 ظهراً", "noon12")],
+                                   [("✖ إلغاء", "cancel")]])
+                return
+            if state["step"] == "noon_exit_time":
+                exit_time = ("12:00" if text == "12:00 ظهراً"
+                             else parse_clock_time(text))
+                if not exit_time:
+                    self.send(chat_id,
+                              "⚠️ الوقت غير صحيح. اكتب وقت خروج "
+                              "الظهر ساعة:دقائق أو اضغط «12:00 "
+                              "ظهراً»:",
+                              buttons=[[("12:00 ظهراً", "noon12")],
+                                       [("✖ إلغاء", "cancel")]])
+                    return
+                self._noon_apply(chat_id, state, exit_time)
+                return
+            self.send(chat_id,
+                      "اختر: «خرج ظهراً وعاد» أو «بقي داخلاً».",
+                      buttons=[[("خرج ظهراً وعاد", "noon_return")],
+                               [("بقي داخلاً", "noon_stay")]])
+            return
+        if state and state.get("step") in (
+                "punch", "bulk_exit", "bulk_kind", "bulk_numbers") \
+                and text in ("دوام اليوم الاستثنائي", "دخول جماعي",
+                             "خروج جماعي", "غياب جماعي", "تعديل",
+                             "الأسماء", "المزيد", "الرئيسية",
+                             "لم يحضروا", "من لم يخرج", "ملخص",
+                             "إضافة عامل", "تغيير الشفت", "جماعي"):
+            # زر قائمة أثناء الدخول/الخروج لا يُبتلع كرقم عامل
+            self.states.pop(chat_id, None)
+            state = None
         if state and str(state.get("step", "")).startswith("today_"):
             if text in ("الرئيسية", "إلغاء", "انتهاء"):
                 self.states.pop(chat_id, None)
@@ -5102,41 +5893,26 @@ class Bot:
                 return
             numbers = [int(n) for n in re.findall(r"\d{4}", text)]
             if numbers:
-                done, skipped, early = [], [], []
                 supervisor = self.settings.get("names", {}).get(
                     str(chat_id), "مشرف")
-                day = self._today().day
-                self.data.begin_batch()
-                for number in numbers:
-                    found = False
-                    for i, emp in enumerate(self.data.employees):
-                        if emp_number(i) == number and emp.get(
-                                "name", "").strip():
-                            found = True
-                            label = self.data.punch(
-                                i, "out", day, time_text,
-                                source="البوت — %s" % supervisor)
-                            if label is None:
-                                skipped.append(
-                                    "%d %s (%s)" % (
-                                        number, emp["name"],
-                                        self.data.exit_reject_reason(
-                                            i, day)))
-                            else:
-                                state["count"] = state.get("count", 0) + 1
-                                done.append("%d %s %s"
-                                            % (number, emp["name"], label))
-                                if self.data.early_exit(i, day, time_text):
-                                    early.append((i, number, day))
-                            break
-                    if not found:
-                        skipped.append("%d (لا يوجد عامل)" % number)
-                self.data.end_batch()
+                today = self._today()
+                day = today.day
+                outcome = self._bulk_punch(
+                    numbers, "out", day, time_text, supervisor)
+                if outcome is None:
+                    self.send(chat_id,
+                              "⚠️ لم يُحفظ الخروج الجماعي، أعد "
+                              "الإرسال. لم يُسجل شيء.",
+                              buttons=[[("✔ انتهاء", "finish")]])
+                    return
+                done, skipped, early = outcome
+                state["count"] = state.get("count", 0) + len(done)
                 self.on_change()
                 lines = []
                 if done:
-                    lines.append("🔴 خرج الساعة %s:\n%s"
-                                 % (time_text, "\n".join(done)))
+                    lines.append("🔴 خرج يوم %d (%d/%d) الساعة %s:\n%s"
+                                 % (day, today.month, today.year,
+                                    time_text, "\n".join(done)))
                 if skipped:
                     lines.append("⚠️ لم يُسجل:\n%s" % "\n".join(skipped))
                 lines.append("المجموع %d." % state.get("count", 0))
@@ -5506,39 +6282,25 @@ class Bot:
                 return
             numbers = [int(n) for n in re.findall(r"\d{4}", text)]
             if numbers:
-                done, skipped, missing = [], [], []
-                self.data.begin_batch()
-                for number in numbers:
-                    found = False
-                    for i, emp in enumerate(self.data.employees):
-                        if emp_number(i) == number and emp.get(
-                                "name", "").strip():
-                            found = True
-                            existing = emp.get("days", {}).get(
-                                str(state["day"]), "")
-                            if existing:
-                                skipped.append("%d %s (%s)"
-                                               % (number, emp["name"],
-                                                  existing))
-                            else:
-                                supervisor = self.settings.get(
-                                    "names", {}).get(str(chat_id), "مشرف")
-                                self.data.set_status(
-                                    emp, state["day"], "حاضر",
-                                    source="البوت — %s" % supervisor,
-                                    number=number, time_text=time_text)
-                                state["count"] = state.get("count", 0) + 1
-                                done.append("%d %s" % (number,
-                                                       emp["name"]))
-                            break
-                    if not found:
-                        missing.append(str(number))
-                self.data.end_batch()
+                supervisor = self.settings.get("names", {}).get(
+                    str(chat_id), "مشرف")
+                outcome = self._bulk_status(
+                    numbers, state["day"], "حاضر", time_text,
+                    supervisor)
+                if outcome is None:
+                    self.send(chat_id,
+                              "⚠️ لم يُحفظ التحضير الجماعي، أعد "
+                              "الإرسال. لم يُسجل شيء.",
+                              buttons=[[("✔ انتهاء", "finish")]])
+                    return
+                done, skipped, missing = outcome
+                state["count"] = state.get("count", 0) + len(done)
                 self.on_change()
                 lines = []
                 if done:
-                    lines.append("✓ حُضّر حاضراً الساعة %s:\n%s"
-                                 % (time_text, "\n".join(done)))
+                    lines.append("✓ حُضّر حاضراً يوم %d الساعة %s:\n%s"
+                                 % (state["day"], time_text,
+                                    "\n".join(done)))
                 if skipped:
                     lines.append("⚠️ محضّر من قبل ولن يتكرر:\n%s"
                                  % "\n".join(skipped))
@@ -5596,59 +6358,50 @@ class Bot:
                 return
             numbers = [int(n) for n in re.findall(r"\d{4}", text)]
             if numbers:
-                done, skipped = [], []
                 supervisor = self.settings.get("names", {}).get(
                     str(chat_id), "مشرف")
-                day = self._today().day
-                self.data.begin_batch()
-                for number in numbers:
-                    found = False
-                    for i, emp in enumerate(self.data.employees):
-                        if emp_number(i) == number and emp.get(
-                                "name", "").strip():
-                            found = True
-                            if state["kind"] == "in":
-                                label = self.data.punch(
-                                    i, "in", day, time_text,
-                                    source="البوت — %s" % supervisor)
-                                if label is None:
-                                    skipped.append(
-                                        "%d %s (دخوله مسجل من قبل)"
-                                        % (number, emp["name"]))
-                                else:
-                                    state["count"] += 1
-                                    done.append("%d %s %s"
-                                                % (number, emp["name"],
-                                                   label))
-                            else:
-                                if emp.get("days", {}).get(str(day)):
-                                    skipped.append(
-                                        "%d %s (محضّر من قبل: %s)"
-                                        % (number, emp["name"],
-                                           emp["days"][str(day)]))
-                                else:
-                                    self.data.set_status(
-                                        emp, day, "غائب",
-                                        source="البوت — %s" % supervisor,
-                                        number=number, time_text=time_text)
-                                    state["count"] += 1
-                                    done.append("%d %s غائب"
-                                                % (number, emp["name"]))
-                            break
-                    if not found:
-                        skipped.append("%d (لا يوجد عامل)" % number)
-                self.data.end_batch()
+                today = self._today()
+                day = today.day
+                if state["kind"] == "in":
+                    outcome = self._bulk_punch(
+                        numbers, "in", day, time_text, supervisor)
+                    if outcome is None:
+                        self.send(chat_id,
+                                  "⚠️ لم يُحفظ الدخول الجماعي، أعد "
+                                  "الإرسال. لم يُسجل شيء.",
+                                  buttons=[[("✔ انتهاء", "finish")]])
+                        return
+                    done, skipped, _early = outcome
+                else:
+                    outcome = self._bulk_status(
+                        numbers, day, "غائب", time_text, supervisor)
+                    if outcome is None:
+                        self.send(chat_id,
+                                  "⚠️ لم يُحفظ الغياب الجماعي، أعد "
+                                  "الإرسال. لم يُسجل شيء.",
+                                  buttons=[[("✔ انتهاء", "finish")]])
+                        return
+                    done, skipped, missing = outcome
+                    skipped += ["%s (لا يوجد عامل)" % n
+                                for n in missing]
+                    done = [d + " غائب" for d in done]
+                state["count"] = state.get("count", 0) + len(done)
                 self.on_change()
                 lines = []
                 if done:
-                    lines.append("✓ الساعة %s:\n%s"
-                                 % (time_text, "\n".join(done)))
+                    lines.append("✓ يوم %d (%d/%d) الساعة %s:\n%s"
+                                 % (day, today.month, today.year,
+                                    time_text, "\n".join(done)))
                 if skipped:
                     lines.append("⚠️ لم يُسجل:\n%s" % "\n".join(skipped))
                 lines.append("المجموع %d. أرسل أرقاماً أخرى أو "
                              "«✔ انتهاء»." % state.get("count", 0))
                 self.send(chat_id, "\n".join(lines),
                           buttons=[[("✔ انتهاء", "finish")]])
+                if getattr(self, "_noon_candidates", None):
+                    self._noon_prompt(
+                        chat_id, self._noon_candidates, time_text)
+                    self._noon_candidates = []
                 return
             self.send(chat_id, "أرسل أرقام العمال، أو «✔ انتهاء».",
                       buttons=[[("✔ انتهاء", "finish")]])
@@ -5830,10 +6583,115 @@ class Bot:
         self.send(chat_id, "أرسل رقم العامل فقط للتحضير، أو اضغط زراً:",
                   buttons=self.main_buttons(chat_id))
 
+    def _noon_prompt(self, chat_id, queue, entry_time):
+        """عامل شفتان داخل منذ الصباح بلا خروج ظهر وحاول
+        المشرف دخوله العصري: سبب واضح وخيار فوري، لا رفض صامت."""
+        queue = list(queue)
+        number = queue[0]
+        idx = number - NUMBER_BASE
+        today = self._today()
+        with self.data.period_context(today):
+            emp = self.data.employees[idx]
+            in1 = self.data.noon_return_candidate(
+                idx, today.day, entry_time) or ""
+            name = emp["name"]
+        self.states[chat_id] = {
+            "step": "noon_return", "queue": queue,
+            "entry_time": entry_time, "name": name, "in1": in1}
+        self.send(chat_id,
+                  "⚠️ %d — %s داخل منذ %s ولم يُسجل خروجه ظهراً، "
+                  "فلا دخول عصرية له قبل حسم خروجه الظهر.\n"
+                  "إن كان خرج ظهراً وعاد العصرية اضغط «خرج ظهراً "
+                  "وعاد» فيُسجل خروج ظهر ثم دخوله العصرية بوقت "
+                  "رسالتك %s. وإن بقي داخلاً اضغط «بقي داخلاً» "
+                  "فيبقى كما هو."
+                  % (number, name, in1, entry_time),
+                  buttons=[[("خرج ظهراً وعاد", "noon_return")],
+                           [("بقي داخلاً", "noon_stay")]])
+
+    def _noon_next(self, chat_id, state):
+        queue = state.get("queue", [])[1:]
+        if queue:
+            self._noon_prompt(chat_id, queue, state["entry_time"])
+        else:
+            self.states.pop(chat_id, None)
+
+    def _noon_apply(self, chat_id, state, exit_time):
+        with self.data.period_context(self._today()):
+            self._noon_apply_inner(chat_id, state, exit_time)
+
+    def _noon_apply_inner(self, chat_id, state, exit_time):
+        number = state["queue"][0]
+        idx = number - NUMBER_BASE
+        emp = self.data.employees[idx]
+        today = self._today()
+        day = today.day
+        supervisor = self.settings.get("names", {}).get(
+            str(chat_id), "مشرف")
+        source = "البوت — %s" % supervisor
+        in1 = emp.get("punches", {}).get(str(day), {}).get("in1", "")
+        if not (in1 < exit_time < state["entry_time"]):
+            self.send(chat_id,
+                      "⚠️ وقت خروج الظهر يجب أن يكون بعد دخوله "
+                      "الصباحي %s وقبل دخوله العصرية %s. اكتبه "
+                      "ساعة:دقائق أو اضغط «12:00 ظهراً»:"
+                      % (in1, state["entry_time"]),
+                      buttons=[[("12:00 ظهراً", "noon12")],
+                               [("✖ إلغاء", "cancel")]])
+            return
+        snapshot = copy.deepcopy(emp)
+        try:
+            with self.data.batch():
+                out = self.data.punch_verified(
+                    idx, "out", day, exit_time, source=source,
+                    date=today)
+                if not out["ok"]:
+                    raise SaveError(out["reason"])
+                entered = self.data.punch_verified(
+                    idx, "in", day, state["entry_time"],
+                    source=source, date=today)
+                if not entered["ok"]:
+                    raise SaveError(entered["reason"])
+                self.data.log(
+                    "خرج ظهراً وعاد رقم %d — %s — يوم %d: خروج "
+                    "ظهر %s ثم دخول عصرية %s"
+                    % (number, emp["name"], day, exit_time,
+                       state["entry_time"]), source)
+        except SaveError:
+            self.data.employees[idx] = snapshot
+            self.data._set_baseline()
+            self.send(chat_id,
+                      "⚠️ لم يُحفظ خروج ظهر ودخول عصرية %d — %s، "
+                      "أعد الإرسال. لم يُسجل شيء."
+                      % (number, emp["name"]),
+                      buttons=self.main_buttons(chat_id))
+            self.states.pop(chat_id, None)
+            return
+        bad = self.data.verify_many_on_disk(
+            [(idx, day, "out", exit_time, None),
+             (idx, day, "in", state["entry_time"], None)], date=today)
+        if bad:
+            self.send(chat_id,
+                      "⚠️ لم يُحفظ خروج ظهر ودخول عصرية %d — %s، "
+                      "أعد الإرسال." % (number, emp["name"]),
+                      buttons=self.main_buttons(chat_id))
+            self.states.pop(chat_id, None)
+            return
+        self.on_change()
+        self.send(chat_id,
+                  "✓ %d — %s — يوم %d (%d/%d): سُجل خروجه ظهراً "
+                  "%s ثم دخوله العصرية %s."
+                  % (number, emp["name"], day, today.month,
+                     today.year, arabic_clock(exit_time),
+                     arabic_clock(state["entry_time"])),
+                  buttons=self.main_buttons(chat_id))
+        self._noon_next(chat_id, state)
+
     def _punch_number(self, chat_id, state, number, time_text):
         for i, emp in enumerate(self.data.employees):
             if emp_number(i) == number and emp.get("name", "").strip():
-                if self.data.shift_of(i) is None:
+                if self.data.shift_of(i) is None and not \
+                        today_exception_of(emp, self._today().day):
                     self.states[chat_id] = {
                         "step": "choose_shift", "idx": i,
                         "number": number, "kind": state["kind"],
@@ -5848,57 +6706,82 @@ class Bot:
                     return
                 supervisor = self.settings.get("names", {}).get(
                     str(chat_id), "مشرف")
-                day = self._today().day
-                label = self.data.punch(
-                    i, state["kind"], day, time_text,
-                    source="البوت — %s" % supervisor)
-                if label is None:
+                today = self._today()
+                day = today.day
+                try:
+                    result = self.data.punch_verified(
+                        i, state["kind"], day, time_text,
+                        source="البوت — %s" % supervisor, date=today)
+                except SaveError:
                     self.send(chat_id,
-                              "%d — %s: لا يوجد %s متاح له الآن "
-                              "(مسجل من قبل أو بلا دخول)."
-                              % (number, emp["name"],
-                                 "دخول" if state["kind"] == "in"
-                                 else "خروج"),
+                              "⚠️ لم يُحفظ %s %d — %s، أعد الإرسال. "
+                              "لم يُسجل شيء."
+                              % ("دخول" if state["kind"] == "in"
+                                 else "خروج", number, emp["name"]),
                               buttons=[[("✔ انتهاء", "finish")]])
                     return
+                if not result["ok"]:
+                    if state["kind"] == "in" and \
+                            self.data.noon_return_candidate(
+                                i, day, time_text):
+                        self._noon_prompt(chat_id, [number],
+                                          time_text)
+                        return
+                    self.send(chat_id,
+                              "⚠️ لم يُسجل %s %d — %s — يوم %d "
+                              "(%d/%d): %s."
+                              % ("دخول" if state["kind"] == "in"
+                                 else "خروج", number, emp["name"],
+                                 day, today.month, today.year,
+                                 result["reason"]),
+                              buttons=[[("✔ انتهاء", "finish")]])
+                    return
+                label = result["label"]
                 state["count"] = state.get("count", 0) + 1
                 self.on_change()
                 if (state["kind"] == "out"
-                        and self.data.early_exit(i, day, time_text)):
+                        and self.data.early_exit(
+                            i, result["day"], time_text)):
                     self.states[chat_id] = {
                         "step": "exit_reason",
-                        "queue": [(i, number, day)], "back": "punch",
-                        "count": state["count"]}
+                        "queue": [(i, number, result["day"])],
+                        "back": "punch", "count": state["count"]}
                     self.send(chat_id,
-                              "✓ %d — %s %s الساعة %s، لكنه خرج قبل "
-                              "انتهاء دوامه. ما السبب؟ اكتبه وسيُحفظ "
-                              "في ملف العامل:"
-                              % (number, emp["name"], label, time_text))
+                              "✓ %d — %s %s يوم %d الساعة %s، لكنه "
+                              "خرج قبل انتهاء دوامه. ما السبب؟ اكتبه "
+                              "وسيُحفظ في ملف العامل:"
+                              % (number, emp["name"], label,
+                                 result["day"], time_text))
                     return
                 self.send(chat_id,
-                          "✓ %d — %s (%s) %s الساعة %s (المجموع %d). "
-                          "التالي أو «✔ انتهاء»."
+                          "✓ %d — %s (%s) %s يوم %d (%d/%d) "
+                          "الساعة %s (المجموع %d). التالي أو "
+                          "«✔ انتهاء»."
                           % (number, emp["name"],
-                             self.data.day_shift_label(
-                                 i, self._today().day),
-                             label, arabic_clock(time_text),
+                             self.data.day_shift_label(i, day),
+                             label, result["day"], today.month,
+                             today.year, arabic_clock(time_text),
                              state["count"]),
                           buttons=[[("✔ انتهاء", "finish")]])
                 return
         self.send(chat_id, "لا يوجد عامل برقم %d." % number,
                   buttons=[[("✔ انتهاء", "finish")]])
 
-    def handle_photo(self, chat_id, file_id, time_text=""):
+    def handle_photo(self, chat_id, file_id, time_text="",
+                     msg_date=None, update_id=None):
         # التنزيل والقراءة في الخلفية، وتعديل حالة المشرف
         # والتسجيل في طابور المعالجة الرئيسي وحده: مشرفان
         # معاً لا تتزاحم حالتاهما ولا تحبس صورة رسائل الآخر
         with self._photo_sem:
-            self._handle_photo_bg(chat_id, file_id, time_text)
+            self._handle_photo_bg(chat_id, file_id, time_text,
+                                  msg_date, update_id)
 
-    def _handle_photo_bg(self, chat_id, file_id, time_text=""):
+    def _handle_photo_bg(self, chat_id, file_id, time_text="",
+                         msg_date=None, update_id=None):
         if chat_id not in self.settings.setdefault("supervisors", []):
             self.send(chat_id, "هذا بوت كشف الأجانب للمشرفين فقط.\n"
                                "أرسل كود المشرفين للربط.")
+            self.queue.put(("ack", update_id))
             return
         if not time_text:
             time_text = self._now().strftime("%H:%M")
@@ -5940,11 +6823,13 @@ class Bot:
         except Exception as exc:
             self.send(chat_id, "تعذرت قراءة صورة الكرت.\n%s" % exc,
                       buttons=self.main_buttons(chat_id))
+            self.queue.put(("ack", update_id))
             return
         if number is None:
             self.send(chat_id, "لم أقرأ رقماً واضحاً في الصورة. أعد "
                                "تصوير الكرت أو اكتب الرقم.",
                       buttons=self.main_buttons(chat_id))
+            self.queue.put(("ack", update_id))
             return
         name = ""
         for i, emp in enumerate(self.data.employees):
@@ -5954,10 +6839,24 @@ class Bot:
         if not name:
             self.send(chat_id, "قرأت الرقم %d ولا يوجد عامل بهذا الرقم."
                       % number, buttons=self.main_buttons(chat_id))
+            self.queue.put(("ack", update_id))
             return
-        self.queue.put(("photo_done", chat_id, number, time_text))
+        self.queue.put(("photo_done", chat_id, number, time_text,
+                        msg_date, update_id))
 
-    def photo_done(self, chat_id, number, time_text):
+    def photo_done(self, chat_id, number, time_text, msg_date=None):
+        date = msg_date or self._today()
+        if isinstance(date, str):
+            date = datetime.date.fromisoformat(date)
+        prev_date = getattr(self._local, "date", None)
+        self._local.date = date
+        try:
+            with self.data.period_context(date):
+                return self._photo_done_inner(chat_id, number, time_text)
+        finally:
+            self._local.date = prev_date
+
+    def _photo_done_inner(self, chat_id, number, time_text):
         name = ""
         for i, emp in enumerate(self.data.employees):
             if emp_number(i) == number:
@@ -6008,6 +6907,12 @@ class Bot:
 
     def handle_callback(self, chat_id, data, callback_id="",
                         message_id=None, time_text=""):
+        with self.data.period_context(self._today()):
+            return self._handle_callback_inner(
+                chat_id, data, callback_id, message_id, time_text)
+
+    def _handle_callback_inner(self, chat_id, data, callback_id="",
+                               message_id=None, time_text=""):
         if not time_text:
             time_text = self._now().strftime("%H:%M")
         if str(data).startswith("noshift:"):
@@ -6510,9 +7415,13 @@ class App(tk.Tk):
         try:
             self.data.save()
             target = os.path.abspath(__file__)
-            temp = target + ".new"
-            with open(temp, "wb") as fh:
+            fd, temp = tempfile.mkstemp(
+                prefix="attendance_sheet_2.", suffix=".new",
+                dir=os.path.dirname(target))
+            with os.fdopen(fd, "wb") as fh:
                 fh.write(code)
+                fh.flush()
+                os.fsync(fh.fileno())
             os.replace(temp, target)
             self.data.log("تحديث تلقائي من GitHub إلى نسخة %s" % remote)
             self.bot_status.set("وصل تحديث %s، إعادة التشغيل..." % remote)
@@ -6549,10 +7458,7 @@ class App(tk.Tk):
     def _cloud_save_settings(self, settings):
         settings = {k: v for k, v in settings.items()
                     if k != "password"}  # لا تُحفظ كلمة المرور أبداً
-        tmp = CLOUD_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(settings, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, CLOUD_FILE)
+        _atomic_write_json(CLOUD_FILE, settings, indent=2)
 
     def _cloud_status_text(self):
         st = self._cloud_settings()
@@ -7259,6 +8165,52 @@ class App(tk.Tk):
                 "استثناء العمل الليلي",
                 "لا يوجد استثناء عمل ليلي لهذا العامل.")
 
+    def _schedule_result_dialog(self, idx, day, headline):
+        """نتيجة ضبط الدوام في اللوحة: توضح أن الدخول لم يُسجل
+        بعد وتتيح تحضيره فوراً إن كان حاضراً اليوم."""
+        emp = self.data.employees[idx]
+        text = self.bot._today_result_text(idx, day, headline)
+        win = tk.Toplevel(self)
+        win.title("دوام اليوم")
+        win.geometry("470x300")
+        win.transient(self)
+        tk.Label(win, text=text, font=("Segoe UI", 12),
+                 wraplength=430, justify="right").pack(pady=(16, 10))
+        entered = self.bot._entered(idx, day)
+        is_today = (period_date(self.data.year, self.data.month, day)
+                    == datetime.date.today())
+        if not entered and is_today:
+            def enter_now():
+                now = datetime.datetime.now().strftime("%H:%M")
+                try:
+                    result = self.data.punch_verified(
+                        idx, "in", day, now, source="البرنامج",
+                        date=datetime.date.today())
+                except SaveError:
+                    messagebox.showwarning(
+                        "دوام اليوم",
+                        "⚠️ لم يُحفظ دخوله، أعد المحاولة. "
+                        "لم يُسجل شيء.", parent=win)
+                    return
+                win.destroy()
+                self._refresh_after_today(day)
+                if result["ok"]:
+                    messagebox.showinfo(
+                        "دوام اليوم",
+                        "✓ %d — %s %s يوم %d الساعة %s"
+                        % (emp_number(idx), emp["name"],
+                           result["label"], day,
+                           arabic_clock(now)))
+                else:
+                    messagebox.showwarning(
+                        "دوام اليوم",
+                        "⚠️ لم يُسجل دخوله: %s." % result["reason"])
+            tk.Button(win, text="🟢 حضّر دخوله الآن",
+                      font=("Segoe UI", 13, "bold"),
+                      command=enter_now).pack(pady=6)
+        tk.Button(win, text="إغلاق", font=("Segoe UI", 12),
+                  command=win.destroy).pack(pady=6)
+
     def _today_dialog(self, idx, day):
         """حوار «دوام اليوم» من خلية العامل: شفت واحد/شفتان اليوم،
         عمل ليلاً، وقت يدوي بداية ونهاية، أو إلغاء والرجوع
@@ -7283,15 +8235,13 @@ class App(tk.Tk):
         def done(headline):
             win.destroy()
             self._refresh_after_today(day)
-            messagebox.showinfo(
-                "دوام اليوم",
-                self.bot._today_result_text(idx, day, headline))
+            self._schedule_result_dialog(idx, day, headline)
 
         def apply_type(sched_type):
             record = self.data.set_day_schedule(
                 idx, day, sched_type, by="البرنامج",
                 source="البرنامج")
-            done("سُجّل %s ✓" % day_schedule_text(record))
+            done("ضُبط دوامه: %s" % day_schedule_text(record))
 
         row = tk.Frame(win)
         row.pack(pady=8)
@@ -7321,7 +8271,7 @@ class App(tk.Tk):
                 return
             exc = self.data.set_night_exception(
                 idx, day, end, by="البرنامج", source="البرنامج")
-            done("🌙 سُجّل %s ✓" % night_exception_text(exc))
+            done("🌙 ضُبط دوامه: %s" % night_exception_text(exc))
 
         quick = tk.Frame(win)
         quick.pack(pady=4)
@@ -7371,7 +8321,7 @@ class App(tk.Tk):
                     "البداية، مثل 14:00 إلى 22:00 أو 2 ظهراً "
                     "إلى 10 ليلاً. لم يُسجل شيء.", parent=win)
                 return
-            done("سُجّل %s ✓" % day_schedule_text(record))
+            done("ضُبط دوامه: %s" % day_schedule_text(record))
 
         tk.Button(win, text="حفظ الوقت اليدوي",
                   font=("Segoe UI", 12, "bold"),
@@ -7380,7 +8330,7 @@ class App(tk.Tk):
             def apply_cancel():
                 self.data.cancel_today_schedule(
                     idx, day, source="البرنامج")
-                done("أُلغي دوام اليوم ورجع لشفته الأصلي ✓")
+                done("أُلغي دوام اليوم ورجع لشفته الأصلي")
             tk.Button(win, text="إلغاء دوام اليوم والرجوع "
                                 "للشفت الأصلي",
                       font=("Segoe UI", 11, "bold"),
@@ -7548,10 +8498,20 @@ class App(tk.Tk):
                     "لم يُسجل شيء.",
                     parent=win)
                 return
-            self.data.set_night_exception(idx, day, end, by="البرنامج",
-                                          source="البرنامج")
+            try:
+                exc = self.data.set_night_exception(
+                    idx, day, end, by="البرنامج", source="البرنامج")
+            except SaveError:
+                messagebox.showwarning(
+                    "🌙 عمل ليلاً",
+                    "⚠️ لم يُحفظ العمل الليلي، أعد المحاولة. "
+                    "لم يُسجل شيء.", parent=win)
+                return
             win.destroy()
             self._refresh_after_night(day)
+            self._schedule_result_dialog(
+                idx, day, "🌙 ضُبط دوامه: %s"
+                % night_exception_text(exc))
 
         quick = tk.Frame(win)
         quick.pack(pady=8)
@@ -7712,10 +8672,16 @@ class App(tk.Tk):
     def _set_cell(self, idx, day, status):
         if self._period_locked() and not self._unlock_period():
             return
-        self.data.set_status(
-            self.data.employees[idx], day, status,
-            number=emp_number(idx),
-            time_text=datetime.datetime.now().strftime("%H:%M"))
+        try:
+            self.data.set_status(
+                self.data.employees[idx], day, status,
+                number=emp_number(idx),
+                time_text=datetime.datetime.now().strftime("%H:%M"))
+        except SaveError:
+            messagebox.showwarning(
+                "كشف التحضير",
+                "⚠️ لم يُحفظ التحضير، أعد المحاولة. لم يُسجل شيء.")
+            self.data.refresh_if_changed()
         self._draw_visible()
         self._summary()
 
@@ -8806,35 +9772,46 @@ class App(tk.Tk):
 
     def _drain_bot_queue(self):
         # خطأ في رسالة لا يوقف تصريف الطابور أبداً، وعدد محدود
-        # في كل دورة حتى تتنفس الواجهة بين الرسائل
+        # في كل دورة حتى تتنفس الواجهة بين الرسائل. offset يتقدم
+        # بعد معالجة كل رسالة فقط، لا قبلها.
         try:
             for _ in range(20):
                 try:
                     item = self.bot.queue.get_nowait()
                 except queue.Empty:
                     break
+                update_id = None
                 try:
-                    if item and item[0] == "photo":
-                        # تنزيل الصورة وقراءتها في الخلفية: لا حبس
+                    if item and item[0] == "ack":
+                        self.bot.ack_offset(item[1])
+                    elif item and item[0] == "photo":
+                        update_id = item[5] if len(item) > 5 else None
                         threading.Thread(
                             target=self.bot.handle_photo,
-                            args=(item[1], item[2], item[3]),
+                            args=(item[1], item[2], item[3],
+                                  item[4] if len(item) > 4 else None,
+                                  update_id),
                             daemon=True).start()
+                        update_id = None  # يُؤكد بعد photo_done
                     elif item and item[0] == "photo_done":
-                        self.bot.photo_done(item[1], item[2], item[3])
+                        update_id = item[5] if len(item) > 5 else None
+                        self.bot.photo_done(
+                            item[1], item[2], item[3],
+                            item[4] if len(item) > 4 else None)
                     elif item and item[0] == "cb":
+                        update_id = item[6] if len(item) > 6 else None
                         self.bot.handle_callback(
                             item[1], item[2], item[3],
                             item[4] if len(item) > 4 else None,
                             item[5] if len(item) > 5 else "")
                     else:
                         chat_id, text, name = item[:3]
+                        update_id = item[5] if len(item) > 5 else None
                         self.bot.handle(
                             chat_id, text, name,
-                            time_text=item[3] if len(item) > 3 else "")
-                except Exception:
-                    # خطأ رسالة لا يصمت البوت أبداً: يُحفظ ما تم،
-                    # ويُرد على المشرف، وتستمر الرسائل التالية
+                            time_text=item[3] if len(item) > 3 else "",
+                            msg_date=item[4] if len(item) > 4 else None)
+                except Exception as exc:
                     try:
                         import traceback
                         with open(os.path.join(
@@ -8853,14 +9830,23 @@ class App(tk.Tk):
                         self.data._batch_depth = 0
                     try:
                         chat_id = (item[1] if item and item[0] in
-                                   ("photo", "cb") else item[0])
+                                   ("photo", "photo_done", "cb")
+                                   else item[0])
+                        if isinstance(exc, SaveError):
+                            text = ("⚠️ لم يُحفظ طلبك، أعد الإرسال. "
+                                    "لم يُسجل شيء.")
+                        else:
+                            text = ("⚠️ حدث خطأ أثناء تنفيذ طلبك ولم "
+                                    "يكتمل. أعد إرساله، وإن تكرر "
+                                    "أخبر المدير.")
                         self.bot.send(
-                            chat_id,
-                            "⚠️ حدث خطأ أثناء تنفيذ طلبك ولم يكتمل. "
-                            "أعد إرساله، وإن تكرر أخبر المدير.",
+                            chat_id, text,
                             buttons=self.bot.main_buttons(chat_id))
                     except Exception:
                         pass
+                finally:
+                    if update_id:
+                        self.bot.ack_offset(update_id)
         except Exception:
             pass
         pdf_queue = getattr(self, "_pdf_queue", None)
