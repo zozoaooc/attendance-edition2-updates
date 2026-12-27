@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.75"
+EDITION2_VERSION = "2.76"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
                      "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
@@ -429,21 +429,72 @@ class Data:
                 return {}
         return {}
 
-    def set_shifts(self, idx, value):
-        """حفظ شفتات العامل في ملف خاص بها حتى لا تضيع بأي حفظ آخر."""
-        mapping = self.shifts_map()
-        mapping[str(emp_number(idx))] = int(value)
+    def _save_shifts_map(self, mapping):
         tmp = SHIFTS_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(mapping, f, ensure_ascii=False, indent=2)
         os.replace(tmp, SHIFTS_FILE)
+
+    def set_shifts(self, idx, value, by=None):
+        """حفظ شفتات العامل في ملف خاص بها حتى لا تضيع بأي حفظ آخر.
+        اسم من عيّن الشفت يُحفظ معه في الملف نفسه (المزامن سحابياً)
+        حتى يظهر لمن يكرر الاختيار ولو بعد إعادة تشغيل."""
+        mapping = self.shifts_map()
+        mapping[str(emp_number(idx))] = int(value)
+        if by:
+            assigned = mapping.get("_assigned_by")
+            if not isinstance(assigned, dict):
+                assigned = {}
+            assigned[str(emp_number(idx))] = by
+            mapping["_assigned_by"] = assigned
+        self._save_shifts_map(mapping)
         self.employees[idx]["shifts"] = int(value)
         self.save()
 
     def shift_of(self, idx):
         """شفت العامل المضبوط له، أو None إن لم يُضبط بعد."""
         value = self.shifts_map().get(str(emp_number(idx)))
-        return int(value) if value else None
+        return int(value) if value in (1, 2) else None
+
+    def shift_assigned_by(self, idx):
+        """اسم المشرف الذي عيّن شفت العامل، أو '' إن لم يُعرف."""
+        assigned = self.shifts_map().get("_assigned_by")
+        if isinstance(assigned, dict):
+            return assigned.get(str(emp_number(idx)), "") or ""
+        return ""
+
+    def clear_shift(self, idx):
+        """تفريغ شفت خانة ومن عيّنه وعلامة إشعاره: العامل الجديد
+        على الرقم نفسه لا يرث شفت من قبله."""
+        mapping = self.shifts_map()
+        mapping.pop(str(emp_number(idx)), None)
+        for key in ("_assigned_by", "_no_shift_notified"):
+            meta = mapping.get(key)
+            if isinstance(meta, dict):
+                meta.pop(str(emp_number(idx)), None)
+        self._save_shifts_map(mapping)
+
+    def no_shift_notified(self, idx, name):
+        """هل أُرسل إشعار بلا شفت لهذا العامل بهذا الاسم من قبل؟"""
+        notified = self.shifts_map().get("_no_shift_notified")
+        return (isinstance(notified, dict)
+                and notified.get(str(emp_number(idx))) == name)
+
+    def mark_no_shift_notified(self, idx, name):
+        mapping = self.shifts_map()
+        notified = mapping.get("_no_shift_notified")
+        if not isinstance(notified, dict):
+            notified = {}
+        notified[str(emp_number(idx))] = name
+        mapping["_no_shift_notified"] = notified
+        self._save_shifts_map(mapping)
+
+    def unmark_no_shift_notified(self, idx):
+        mapping = self.shifts_map()
+        notified = mapping.get("_no_shift_notified")
+        if isinstance(notified, dict):
+            notified.pop(str(emp_number(idx)), None)
+            self._save_shifts_map(mapping)
 
     def shift_label(self, idx):
         value = self.shift_of(idx)
@@ -453,8 +504,9 @@ class Data:
     def apply_shifts(self):
         mapping = self.shifts_map()
         for i, emp in enumerate(self.employees):
-            if str(emp_number(i)) in mapping:
-                emp["shifts"] = int(mapping[str(emp_number(i))])
+            value = mapping.get(str(emp_number(i)))
+            if value in (1, 2):
+                emp["shifts"] = int(value)
 
     def _apply_roster(self, employees, names):
         """ترتيب كشف على أسماء كشف آخر، وحضور كل عامل يتبع اسمه."""
@@ -738,6 +790,7 @@ class Data:
         emp["name"] = ""
         emp["off"] = ""
         emp["days"] = {str(d): "" for d in period_days(self.year, self.month)}
+        self.clear_shift(idx)
         self.save()
         self.clear_worker_forward(name)
         self.log("تصفية رقم %d — %s" % (emp_number(idx), name))
@@ -751,12 +804,20 @@ class Data:
         empty = [e for e in self.employees
                  if not e.get("name", "").strip()]
         mapping = self.shifts_map()
-        new_mapping = {k: v for k, v in mapping.items()
-                       if k.startswith("_")}
+        new_mapping = {}
+        if mapping.get("_reset_2026_12_25"):
+            new_mapping["_reset_2026_12_25"] = mapping["_reset_2026_12_25"]
         for new_idx, (old_idx, _e) in enumerate(named):
             value = mapping.get(str(emp_number(old_idx)))
-            if value:
+            if value in (1, 2):
                 new_mapping[str(emp_number(new_idx))] = value
+            for key in ("_assigned_by", "_no_shift_notified"):
+                meta = mapping.get(key)
+                if isinstance(meta, dict) and str(
+                        emp_number(old_idx)) in meta:
+                    new_mapping.setdefault(key, {})[
+                        str(emp_number(new_idx))] = meta[
+                            str(emp_number(old_idx))]
         tmp = SHIFTS_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(new_mapping, f, ensure_ascii=False, indent=2)
@@ -793,7 +854,8 @@ class Data:
                   "date": datetime.date.today().isoformat(),
                   "period": period_key(self.year, self.month),
                   "off": emp.get("off", ""),
-                  "shifts": emp.get("shifts", 1),
+                  "shifts": self.shift_of(idx),
+                  "shift_assigned_by": self.shift_assigned_by(idx),
                   "days": dict(emp.get("days", {})),
                   "times": dict(emp.get("times", {})),
                   "punches": dict(emp.get("punches", {}))}
@@ -805,6 +867,7 @@ class Data:
         emp["days"] = {str(d): "" for d in period_days(self.year, self.month)}
         emp["times"] = {}
         emp["punches"] = {}
+        self.clear_shift(idx)
         self.save()
         self.clear_worker_forward(name)
         self.log("إزالة من الكشف رقم %d — %s" % (emp_number(idx), name))
@@ -824,9 +887,10 @@ class Data:
         if idx is None:
             return None
         emp = self.employees[idx]
+        self.clear_shift(idx)
         emp["name"] = record.get("name", "")
         emp["off"] = record.get("off", "")
-        emp["shifts"] = record.get("shifts", 1)
+        emp["shifts"] = record.get("shifts") or 1
         if record.get("period") == period_key(self.year, self.month):
             emp["days"] = dict(record.get("days", {}))
             emp["times"] = dict(record.get("times", {}))
@@ -839,13 +903,17 @@ class Data:
         removed.pop(pos)
         self._save_removed(removed)
         self.save()
+        if record.get("shifts") in (1, 2):
+            self.set_shifts(idx, record["shifts"],
+                            by=record.get("shift_assigned_by") or None)
         self.propagate_worker_forward(emp["name"], idx)
         self.log("إرجاع إلى الكشف رقم %d — %s"
                  % (emp_number(idx), emp["name"]))
         return emp_number(idx)
 
     def assign(self, idx, name):
-        """إعطاء رقم فارغ لعامل جديد."""
+        """إعطاء رقم فارغ لعامل جديد بلا شفت حتى يُعيَّن له."""
+        self.clear_shift(idx)
         emp = self.employees[idx]
         emp["name"] = name.strip()
         emp["off"] = ""
@@ -861,6 +929,7 @@ class Data:
         self.employees[idx]["off"] = ""
         self.employees[idx]["days"] = {
             str(d): "" for d in period_days(self.year, self.month)}
+        self.clear_shift(idx)
         self.save()
         self.clear_worker_forward(name)
         self.log("حذف اسم رقم %d — %s" % (emp_number(idx), name))
@@ -868,6 +937,8 @@ class Data:
     def rename(self, idx, name):
         old = self.employees[idx].get("name", "")
         self.employees[idx]["name"] = name.strip()
+        if self.no_shift_notified(idx, old.strip()):
+            self.mark_no_shift_notified(idx, name.strip())
         self.save()
         self.log("تعديل اسم رقم %d: %s ← %s"
                  % (emp_number(idx), old, name.strip()))
@@ -878,6 +949,23 @@ class Data:
             name = self.employees[idx].get("name", "")
             self.employees[idx], self.employees[other] = (
                 self.employees[other], self.employees[idx])
+            mapping = self.shifts_map()
+            a, b = str(emp_number(idx)), str(emp_number(other))
+            for meta_key in (None, "_assigned_by", "_no_shift_notified"):
+                store = mapping if meta_key is None else mapping.get(meta_key)
+                if not isinstance(store, dict):
+                    continue
+                va, vb = store.get(a), store.get(b)
+                if vb is None:
+                    store.pop(a, None)
+                else:
+                    store[a] = vb
+                if va is None:
+                    store.pop(b, None)
+                else:
+                    store[b] = va
+            self._save_shifts_map(mapping)
+            self.apply_shifts()
             self.save()
             self.log("تحريك %s من رقم %d إلى رقم %d"
                      % (name, emp_number(idx), emp_number(other)))
@@ -1340,6 +1428,66 @@ class Bot:
             return True
         except Exception:
             return False
+
+    # ---- إشعار العامل بلا شفت لكل المشرفين ----
+    def notify_no_shift(self, idx):
+        """إشعار فوري لكل المشرفين المرتبطين بعامل بلا شفت، بأزرار
+        داخل الرسالة. مرة واحدة لكل عامل: علامة الإشعار في ملف
+        الشفتات المزامن، فلا يتكرر بإعادة تشغيل ولا من جهاز آخر.
+        يرجع True إن أُرسل الآن."""
+        if not (0 <= idx < len(self.data.employees)):
+            return False
+        emp = self.data.employees[idx]
+        name = emp.get("name", "").strip()
+        if not name or self.data.shift_of(idx) is not None:
+            return False
+        if self.data.no_shift_notified(idx, name):
+            return False
+        targets = []
+        for chat_id in list(self.settings.get("supervisors", [])):
+            if str(chat_id) not in [str(t) for t in targets]:
+                targets.append(chat_id)
+        manager = self.settings.get("manager_id")
+        if manager and str(manager) not in [str(t) for t in targets]:
+            targets.append(manager)
+        if not targets or not self.settings.get("token", "").strip():
+            return False  # لا علامة: يُرسل متى ارتبط مشرف وشُغّل البوت
+        number = emp_number(idx)
+        # العلامة قبل الإرسال حتى لا يكرره جهاز آخر في اللحظة نفسها
+        self.data.mark_no_shift_notified(idx, name)
+        try:
+            self.data.save()
+        except Exception:
+            pass
+        sent = 0
+        for chat_id in targets:
+            message_id = self.send_inline(
+                chat_id,
+                "⚠️ عامل بلا شفت\n%d — %s\nحدد شفته:" % (number, name),
+                [[("شفت واحد", "noshift:%d:1" % number),
+                  ("شفتان", "noshift:%d:2" % number)]])
+            if message_id:
+                sent += 1
+        if not sent:
+            self.data.unmark_no_shift_notified(idx)
+            try:
+                self.data.save()
+            except Exception:
+                pass
+            return False
+        return True
+
+    def notify_existing_no_shift(self):
+        """الحاليون بلا شفت: إشعار مرة واحدة عند أول تشغيل بعد
+        التحديث، والعلامة تمنع التكرار عند كل إعادة تشغيل."""
+        count = 0
+        for idx in range(len(self.data.employees)):
+            try:
+                if self.notify_no_shift(idx):
+                    count += 1
+            except Exception:
+                pass
+        return count
 
     # ---- التحضير بالأسماء (أزرار داخل الرسالة، بصلاحية المدير) ----
     NAMES_TITLES = {"in": "تحضير بالأسماء", "out": "خروج بالأسماء",
@@ -1912,6 +2060,8 @@ class Bot:
             self.save_settings()
             threading.Thread(target=self.push_buttons_silent,
                              daemon=True).start()
+        threading.Thread(target=self.notify_existing_no_shift,
+                         daemon=True).start()
         threading.Thread(target=self._poll, daemon=True).start()
 
     def stop(self):
@@ -2111,9 +2261,23 @@ class Bot:
         if state and state.get("step") == "assign_shift":
             if text in ("شفت واحد", "شفتان"):
                 value = 2 if text == "شفتان" else 1
-                self.data.set_shifts(state["idx"], value)
-                supervisor = self.settings.get("names", {}).get(
-                    str(chat_id), "مشرف")
+                current = self.data.shift_of(state["idx"])
+                if current is not None:
+                    by = self.data.shift_assigned_by(state["idx"])
+                    self.states.pop(chat_id, None)
+                    self.send(chat_id,
+                              ("تم تعيين %s لهذا العامل من قبل "
+                               "المشرف %s" % (
+                                   "شفتين" if current == 2
+                                   else "شفت واحد", by)) if by else
+                              ("تم تعيين %s لهذا العامل من قبل "
+                               "مشرف آخر" % (
+                                   "شفتين" if current == 2
+                                   else "شفت واحد")),
+                              buttons=self.main_buttons(chat_id))
+                    return
+                supervisor = self.sup_name(chat_id)
+                self.data.set_shifts(state["idx"], value, by=supervisor)
                 self.data.log("اعتماد شفت رقم %d — %s: %s"
                               % (state["number"], state["name"], text),
                               source="البوت — %s" % supervisor)
@@ -2136,7 +2300,9 @@ class Bot:
                 return
             if text in ("شفت واحد", "شفتان"):
                 value = 2 if text == "شفتان" else 1
-                self.data.set_shifts(state["idx"], value)
+                if self.data.shift_of(state["idx"]) is None:
+                    self.data.set_shifts(state["idx"], value,
+                                         by=self.sup_name(chat_id))
                 self.on_change()
                 if state.get("kind") == "status":
                     emp = self.data.employees[state["idx"]]
@@ -2169,7 +2335,9 @@ class Bot:
                 return
             if text in ("شفت واحد", "شفتان"):
                 value = 2 if text == "شفتان" else 1
-                self.data.set_shifts(state["idx"], value)
+                if self.data.shift_of(state["idx"]) is None:
+                    self.data.set_shifts(state["idx"], value,
+                                         by=self.sup_name(chat_id))
                 self.on_change()
                 self._photo_prompt(chat_id, state["number"],
                                    state["time_text"],
@@ -2381,14 +2549,15 @@ class Bot:
                     self.send(chat_id, "الكشف ممتلئ، لا رقم فارغ.",
                               buttons=self.main_buttons(chat_id))
                     return
+                self.data.clear_shift(idx)
                 self.data.employees[idx] = {
                     "name": name, "off": "", "section": "", "days": {},
                     "times": {}, "punches": {}, "marked_by": {}}
                 self.data.save()
                 self.data.propagate_worker_forward(name, idx)
-                self.data.set_shifts(idx, 2 if text == "شفتان" else 1)
-                supervisor = self.settings.get("names", {}).get(
-                    str(chat_id), "مشرف")
+                supervisor = self.sup_name(chat_id)
+                self.data.set_shifts(idx, 2 if text == "شفتان" else 1,
+                                     by=supervisor)
                 self.data.log("إضافة عامل رقم %d — %s — %s"
                               % (emp_number(idx), name, text),
                               source="البوت — %s" % supervisor)
@@ -2439,9 +2608,8 @@ class Bot:
                 return
             if text in ("شفت واحد", "شفتان"):
                 value = 2 if text == "شفتان" else 1
-                self.data.set_shifts(state["idx"], value)
-                supervisor = self.settings.get("names", {}).get(
-                    str(chat_id), "مشرف")
+                supervisor = self.sup_name(chat_id)
+                self.data.set_shifts(state["idx"], value, by=supervisor)
                 self.data.log("تغيير شفت رقم %d — %s إلى %s"
                               % (state["number"], state["name"], text),
                               source="البوت — %s" % supervisor)
@@ -3039,6 +3207,65 @@ class Bot:
                         message_id=None, time_text=""):
         if not time_text:
             time_text = datetime.datetime.now().strftime("%H:%M")
+        if str(data).startswith("noshift:"):
+            # تعيين شفت عامل بلا شفت من إشعار كل المشرفين:
+            # أول اختيار يعتمد، ومن يكرر يرى من عيّنه ولا يتغير شيء
+            alert = ""
+            if chat_id not in self.settings.get("supervisors", []) \
+                    and not self.is_manager(chat_id):
+                alert = "هذا بوت المشرفين فقط."
+            try:
+                _tag, number_text, value_text = str(data).split(":")
+                number, value = int(number_text), int(value_text)
+                assert value in (1, 2)
+            except Exception:
+                number, value = 0, 0
+                alert = alert or "انتهت هذه الرسالة."
+            idx = number - NUMBER_BASE
+            emp = (self.data.employees[idx]
+                   if 0 <= idx < len(self.data.employees) else None)
+            name = emp.get("name", "").strip() if emp else ""
+            current = self.data.shift_of(idx) if name else None
+            if not alert and current is not None:
+                by = self.data.shift_assigned_by(idx)
+                alert = ("تم تعيين %s لهذا العامل من قبل المشرف %s"
+                         % ("شفتين" if current == 2 else "شفت واحد",
+                            by)) if by else (
+                    "تم تعيين %s لهذا العامل من قبل مشرف آخر"
+                    % ("شفتين" if current == 2 else "شفت واحد"))
+            try:
+                payload = {"callback_query_id": callback_id}
+                if alert:
+                    payload["text"] = alert
+                    payload["show_alert"] = True
+                self.api("answerCallbackQuery", payload, timeout=10)
+            except Exception:
+                pass
+            if chat_id not in self.settings.get("supervisors", []) \
+                    and not self.is_manager(chat_id):
+                return
+            if not name:
+                self.edit_inline(
+                    chat_id, message_id,
+                    "انتهت هذه الرسالة، لم يُسجل شيء.", [])
+                return
+            if current is not None:
+                self.edit_inline(chat_id, message_id, alert, [])
+                return
+            supervisor = self.sup_name(chat_id)
+            self.data.set_shifts(idx, value, by=supervisor)
+            self.data.log(
+                "تعيين شفت رقم %d — %s: %s من إشعار بلا شفت"
+                % (number, name,
+                   "شفتان" if value == 2 else "شفت واحد"),
+                source="البوت — %s" % supervisor)
+            self.on_change()
+            self.edit_inline(
+                chat_id, message_id,
+                "تم تعيين شفت رقم %d — %s: %s ✓"
+                % (number, name,
+                   "شفتان" if value == 2 else "شفت واحد"), [])
+            return
         if str(data).startswith("names:"):
             # التحضير بالأسماء: تحقق الصلاحية أولاً، وجواب دائماً
             alert = ""
@@ -3111,9 +3338,9 @@ class Bot:
                 pending = state.get("shift_pending") or []
                 if pending:
                     idx, number, name, _sh = pending.pop(0)
-                    self.data.set_shifts(idx, value)
-                    supervisor = self.settings.get("names", {}).get(
-                        str(chat_id), "مشرف")
+                    supervisor = self.sup_name(chat_id)
+                    if self.data.shift_of(idx) is None:
+                        self.data.set_shifts(idx, value, by=supervisor)
                     self.data.log(
                         "اعتماد شفت رقم %d — %s: %s"
                         % (number, name,
@@ -3610,6 +3837,9 @@ class App(tk.Tk):
             finally:
                 self._cloud_suppress = False
             self.refresh_grid()
+            threading.Thread(
+                target=self.bot.notify_existing_no_shift,
+                daemon=True).start()
             self.bot_status.set(value)
             messagebox.showinfo("المزامنة السحابية", value)
             self.data.log("سحب من السحابة")
@@ -4333,6 +4563,9 @@ class App(tk.Tk):
                 return
             win.destroy()
             self.refresh_grid()
+            threading.Thread(target=self.bot.notify_no_shift,
+                             args=(number - NUMBER_BASE,),
+                             daemon=True).start()
             messagebox.showinfo(
                 "إرجاع إلى الكشف",
                 "أُرجع %s إلى الكشف على الرقم %d." % (name, number))
@@ -4359,6 +4592,9 @@ class App(tk.Tk):
                 messagebox.showwarning("عامل جديد", "أدخل اسم العامل.")
                 return
             self.data.assign(idx, name)
+            # إشعار فوري لكل المشرفين المرتبطين بالعامل بلا شفت
+            threading.Thread(target=self.bot.notify_no_shift,
+                             args=(idx,), daemon=True).start()
             win.destroy()
             self.refresh_grid()
             self._new_worker_shift(idx, name)
@@ -4369,16 +4605,20 @@ class App(tk.Tk):
     def _new_worker_shift(self, idx, name):
         win = tk.Toplevel(self)
         win.title("شفت العامل الجديد")
-        win.geometry("480x420")
-        tk.Label(win, text="أُضيف عامل جديد: %d — %s\nاختر شفته بنفسك، "
-                           "أو أرسله إلى مشرف ليختاره:"
+        win.geometry("480x260")
+        tk.Label(win, text="أُضيف عامل جديد: %d — %s\nأُرسل إشعار "
+                           "لكل المشرفين المرتبطين ليحددوا شفته، "
+                           "أو اختره بنفسك:"
                  % (emp_number(idx), name),
                  font=("Segoe UI", 12, "bold")).pack(pady=12)
         row = tk.Frame(win)
         row.pack(pady=6)
 
         def choose(value):
-            self.data.set_shifts(idx, value)
+            self.data.set_shifts(idx, value, by="المدير")
+            self.data.log("تعيين شفت رقم %d — %s: %s"
+                          % (emp_number(idx), name,
+                             "شفتان" if value == 2 else "شفت واحد"))
             self.bot_status.set("حُفظ شفت %s: %s ✓"
                                 % (name, "شفتان" if value == 2
                                    else "شفت واحد"))
@@ -4388,35 +4628,6 @@ class App(tk.Tk):
                   command=lambda: choose(1)).pack(side="right", padx=6)
         tk.Button(row, text="شفتان", font=("Segoe UI", 12, "bold"),
                   command=lambda: choose(2)).pack(side="right", padx=6)
-        supervisors = self.bot.settings.get("supervisors", [])
-        names = self.bot.settings.get("names", {})
-        tk.Label(win, text="المشرفون المرتبطون بالبوت: %d — اختر واحداً "
-                           "لتصله رسالة اختيار الشفت:" % len(supervisors),
-                 font=("Segoe UI", 12)).pack(pady=(14, 6))
-        if not supervisors:
-            tk.Label(win, text="لا يوجد مشرف مرتبط بالبوت بعد.",
-                     font=("Segoe UI", 11)).pack()
-        for chat_id in supervisors:
-            label = names.get(str(chat_id)) or ("مشرف %s" % chat_id)
-
-            def send_to(chat_id=chat_id, label=label):
-                self.bot.states[chat_id] = {
-                    "step": "assign_shift", "idx": idx,
-                    "number": emp_number(idx), "name": name}
-                self.bot.send(
-                    chat_id,
-                    "عامل جديد: رقم %d — %s\nكم شفت هذا العامل؟ اختر:"
-                    % (emp_number(idx), name),
-                    buttons=[[("شفت واحد", "shift1"),
-                              ("شفتان", "shift2")]])
-                self.bot_status.set(
-                    "أُرسل اختيار شفت %s إلى المشرف %s، وسيُحفظ تلقائياً "
-                    "عند اختياره ✓" % (name, label))
-                win.destroy()
-
-            tk.Button(win, text="إرسال إلى %s" % label,
-                      font=("Segoe UI", 12),
-                      command=send_to).pack(pady=3)
         tk.Button(win, text="لاحقاً", command=win.destroy).pack(pady=10)
 
     def _settled_window(self):
@@ -4653,7 +4864,7 @@ class App(tk.Tk):
             pos = int(text) - NUMBER_BASE
             if 0 <= pos < len(self.data.employees) and self.data.employees[
                     pos].get("name", "").strip():
-                self.data.set_shifts(pos, shifts_var.get())
+                self.data.set_shifts(pos, shifts_var.get(), by="المدير")
                 self.data.log("ضبط شفتات رقم %d — %s: %s"
                               % (emp_number(pos),
                                  self.data.employees[pos]["name"],
@@ -4679,7 +4890,7 @@ class App(tk.Tk):
                 messagebox.showwarning("تعديل", "الاسم فارغ؛ للتصفية "
                                        "استخدم زر تصفية عامل.")
                 return
-            self.data.set_shifts(pos, shifts_var.get())
+            self.data.set_shifts(pos, shifts_var.get(), by="المدير")
             self.data.rename(pos, name_var.get())
             self.refresh_grid()
             messagebox.showinfo(
