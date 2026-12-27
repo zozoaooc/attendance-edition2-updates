@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.80"
+EDITION2_VERSION = "2.81"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
                      "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
@@ -87,24 +87,74 @@ STATUS_BG = {"حاضر": "#C6EFCE", "غائب": "#FFC7CE", "نصف دوام": "#
              "تأخير": "#FFE699", "سكليف": "#FFEB9C", "إجازة أسبوعية": "#D9D9D9"}
 
 
+# ---- كتابة الوقت اليدوية بصيغتين معاً في كل مكان (دوام اليوم
+# بداية/نهاية، عمل ليلاً، نسيت تحضيره): 24 ساعة مثل 14:00 و22:00،
+# أو 12 ساعة مع كلمة صباحاً/ظهراً/عصراً/مغرباً/ليلاً مثل 2 ظهراً
+# و10 ليلاً و6:30 مغرباً، والأرقام العربية مقبولة في الصيغتين.
+# معنى 12 بوضوح: 12 صباحاً = 00:00 بعد منتصف الليل بداية اليوم،
+# و12 ظهراً = 12:00، و12 ليلاً = 24:00 نهاية اليوم إن كانت نهاية
+# دوام، و00:00 إن كانت بداية/وقتاً فعلياً. و1-4 ليلاً فجر اليوم
+# (01:00-04:00)، و5-11 ليلاً مساءً (17:00-23:00).
+# العرض دائماً بالكلمة (2:00 ظهراً) حتى لا يلتبس الوقت.
+def parse_day_time(text, allow_24=False):
+    """وقت يدوي بصيغتي 24/12 ساعة. يرجع «HH:MM» (و«24:00» نهاية
+    فقط إن allow_24) أو None إن كان خاطئاً فيُعاد السؤال."""
+    text = str(text or "").strip().translate(str.maketrans(
+        "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"))
+    text = re.sub(r"[ً-ٰٟـ]", "", text)
+    match = re.fullmatch(
+        r"(\d{1,2})(?:\s*[:：.٫]\s*(\d{1,2}))?\s*"
+        r"(صباحا|فجرا|ظهرا|عصرا|مغربا|مساء|ليلا)?", text)
+    if not match:
+        return None
+    hour = int(match.group(1))
+    minute = int(match.group(2) or 0)
+    suffix = match.group(3)
+    if minute > 59:
+        return None
+    if suffix:
+        if not 1 <= hour <= 12:
+            return None
+        if suffix in ("صباحا", "فجرا"):
+            hour %= 12
+        elif suffix == "ليلا":
+            if hour == 12:
+                if minute:
+                    hour = 0
+                else:
+                    return "24:00" if allow_24 else "00:00"
+            elif hour > 4:
+                hour += 12
+        else:  # ظهراً/عصراً/مغرباً/مساءً
+            hour = hour % 12 + 12
+        return "%02d:%02d" % (hour, minute)
+    if hour == 24:
+        return "24:00" if allow_24 and not minute else None
+    if hour > 23:
+        return None
+    return "%02d:%02d" % (hour, minute)
+
+
+def _time_min(text):
+    """«HH:MM» (و«24:00») إلى دقائق، أو None."""
+    parsed = parse_day_time(text, allow_24=True)
+    if not parsed:
+        return None
+    return int(parsed[:2]) * 60 + int(parsed[3:5])
+
+
 # ---- استثناء العمل الليلي: عمل بعد 12 ليلاً وانتهى فجراً، يرتاح
 # 12 ساعة ويداوم عصراً بنفس الرقم (6 فجراً ← 6 مغرباً) لليوم فقط.
 # نموذج البيانات المتفق عليه مع بوت التابلت: داخل سجل العامل في
 # sheet2 حقل night_exceptions قاموس بمفتاح رقم اليوم نصاً وقيمته
 # {"end": "06:30", "start": "18:30", "by": "اسم المشرف"} 24 ساعة.
 def parse_night_end(text):
-    """وقت انتهاء العمل الليلي فجراً: «6:30» أو «٦:٣٠» أو «6».
-    يرجع «HH:MM» أو None إن لم يكن ساعة فجر معقولة (0-11)."""
-    text = str(text or "").strip().translate(str.maketrans(
-        "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"))
-    match = re.fullmatch(r"(\d{1,2})(?:\s*[:：.٫]\s*(\d{1,2}))?", text)
-    if not match:
+    """وقت انتهاء العمل الليلي فجراً: «6:30» أو «٦:٣٠» أو
+    «6:30 صباحاً». يرجع «HH:MM» أو None إن لم يكن فجراً (0-11)."""
+    parsed = parse_day_time(text)
+    if not parsed or int(parsed[:2]) > 11:
         return None
-    hour = int(match.group(1))
-    minute = int(match.group(2) or 0)
-    if hour > 11 or minute > 59:
-        return None
-    return "%02d:%02d" % (hour, minute)
+    return parsed
 
 
 def night_start_for(end_text):
@@ -132,13 +182,102 @@ def _clock12(time_text):
     return "%d:%s" % (int(time_text[:2]) % 12 or 12, time_text[3:5])
 
 
-def night_exception_text(exc):
+def night_exception_text(exc, with_by=False):
     """«عمل ليلاً حتى 6:30 فجراً، دوامه 6:30 مغرباً»."""
     start_hour = int(exc["start"][:2])
     suffix = ("ظهراً" if start_hour == 12 else
               "مغرباً" if start_hour >= 18 else "عصراً")
-    return ("عمل ليلاً حتى %s فجراً، دوامه %s %s"
+    text = ("عمل ليلاً حتى %s فجراً، دوامه %s %s"
             % (_clock12(exc["end"]), _clock12(exc["start"]), suffix))
+    by = str(exc.get("by", "") or "").strip()
+    if with_by and by and by != "البرنامج":
+        text += " — بواسطة المشرف %s" % by
+    return text
+
+
+# ---- «دوام اليوم»: استثناء اليوم فقط، والشفت الأصلي لا يتغير
+# لباقي الأيام. نموذج البيانات المتفق عليه مع التابلت: داخل سجل
+# العامل day_schedules قاموس بمفتاح رقم اليوم نصاً وقيمته
+# {"type": "one"|"two"|"manual", "start": "HH:MM",
+#  "end": "HH:MM", "by": "اسم المشرف"} — one: 12:00-24:00،
+# two: start 09:00 وend 24:00 مع فترتين ثابتتين
+# (9:00 صباحاً–12:00 ظهراً و4:00 عصراً–12:00 ليلاً)،
+# manual كما كُتب (ونهاية 24:00 تعني 12 ليلاً).
+# اختيار نوع يلغي الآخر: night يمسح day_schedule والعكس.
+def day_schedule_of(emp, day):
+    """دوام اليوم المختار لعامل في يوم بعينه أو None إن لم يوجد/لم يصح."""
+    if not isinstance(emp, dict):
+        return None
+    raw = (emp.get("day_schedules") or {}).get(str(day))
+    if not isinstance(raw, dict):
+        return None
+    kind = raw.get("type")
+    by = raw.get("by", "") or ""
+    if kind == "one":
+        return {"type": "one", "start": "12:00", "end": "24:00",
+                "by": by}
+    if kind == "two":
+        return {"type": "two", "start": "09:00", "end": "24:00",
+                "by": by}
+    if kind == "manual":
+        start = parse_day_time(raw.get("start", ""))
+        end = parse_day_time(raw.get("end", ""), allow_24=True)
+        if not start or not end or _time_min(start) >= _time_min(end):
+            return None
+        return {"type": "manual", "start": start, "end": end,
+                "by": by}
+    return None
+
+
+def day_schedule_text(sched, with_by=False):
+    """نص دوام اليوم بالكلمات دائماً حتى لا يلتبس الوقت."""
+    if sched["type"] == "one":
+        text = ("دوام اليوم: شفت واحد %s–%s"
+                % (arabic_clock("12:00"), arabic_clock("24:00")))
+    elif sched["type"] == "two":
+        text = ("دوام اليوم: شفتان %s–%s و%s–%s"
+                % (arabic_clock("09:00"), arabic_clock("12:00"),
+                   arabic_clock("16:00"), arabic_clock("24:00")))
+    else:
+        text = ("دوام اليوم: وقت يدوي %s–%s"
+                % (arabic_clock(sched["start"]),
+                   arabic_clock(sched["end"])))
+    by = str(sched.get("by", "") or "").strip()
+    if with_by and by and by != "البرنامج":
+        text += " — بواسطة المشرف %s" % by
+    return text
+
+
+def day_schedule_short(sched):
+    """اسم قصير لدوام اليوم لقوائم التقارير."""
+    if sched["type"] == "one":
+        return "شفت واحد اليوم"
+    if sched["type"] == "two":
+        return "شفتان اليوم"
+    return ("وقت يدوي اليوم %s–%s"
+            % (arabic_clock(sched["start"]),
+               arabic_clock(sched["end"])))
+
+
+def today_exception_of(emp, day):
+    """استثناء اليوم أياً كان: ("night", exc) أو ("day", sched) أو None."""
+    exc = night_exception_of(emp, day)
+    if exc:
+        return "night", exc
+    sched = day_schedule_of(emp, day)
+    if sched:
+        return "day", sched
+    return None
+
+
+def today_exception_text(emp, day, with_by=False):
+    found = today_exception_of(emp, day)
+    if not found:
+        return ""
+    kind, value = found
+    if kind == "night":
+        return "🌙 " + night_exception_text(value, with_by=with_by)
+    return day_schedule_text(value, with_by=with_by)
 
 
 # ---- «نسيت تحضيره»: تصحيح دخول/خروج منسي بوقته الفعلي ----
@@ -149,34 +288,28 @@ def night_exception_text(exc):
 # ويدخل مزامنة السحابة مع بيانات العامل في kashf_data.json،
 # وتوكن البوت لا يدخلها أبداً.
 def parse_clock_time(text):
-    """وقت فعلي يدوي «9:05» أو «٩:٠٥» أو «18:10» (24 ساعة).
-    يرجع «HH:MM» أو None إن كان خاطئاً."""
-    text = str(text or "").strip().translate(str.maketrans(
-        "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"))
-    match = re.fullmatch(r"(\d{1,2})\s*[:：.٫]\s*(\d{1,2})", text)
-    if not match:
-        match = re.fullmatch(r"(\d{1,2})", text)
-        if not match:
-            return None
-        hour, minute = int(match.group(1)), 0
-    else:
-        hour, minute = int(match.group(1)), int(match.group(2))
-    if hour > 23 or minute > 59:
-        return None
-    return "%02d:%02d" % (hour, minute)
+    """وقت فعلي يدوي بصيغتي 24/12 ساعة: «9:05» أو «٩:٠٥» أو
+    «18:10» أو «6:10 مغرباً». يرجع «HH:MM» أو None إن كان خاطئاً.
+    «12 ليلاً» هنا 00:00 و«12 صباحاً» 00:00 أيضاً."""
+    return parse_day_time(text)
 
 
 def arabic_clock(time_text):
-    """«09:05» ← «9:05 صباحاً»، «18:10» ← «6:10 مغرباً»."""
+    """«09:05» ← «9:05 صباحاً»، «18:10» ← «6:10 مغرباً»،
+    «24:00» ← «12:00 ليلاً»، «00:00» ← «12:00 صباحاً»."""
+    if str(time_text).strip() == "24:00":
+        return "12:00 ليلاً"
     parsed = parse_clock_time(time_text)
     if not parsed:
         return str(time_text)
     hour = int(parsed[:2])
+    if hour == 0 and parsed[3:5] == "00":
+        return "12:00 صباحاً"
     if 5 <= hour < 12:
         suffix = "صباحاً"
-    elif hour == 12 or hour == 13:
+    elif 12 <= hour <= 14:
         suffix = "ظهراً"
-    elif 14 <= hour < 18:
+    elif 15 <= hour < 18:
         suffix = "عصراً"
     elif 18 <= hour < 20:
         suffix = "مغرباً"
@@ -830,7 +963,8 @@ class Data:
                             emp_number(idx)))
             emps[target] = {"name": name, "off": "", "section": "الرجال",
                             "days": {}, "times": {}, "punches": {},
-                            "marked_by": {}, "corrections": {}}
+                            "marked_by": {}, "corrections": {},
+                            "night_exceptions": {}, "day_schedules": {}}
             added += 1
         if added:
             tmp = DATA_FILE + ".tmp2"
@@ -857,7 +991,8 @@ class Data:
                     periods[key]["employees"][i] = {
                         "name": "", "off": "", "section": "الرجال",
                         "days": {}, "times": {}, "punches": {},
-                        "marked_by": {}, "corrections": {}}
+                        "marked_by": {}, "corrections": {},
+                        "night_exceptions": {}, "day_schedules": {}}
                     cleared += 1
         if cleared:
             tmp = DATA_FILE + ".tmp2"
@@ -932,6 +1067,9 @@ class Data:
                   "date": datetime.date.today().isoformat(),
                   "period": period_key(self.year, self.month),
                   "days": dict(emp.get("days", {})),
+                  "night_exceptions": dict(
+                      emp.get("night_exceptions", {})),
+                  "day_schedules": dict(emp.get("day_schedules", {})),
                   "corrections": dict(emp.get("corrections", {}))}
         settled = self.settled_list()
         settled.append(record)
@@ -943,6 +1081,7 @@ class Data:
         emp["off"] = ""
         emp["days"] = {str(d): "" for d in period_days(self.year, self.month)}
         emp["night_exceptions"] = {}
+        emp["day_schedules"] = {}
         emp["corrections"] = {}
         self.clear_shift(idx)
         self.save()
@@ -1029,6 +1168,7 @@ class Data:
                   "punches": dict(emp.get("punches", {})),
                   "night_exceptions": dict(
                       emp.get("night_exceptions", {})),
+                  "day_schedules": dict(emp.get("day_schedules", {})),
                   "corrections": dict(emp.get("corrections", {}))}
         removed = self.removed_list()
         removed.append(record)
@@ -1039,6 +1179,7 @@ class Data:
         emp["times"] = {}
         emp["punches"] = {}
         emp["night_exceptions"] = {}
+        emp["day_schedules"] = {}
         emp["corrections"] = {}
         self.clear_shift(idx)
         self.save()
@@ -1071,6 +1212,7 @@ class Data:
             emp["punches"] = dict(record.get("punches", {}))
             emp["night_exceptions"] = dict(
                 record.get("night_exceptions", {}))
+            emp["day_schedules"] = dict(record.get("day_schedules", {}))
             emp["corrections"] = dict(record.get("corrections", {}))
         else:
             emp["days"] = {str(d): "" for d in period_days(
@@ -1078,6 +1220,7 @@ class Data:
             emp["times"] = {}
             emp["punches"] = {}
             emp["night_exceptions"] = {}
+            emp["day_schedules"] = {}
             emp["corrections"] = {}
         removed.pop(pos)
         self._save_removed(removed)
@@ -1100,6 +1243,7 @@ class Data:
         emp["times"] = {}
         emp["punches"] = {}
         emp["night_exceptions"] = {}
+        emp["day_schedules"] = {}
         emp["corrections"] = {}
         self.save()
         self.propagate_worker_forward(emp["name"], idx)
@@ -1113,6 +1257,7 @@ class Data:
         self.employees[idx]["days"] = {
             str(d): "" for d in period_days(self.year, self.month)}
         self.employees[idx]["night_exceptions"] = {}
+        self.employees[idx]["day_schedules"] = {}
         self.employees[idx]["corrections"] = {}
         self.clear_shift(idx)
         self.save()
@@ -1181,85 +1326,326 @@ class Data:
     def night_exception(self, idx, day):
         return night_exception_of(self.employees[idx], day)
 
+    def day_schedule(self, idx, day):
+        return day_schedule_of(self.employees[idx], day)
+
+    def _is_friday(self, day):
+        date = period_date(self.year, self.month, int(day))
+        return date.weekday() == 4
+
+    def effective_periods(self, emp, day):
+        """فترات دوام اليوم الفعلية [(بداية, نهاية)] بالدقائق:
+        الاستثناء (ليلي/دوام اليوم) يقدَّم على الشفت الأصلي
+        والجمعة ذلك اليوم فقط، وغداً يرجع الأصلي."""
+        exc = night_exception_of(emp, day)
+        if exc:
+            return [(_time_min(exc["start"]), 24 * 60)]
+        sched = day_schedule_of(emp, day)
+        if sched:
+            if sched["type"] == "two":
+                return [(9 * 60, 12 * 60), (16 * 60, 24 * 60)]
+            return [(_time_min(sched["start"]),
+                     _time_min(sched["end"]))]
+        if self._is_friday(day):
+            return [(14 * 60, 24 * 60)]
+        shifts = int(emp.get("shifts", 1) or 1)
+        if shifts == 2:
+            return [(9 * 60, 12 * 60), (16 * 60, 24 * 60)]
+        return [(12 * 60, 24 * 60)]
+
+    def day_shift_label(self, idx, day):
+        """اسم دوام اليوم للتقارير: الاستثناء إن وجد وإلا الأصلي."""
+        emp = self.employees[idx]
+        exc = night_exception_of(emp, day)
+        if exc:
+            return "🌙 عمل ليلاً، دوامه %s" % arabic_clock(exc["start"])
+        sched = day_schedule_of(emp, day)
+        if sched:
+            return day_schedule_short(sched)
+        return self.shift_label(idx)
+
+    @staticmethod
+    def _punch_events(punches):
+        """أحداث الدخول/الخروج المسجلة بترتيبها [(نوع, نص, دقائق)].
+        خروج بعد منتصف الليل (قبل 6 فجراً بعد دخول نهاري) يُحسب
+        بعد 24:00 حتى يبقى ترتيبه وحسابه صحيحين."""
+        events = []
+        for slot in ("in1", "out1", "in2", "out2"):
+            text = (punches or {}).get(slot)
+            parsed = parse_clock_time(text) if text else None
+            if not parsed:
+                continue
+            minutes = _time_min(parsed)
+            if (events and minutes < 6 * 60
+                    and events[-1][2] >= 12 * 60):
+                minutes += 24 * 60
+            events.append(("in" if slot.startswith("in") else "out",
+                           parsed, minutes))
+        return events
+
+    def _assign_events(self, events, periods):
+        """توزيع الأحداث المسجلة على فترات الدوام الجديد.
+        يرجع (خانات punches، تأخير كل فترة، مكتمل؟، داخل الآن؟،
+        فترة كل حدث). فترتان: دخول أول من 1:00 ظهراً فصاعداً
+        للشفت الثاني وحده فيبقى نصفاً، وقبله للشفت الأول
+        (دخول 12:04 لعامل شفتين تأخيره 184 دقيقة كما كان).
+        فترة واحدة: كل الدخول/الخروج محفوظ بترتيبه، والتأخير
+        من أول دخول بعد البداية إن لم يكن داخلاً عندها."""
+        slots = {}
+        entry_periods = []
+        event_periods = []
+        late = {}
+        entries = [e for e in events if e[0] == "in"]
+        if len(periods) == 2:
+            first_period = 0
+            if entries and entries[0][2] >= 13 * 60:
+                first_period = 1
+            entry_index = 0
+            open_period = None
+            done_periods = set()
+            for kind, text, minutes in events:
+                if kind == "in":
+                    period = min(first_period + entry_index, 1)
+                    entry_index += 1
+                    open_period = period
+                    entry_periods.append(period)
+                    slots["in%d" % (period + 1)] = text
+                    start = periods[period][0]
+                    late[period] = (minutes - start
+                                    if minutes > start + 10 else 0)
+                else:
+                    period = open_period if open_period is not None \
+                        else min(first_period, 1)
+                    slots["out%d" % (period + 1)] = text
+                    done_periods.add(period)
+                    open_period = None
+                event_periods.append(period)
+            complete = done_periods == {0, 1} and len(entries) >= 2
+            inside = bool(events and events[-1][0] == "in")
+            return slots, late, complete, inside, event_periods
+        start, _end = periods[0]
+        in_count = out_count = 0
+        for kind, text, minutes in events:
+            if kind == "in":
+                in_count += 1
+                slots["in%d" % min(in_count, 2)] = text
+                entry_periods.append(0)
+            else:
+                out_count += 1
+                slots["out%d" % min(out_count, 2)] = text
+            event_periods.append(0)
+        # التأخير: داخلاً عند البداية فلا تأخير، وإن خرج قبلها
+        # وعاد بعدها فمن عودته، وإن جاء بعدها فمن مجيئه
+        late_minutes = 0
+        inside_at_start = False
+        state = False
+        for kind, _text, minutes in events:
+            if minutes <= start:
+                state = kind == "in"
+            else:
+                break
+        inside_at_start = state
+        if entries and not inside_at_start:
+            after = [e for e in entries if e[2] > start]
+            if after and after[0][2] > start + 10:
+                late_minutes = after[0][2] - start
+        if entries:
+            late[0] = late_minutes
+        complete = bool(entries and events and events[-1][0] == "out")
+        inside = bool(events and events[-1][0] == "in")
+        return slots, late, complete, inside, event_periods
+
+    def _recalc_day(self, idx, day, source="البرنامج",
+                    clear_if_no_events=False):
+        """إعادة حساب اليوم على دوامه الفعلي الحالي مع الحفاظ
+        على أوقات الدخول/الخروج المسجلة: التأخير بسماح
+        10 دقائق، وقبل اكتمال الخروج نصف دوام وبعده حاضر كامل."""
+        emp = self.employees[idx]
+        day = int(day)
+        punches = emp.setdefault("punches", {}).setdefault(str(day), {})
+        events = self._punch_events(punches)
+        status = emp.get("days", {}).get(str(day), "")
+        if not events:
+            if clear_if_no_events and status not in (
+                    "سكليف", "إجازة أسبوعية"):
+                emp.setdefault("days", {})[str(day)] = ""
+                emp.setdefault("times", {}).pop(str(day), None)
+                emp.setdefault("marked_by", {}).pop(str(day), None)
+                emp["punches"][str(day)] = {}
+                status = ""
+            return {"status": status, "late_min": 0,
+                    "complete": status == "حاضر", "inside": False,
+                    "events": events}
+        periods = self.effective_periods(emp, day)
+        slots, late, complete, inside, _ep = self._assign_events(
+            events, periods)
+        fresh = {k: v for k, v in punches.items()
+                 if k not in ("in1", "out1", "in2", "out2",
+                              "late1", "late1_min", "late2",
+                              "late2_min")}
+        fresh.update(slots)
+        for period in (0, 1):
+            if period in late:
+                fresh["late%d" % (period + 1)] = bool(late[period])
+                fresh["late%d_min" % (period + 1)] = late[period]
+        emp["punches"][str(day)] = fresh
+        status = "حاضر" if complete else "نصف دوام"
+        emp.setdefault("days", {})[str(day)] = status
+        first_in = next((t for k, t, _m in events if k == "in"), "")
+        if first_in:
+            emp.setdefault("times", {})[str(day)] = first_in
+        emp.setdefault("marked_by", {}).setdefault(str(day), source)
+        return {"status": status,
+                "late_min": sum(late.values()),
+                "complete": complete, "inside": inside,
+                "events": events}
+
+    def set_day_schedule(self, idx, day, sched_type, by="",
+                         source="البرنامج", start_text=None,
+                         end_text=None):
+        """حفظ «دوام اليوم» لليوم فقط وإعادة حسابه فوراً إن كان
+        دخل: دخوله باقٍ بلا إعادة تحضير، والتأخير والحالة
+        نصف/حاضر على الدوام الجديد. يلغي العمل الليلي إن وجد.
+        يرجع السجل المحفوظ أو None إن كان الوقت اليدوي خاطئاً."""
+        if sched_type == "one":
+            record = {"type": "one", "start": "12:00",
+                      "end": "24:00", "by": by or ""}
+        elif sched_type == "two":
+            record = {"type": "two", "start": "09:00",
+                      "end": "24:00", "by": by or ""}
+        elif sched_type == "manual":
+            start = parse_day_time(start_text)
+            end = parse_day_time(end_text, allow_24=True)
+            if (not start or not end
+                    or _time_min(start) >= _time_min(end)):
+                return None
+            record = {"type": "manual", "start": start, "end": end,
+                      "by": by or ""}
+        else:
+            return None
+        emp = self.employees[idx]
+        (emp.get("night_exceptions") or {}).pop(str(day), None)
+        if not emp.get("night_exceptions"):
+            emp.pop("night_exceptions", None)
+        schedules = emp.setdefault("day_schedules", {})
+        if not isinstance(schedules, dict):
+            schedules = emp["day_schedules"] = {}
+        schedules[str(day)] = record
+        result = self._recalc_day(idx, day, source=source,
+                                  clear_if_no_events=True)
+        self.save()
+        self.log("%s رقم %d — %s — يوم %s (%d/%d)%s"
+                 % (day_schedule_text(record, with_by=True),
+                    emp_number(idx), emp.get("name", ""), day,
+                    self.month, self.year,
+                    " — حالته الآن %s" % result["status"]
+                    if result["status"] else ""),
+                 source=source)
+        return record
+
     def set_night_exception(self, idx, day, end_text, by="",
                             source="البرنامج"):
         """حفظ استثناء عمل ليلي لليوم فقط: انتهى فجراً ودوامه بعد
-        12 ساعة. شفته الأصلي لا يتغير لباقي الأيام. إن كان دخل
-        عصراً أصلاً أُعيد حساب تأخيره من موعده الجديد وصححت حالته:
-        دخول واحد لليوم، وقبل الخروج نصف دوام وبعده حاضر كامل."""
+        12 ساعة. شفته الأصلي لا يتغير لباقي الأيام، ويلغي دوام
+        اليوم إن وجد. إن كان دخل أُعيد حسابه فوراً على موعده
+        الجديد مع بقاء دخوله وخروجه المسجلين."""
         end = parse_night_end(end_text)
         if not end:
             return None
         emp = self.employees[idx]
         exc = {"end": end, "start": night_start_for(end), "by": by or ""}
-        emp.setdefault("night_exceptions", {})[str(day)] = exc
-        punches = emp.setdefault("punches", {}).setdefault(str(day), {})
-        entry = punches.get("in2") or (
-            punches.get("in1") if punches.get("in1")
-            and int(punches["in1"][:2]) >= 12 else None)
-        exit_ = (punches.get("out2") if punches.get("in2") else
-                 punches.get("out1") if entry else None)
-        if entry:
-            fresh = {"in1": entry}
-            if exit_:
-                fresh["out1"] = exit_
-            start_min = int(exc["start"][:2]) * 60 + int(exc["start"][3:])
-            now_min = int(entry[:2]) * 60 + int(entry[3:5])
-            fresh["late1"] = now_min > start_min + 10
-            fresh["late1_min"] = (now_min - start_min
-                                  if fresh["late1"] else 0)
-            emp["punches"][str(day)] = fresh
-            emp.setdefault("days", {})[str(day)] = (
-                "حاضر" if exit_ else "نصف دوام")
-            emp.setdefault("times", {})[str(day)] = entry
-            emp.setdefault("marked_by", {}).setdefault(str(day), source)
-        else:
-            # لا دخول صباحاً ولا خروج ظهراً ذلك اليوم: الاستثناء
-            # يقدَّم على الشفت والجمعة، فتُفرغ خانة اليوم لموعدِه
-            emp["punches"][str(day)] = {}
-            emp.setdefault("days", {})[str(day)] = ""
-            emp.setdefault("times", {}).pop(str(day), None)
-            emp.setdefault("marked_by", {}).pop(str(day), None)
+        (emp.get("day_schedules") or {}).pop(str(day), None)
+        if not emp.get("day_schedules"):
+            emp.pop("day_schedules", None)
+        exceptions = emp.setdefault("night_exceptions", {})
+        if not isinstance(exceptions, dict):
+            exceptions = emp["night_exceptions"] = {}
+        exceptions[str(day)] = exc
+        result = self._recalc_day(idx, day, source=source,
+                                  clear_if_no_events=True)
         self.save()
-        self.log("🌙 استثناء عمل ليلي رقم %d — %s — يوم %s (%d/%d): %s"
+        self.log("🌙 استثناء عمل ليلي رقم %d — %s — يوم %s (%d/%d): %s%s"
                  % (emp_number(idx), emp.get("name", ""), day,
-                    self.month, self.year, night_exception_text(exc)),
+                    self.month, self.year,
+                    night_exception_text(exc, with_by=True),
+                    " — حالته الآن %s" % result["status"]
+                    if result["status"] else ""),
                  source=source)
         return exc
 
-    def cancel_night_exception(self, idx, day, source="البرنامج"):
-        """إلغاء الاستثناء قبل دخوله: يرجع لشفته الأصلي. بعد الدخول
-        لا يُلغى حتى لا يضيع دخوله المسجل."""
+    def cancel_today_schedule(self, idx, day, source="البرنامج"):
+        """إلغاء دوام اليوم (أياً كان نوعه) والرجوع للشفت الأصلي،
+        قبل الدخول أو بعده: الدخول/الخروج المسجل باقٍ ويُعاد
+        حساب تأخيره وحالته على الأصلي فوراً. يرجع نص الملغي
+        أو "" إن لم يوجد استثناء."""
         emp = self.employees[idx]
-        exc = night_exception_of(emp, day)
-        if not exc:
-            return False
-        punches = emp.get("punches", {}).get(str(day), {})
-        if punches.get("in1") or punches.get("in2"):
-            return False
+        cancelled = today_exception_text(emp, day, with_by=True)
+        if not cancelled:
+            return ""
         (emp.get("night_exceptions") or {}).pop(str(day), None)
         if not emp.get("night_exceptions"):
             emp.pop("night_exceptions", None)
+        (emp.get("day_schedules") or {}).pop(str(day), None)
+        if not emp.get("day_schedules"):
+            emp.pop("day_schedules", None)
+        result = self._recalc_day(idx, day, source=source,
+                                  clear_if_no_events=True)
         self.save()
-        self.log("🌙 إلغاء استثناء العمل الليلي رقم %d — %s — يوم %s "
-                 "(%d/%d): كان %s، ورجع لشفته الأصلي"
+        self.log("إلغاء دوام اليوم رقم %d — %s — يوم %s (%d/%d): "
+                 "كان %s، ورجع لشفته الأصلي%s"
                  % (emp_number(idx), emp.get("name", ""), day,
-                    self.month, self.year, night_exception_text(exc)),
+                    self.month, self.year, cancelled,
+                    " — حالته الآن %s" % result["status"]
+                    if result["status"] else ""),
                  source=source)
-        return True
+        return cancelled
+
+    def cancel_night_exception(self, idx, day, source="البرنامج"):
+        """إلغاء الاستثناء الليلي والرجوع للأصلي ولو بعد الدخول،
+        مع إعادة الحساب وبقاء الدخول المسجل."""
+        if not night_exception_of(self.employees[idx], day):
+            return False
+        return bool(self.cancel_today_schedule(idx, day,
+                                               source=source))
+
+    def cancel_day_schedule(self, idx, day, source="البرنامج"):
+        if not day_schedule_of(self.employees[idx], day):
+            return False
+        return bool(self.cancel_today_schedule(idx, day,
+                                               source=source))
+
+    def _punch_available(self, emp, day, kind):
+        """هل يوجد دخول/خروج متاح على دوام اليوم الفعلي؟"""
+        punches = emp.get("punches", {}).get(str(day), {})
+        events = self._punch_events(punches)
+        periods = self.effective_periods(emp, day)
+        _slots, _late, complete, inside, _ep = self._assign_events(
+            events, periods)
+        if kind == "out":
+            return inside
+        if inside:
+            return False
+        entries = sum(1 for e in events if e[0] == "in")
+        if len(periods) == 2:
+            return entries < 2
+        if today_exception_of(emp, day):
+            # دوام اليوم فترة واحدة: عودة ثانية بعد خروج مبكر
+            # أو بعد خروج قبل بداية الدوام مقبولة
+            return entries < 2
+        return entries < 1
 
     def _correction_plan(self, idx, kind, day, actual):
         """يوم التسجيل الفعلي وعائق التصحيح إن وجد.
-        خروج بعد منتصف الليل يُسجل على يوم دخوله لا اليوم الجديد."""
+        خروج بعد منتصف الليل يُسجل على يوم دخوله لا اليوم الجديد،
+        والمنع يتبع دوام اليوم المختار لا الشفت الأصلي."""
         emp = self.employees[idx]
         day = int(day)
         days = period_days(self.year, self.month)
 
         def has_open(emp_, d):
             punches = emp_.get("punches", {}).get(str(d), {})
-            return bool((punches.get("in2") and not punches.get("out2"))
-                        or (punches.get("in1")
-                            and not punches.get("out1")))
+            events = self._punch_events(punches)
+            return bool(events and events[-1][0] == "in")
 
         target = day
         if (kind == "out" and int(actual[:2]) < 6
@@ -1268,19 +1654,9 @@ class Data:
                 and has_open(emp, days[days.index(day) - 1])):
             target = days[days.index(day) - 1]
         self.apply_shifts()
-        shifts = int(emp.get("shifts", 1) or 1)
-        night = night_exception_of(emp, target)
         punches = emp.get("punches", {}).get(str(target), {})
-        friday = self.expected_start(shifts, "in1", target) == "14:00"
         if kind == "in":
-            if night:
-                duplicate = bool(punches.get("in1"))
-            elif shifts == 2 and not friday:
-                duplicate = bool(punches.get("in2") or (
-                    punches.get("in1") and not punches.get("out1")))
-            else:
-                duplicate = bool(punches.get("in1"))
-            if duplicate:
+            if not self._punch_available(emp, target, "in"):
                 return target, ("دخول هذا العامل مسجل من قبل في هذا "
                                 "اليوم، فلا يُصحح دخول مكرر.")
             return target, None
@@ -1291,6 +1667,7 @@ class Data:
                             "اليوم، فلا يُصحح خروج مكرر.")
         return target, ("لا يوجد دخول مسجل لهذا العامل في هذا اليوم، "
                         "فلا يمكن تصحيح خروج بلا دخول.")
+
 
     def correct_punch(self, idx, kind, day, actual_text, by="",
                       reason="", corrected_at=None, source="البرنامج",
@@ -1392,41 +1769,42 @@ class Data:
     def expected_start(self, shifts, slot, day, emp=None):
         """بداية الدوام: شفت واحد 12 ظهراً، شفتان 9 صباحاً و4 عصراً،
         والجمعة للكل 2 ظهراً. السماح 10 دقائق بعد البداية.
-        واستثناء العمل الليلي يقدَّم على الكل ذلك اليوم."""
+        ودوام اليوم المختار (ليلي/شفت/يدوي) يقدَّم على الكل
+        ذلك اليوم. بلا عامل يرجع الأصلي وحده (لكشف الجمعة)."""
         if emp is not None:
-            exc = night_exception_of(emp, day)
-            if exc:
-                return exc["start"]
-        year, month = self.year, self.month
-        if day < 26:
-            month += 1
-            if month > 12:
-                month, year = 1, year + 1
-        try:
-            weekday = datetime.date(year, month, day).weekday()
-        except ValueError:
-            weekday = -1
-        if weekday == 4:  # الجمعة
+            periods = self.effective_periods(emp, day)
+            index = 1 if slot == "in2" and len(periods) == 2 else 0
+            start = periods[index][0]
+            return "%02d:%02d" % (start // 60, start % 60)
+        if self._is_friday(day):
             return "14:00"
         if shifts == 2:
             return "16:00" if slot == "in2" else "09:00"
         return "12:00"
 
     def early_exit(self, idx, day, time_text):
-        """خرج قبل انتهاء دوامه؟ النهاية 12 ليلاً، وخروج الشفت
-        الأول لعامل الشفتين نهايته 12 ظهراً."""
+        """خرج قبل انتهاء دوام اليوم الفعلي؟ نهاية فترته هي
+        الحكم: خروج الشفت الأول لعامل الشفتين نهايته 12 ظهراً،
+        والوقت اليدوي نهايته كما كُتبت، وقبل النهاية بـ10 دقائق
+        فأكثر خروج مبكر يُسأل عن سببه كما هو."""
         emp = self.employees[idx]
-        shifts = int(emp.get("shifts", 1) or 1)
+        periods = self.effective_periods(emp, day)
         punches = emp.get("punches", {}).get(str(day), {})
-        now = int(time_text[:2]) * 60 + int(time_text[3:])
-        if night_exception_of(emp, day):
-            # خروجه 12 ليلاً، وقبل 11:50 ليلاً خروج مبكر
-            return now < 23 * 60 + 50 and now >= 6 * 60
-        friday = self.expected_start(shifts, "in1", day) == "14:00"
-        if (shifts == 2 and not friday and punches.get("out1")
-                and not punches.get("in2")):
-            return now < 11 * 60 + 50
-        return now < 23 * 60 + 50 and now >= 6 * 60
+        events = self._punch_events(punches)
+        _slots, _late, _complete, _inside, event_periods = \
+            self._assign_events(events, periods)
+        period = 0
+        for (kind, _text, _minutes), event_period in zip(
+                events, event_periods):
+            if kind == "out":
+                period = event_period
+        end = periods[min(period, len(periods) - 1)][1]
+        now = _time_min(parse_clock_time(time_text) or time_text)
+        if now is None:
+            return False
+        if now < 6 * 60 and end >= 12 * 60:
+            now += 24 * 60  # خروج بعد منتصف الليل عن دوام أمس
+        return now < end - 10
 
     def save_exit_reason(self, idx, day, reason, supervisor):
         emp = self.employees[idx]
@@ -1437,44 +1815,22 @@ class Data:
                  source="البوت — %s" % supervisor)
 
     def punch(self, idx, kind, day, time_text, source="البوت"):
-        """دخول أو خروج: شفت واحد أو شفتان حسب ضبط العامل."""
+        """دخول أو خروج بمنطق فترات دوام اليوم الفعلي: واحد/
+        ليلي/يدوي فترة واحدة، وشفتان فترتان ودخول ثانٍ فقط
+        بعد 1:00 ظهراً يبقى نصفاً. لا يكتمل حاضر إلا بالخروج."""
         self.apply_shifts()
         emp = self.employees[idx]
-        shifts = int(emp.get("shifts", 1) or 1)
-        night = night_exception_of(emp, day)
+        day = int(day)
+        time_text = parse_clock_time(time_text) or time_text
         punches = emp.setdefault("punches", {}).setdefault(str(day), {})
-        if kind == "out" and not punches.get("in1") and emp.get(
+        if kind == "out" and not punches.get("in1") \
+                and not punches.get("in2") and emp.get(
                 "days", {}).get(str(day)) == "حاضر" and emp.get(
                 "times", {}).get(str(day)):
             punches["in1"] = emp["times"][str(day)]
-        if kind == "in":
-            friday = self.expected_start(shifts, "in1", day) == "14:00"
-            if night:
-                # دخول واحد لليوم في موعده الجديد، لا in1/in2 مزدوج
-                slot = "in1" if not punches.get("in1") else None
-            elif (shifts == 2 and not friday and not punches.get("in1")
-                    and not punches.get("in2")
-                    and int(time_text[:2]) >= 13):
-                # جاء في الشفت الثاني فقط وفوّت الأول: دخوله للثاني
-                slot = "in2"
-            else:
-                slot = ("in1" if not punches.get("in1") else
-                        "in2" if shifts == 2 and punches.get("out1")
-                        and not punches.get("in2") else None)
-            label = "دخول"
-        else:
-            if night:
-                slot = ("out1" if punches.get("in1")
-                        and not punches.get("out1") else None)
-            else:
-                slot = ("out2" if shifts == 2 and punches.get("in2")
-                        and not punches.get("out2") else
-                        "out1" if punches.get("in1")
-                        and not punches.get("out1") else None)
-            label = "خروج"
-        if slot is None:
-            # خروج بعد منتصف الليل: دوامه انتهى 12 ودخل اليوم الجديد،
-            # فيُسجل خروجه على يوم دخوله أمس لا اليوم الجديد
+        if not self._punch_available(emp, day, kind):
+            # خروج بعد منتصف الليل: دوامه انتهى 12 ودخل اليوم
+            # الجديد، فيُسجل خروجه على يوم دخوله أمس
             if kind == "out" and int(time_text[:2]) < 6:
                 days = period_days(self.year, self.month)
                 if day in days and days.index(day) > 0:
@@ -1495,62 +1851,69 @@ class Data:
                         prev_idx = next(
                             (i for i, e in enumerate(self.employees)
                              if e.get("name", "") == name), None)
-                        label = (self.punch(prev_idx, kind, 25, time_text,
-                                            source=source)
+                        label = (self.punch(prev_idx, kind, 25,
+                                            time_text, source=source)
                                  if prev_idx is not None else None)
                     finally:
                         self.switch(cur_year, cur_month)
                     if label:
                         return label + " ليوم 25 من الشهر الماضي"
             return None
+        events = self._punch_events(punches)
+        events.append((kind, time_text, _time_min(time_text)
+                       + (24 * 60 if kind == "out"
+                          and _time_min(time_text) < 6 * 60
+                          and events and events[-1][2] >= 12 * 60
+                          else 0)))
+        # كتابة الحدث الجديد في خانته ثم إعادة التوزيع والحساب
+        entries = sum(1 for e in events if e[0] == "in")
+        exits = sum(1 for e in events if e[0] == "out")
+        slot = ("in%d" % min(entries, 2) if kind == "in"
+                else "out%d" % min(exits, 2))
         punches[slot] = time_text
-        late = False
-        if kind == "in":
-            start = self.expected_start(shifts, slot, day, emp=emp)
-            start_min = int(start[:2]) * 60 + int(start[3:]) + 10
-            now_min = int(time_text[:2]) * 60 + int(time_text[3:])
-            late = now_min > start_min
-            punches["late" + slot[-1]] = late
-            punches["late" + slot[-1] + "_min"] = (
-                now_min - (start_min - 10) if late else 0)
-        # لا يكتمل حاضر إلا بالخروج: شفت واحد يكتمل بخروجه،
-        # وشفتان يكتمل بخروج الشفت الثاني، وقبلها نصف دوام.
-        # والجمعة فترة واحدة للكل فيكتمل بالخروج الأول.
-        friday = self.expected_start(shifts, "in1", day) == "14:00"
-        complete = (punches.get("out1") and punches.get("out2")
-                    if shifts == 2 and not friday and not night
-                    else punches.get("out1"))
-        emp.setdefault("days", {})[str(day)] = (
-            "حاضر" if complete else "نصف دوام")
+        periods = self.effective_periods(emp, day)
+        _slots, late, _complete, _inside, event_periods = \
+            self._assign_events(events, periods)
+        period = event_periods[-1] if event_periods else 0
+        self._recalc_day(idx, day, source=source)
         emp.setdefault("marked_by", {})[str(day)] = source
-        if punches.get("in1"):
-            emp.setdefault("times", {})[str(day)] = punches["in1"]
         self.save()
-        shift_no = " الشفت الثاني" if slot.endswith("2") else ""
-        if late:
-            label += " متأخر %d دقيقة" % punches.get(
-                "late" + slot[-1] + "_min", 0)
+        label = "دخول" if kind == "in" else "خروج"
+        shift_no = (" الشفت الثاني"
+                    if len(periods) == 2 and period == 1 else "")
+        late_minutes = 0
+        if kind == "in":
+            start = periods[period][0]
+            minutes = _time_min(time_text)
+            if minutes > start + 10:
+                late_minutes = minutes - start
+            if late_minutes:
+                label += " متأخر %d دقيقة" % late_minutes
         self.log("%s%s رقم %d — %s — يوم %s (%d/%d) — الساعة %s"
-                 % (label, shift_no, emp_number(idx), emp.get("name", ""),
-                    day, self.month, self.year, time_text), source=source)
+                 % (label, shift_no, emp_number(idx),
+                    emp.get("name", ""), day, self.month, self.year,
+                    arabic_clock(time_text)), source=source)
         return label + shift_no
 
     def set_status(self, emp, day, status, source="البرنامج", number="",
                    time_text=""):
         emp.setdefault("days", {})[str(day)] = status
         if status == "حاضر" and time_text:
-            # التحضير اليدوي حاضراً يُحسب تأخيره أيضاً من وقت الرسالة
+            # التحضير اليدوي حاضراً يُحسب تأخيره أيضاً من وقت
+            # الرسالة على بداية دوام اليوم الفعلي
             shifts = int(emp.get("shifts", 1) or 1)
             start = self.expected_start(shifts, "in1", int(day), emp=emp)
-            start_min = int(start[:2]) * 60 + int(start[3:]) + 10
-            now_min = int(time_text[:2]) * 60 + int(time_text[3:5])
+            start_min = _time_min(start) + 10
+            now_min = _time_min(time_text)
             punches = emp.setdefault("punches", {}).setdefault(
                 str(day), {})
-            punches["late1"] = now_min > start_min
-            punches["late1_min"] = (now_min - (start_min - 10)
-                                    if now_min > start_min else 0)
+            if not punches.get("in2"):
+                punches["late1"] = now_min > start_min
+                punches["late1_min"] = (now_min - (start_min - 10)
+                                        if now_min > start_min else 0)
             # التحضير اليدوي حاضراً يُعد دخولاً بوقته، فيقبل الخروج بعده
-            punches.setdefault("in1", time_text)
+            if not punches.get("in1") and not punches.get("in2"):
+                punches["in1"] = time_text
         if status:
             emp.setdefault("marked_by", {})[str(day)] = source
         else:
@@ -1565,8 +1928,10 @@ class Data:
         self.log("تحضير رقم %s — %s: %s — يوم %s (%d/%d)%s"
                  % (number, emp.get("name", ""), status or "مسح", day,
                     self.month, self.year,
-                    " — الساعة " + time_text if time_text and status else ""),
+                    " — الساعة " + arabic_clock(time_text)
+                    if time_text and status else ""),
                  source=source)
+
 
 
 def export_excel(employees, year, month, path):
@@ -1990,12 +2355,16 @@ class Bot:
         "one": ("شفت واحد", 12 * 60 + 15, 24 * 60),
         "two_pm": ("شفتان عصراً", 16 * 60 + 15, 24 * 60),
         "friday": ("الجمعة", 14 * 60 + 15, 24 * 60),
-        # الاستثناء الليلي: موعده يختلف لكل عامل (انتهاؤه + 12 ساعة)
-        # فيُفحص لكل عامل على حدة في check_absent_alerts
+        # الاستثناء الليلي ودوام اليوم: موعدهما يختلف لكل عامل
+        # فيُفحصان لكل عامل على حدة في check_absent_alerts،
+        # ولا إشعار قبل بداية الدوام المختار + 15 دقيقة
         "night": ("عمل ليلاً 🌙", 24 * 60, 24 * 60),
+        "day1": ("دوام اليوم", 24 * 60, 24 * 60),
+        "day2": ("دوام اليوم — الشفت الثاني", 24 * 60, 24 * 60),
     }
     ABSENT_CODES = {"a": "two_am", "o": "one", "p": "two_pm",
-                    "f": "friday", "n": "night"}
+                    "f": "friday", "n": "night", "d": "day1",
+                    "e": "day2"}
 
     def _absent_targets(self):
         targets = []
@@ -2017,7 +2386,9 @@ class Bot:
 
     def absent_candidates(self, slot, date):
         """[(idx, number, name)] من لم يدخلوا لهذا الشفت اليوم.
-        لا يشمل من دخل أو غائب أو سكليف أو إجازة أو بلا شفت."""
+        لا يشمل من دخل أو غائب أو سكليف أو إجازة أو بلا شفت.
+        من اختير له دوام اليوم لا يظهر في إشعار شفته الأصلي،
+        بل في إشعار دوام اليوم عند بداية دوامه المختار + 15."""
         day = str(date.day)
         out = []
         for idx, emp in enumerate(self.data.employees):
@@ -2025,13 +2396,19 @@ class Bot:
             if not name:
                 continue
             exc = night_exception_of(emp, day)
+            sched = day_schedule_of(emp, day)
             if slot == "night":
                 if not exc:
                     continue
-            elif exc:
-                continue  # لا إشعار شفت قبل موعده الجديد ولا بعده
+            elif slot in ("day1", "day2"):
+                if not sched:
+                    continue
+                if slot == "day2" and sched["type"] != "two":
+                    continue
+            elif exc or sched:
+                continue  # لا إشعار شفت أصلي لمن له دوام اليوم
             shifts = self.data.shift_of(idx)
-            if shifts is None and not exc:
+            if shifts is None and not exc and not sched:
                 continue
             if slot == "two_am" and shifts != 2:
                 continue
@@ -2041,10 +2418,14 @@ class Bot:
                 continue
             status = emp.get("days", {}).get(day, "")
             punches = emp.get("punches", {}).get(day, {})
-            if slot == "two_pm":
+            if slot in ("two_pm", "day2"):
                 if punches.get("in2"):
                     continue
+                # دخل الشفت الثاني وحده أو أكمل اليوم: لا إشعار
                 if status not in ("", "نصف دوام"):
+                    continue
+                if slot == "day2" and status == "نصف دوام" \
+                        and not punches.get("in1"):
                     continue
             else:
                 if punches.get("in1") or punches.get("in2"):
@@ -2139,7 +2520,7 @@ class Bot:
                 changed = True
                 continue
             if view.get("mode") in ("action", "shift", "confirm",
-                                    "night"):
+                                    "night", "today"):
                 number = view.get("number")
                 if number in [n for _i, n, _nm in remaining]:
                     continue  # ما زال يعالجه: لا نسحب الرسالة منه
@@ -2249,17 +2630,22 @@ class Bot:
             if start <= minutes < end:
                 sent += self.send_absent_alert(
                     slot, date, self.absent_candidates(slot, date))
-        # عامل الاستثناء الليلي: لا إشعار قبل موعده الجديد، وإن لم
-        # يدخل بعده بـ15 دقيقة وصل إشعار لكل المشرفين كالمعتاد
-        night_due = []
-        for idx, number, name in self.absent_candidates("night", date):
-            exc = self.data.night_exception(idx, date.day)
-            start_min = (int(exc["start"][:2]) * 60
-                         + int(exc["start"][3:]))
-            if minutes >= start_min + 15:
-                night_due.append((idx, number, name))
-        if night_due:
-            sent += self.send_absent_alert("night", date, night_due)
+        # عامل الاستثناء الليلي ودوام اليوم: لا إشعار قبل بداية
+        # دوامه المختار + 15 دقيقة (شفت واحد اليوم 12:15 ظهراً)،
+        # وإن لم يدخل بعدها وصل إشعار لكل المشرفين كالمعتاد،
+        # ولشفتي اليوم إشعار لكل فترة على حدة
+        for slot in ("night", "day1", "day2"):
+            due = []
+            for idx, number, name in self.absent_candidates(
+                    slot, date):
+                emp = self.data.employees[idx]
+                periods = self.data.effective_periods(emp, date.day)
+                period = periods[1] if slot == "day2" \
+                    and len(periods) == 2 else periods[0]
+                if period[0] + 15 <= minutes < period[1]:
+                    due.append((idx, number, name))
+            if due:
+                sent += self.send_absent_alert(slot, date, due)
         # تحديث إشعارات اليوم المفتوحة: من دخل يختفي من عند الكل
         for key in list(self._absent_local()):
             if key.startswith(date.isoformat() + "|"):
@@ -2386,7 +2772,7 @@ class Bot:
                 "%d — %s لم يحضر، ما الإجراء؟" % (number, name),
                 [[("❌ غياب", "%s:absent:%d" % (base, number)),
                   ("🔁 تغيير شفته", "%s:shift:%d" % (base, number))],
-                 [("🌙 عمل ليلاً", "%s:night:%d" % (base, number)),
+                 [("دوام اليوم", "%s:today:%d" % (base, number)),
                   ("إزالة العامل", "%s:remove:%d" % (base, number))],
                  [("تركها الآن", "%s:leave" % base),
                   ("رجوع", "%s:back" % base)]])
@@ -2401,6 +2787,43 @@ class Bot:
                 [[("شفت واحد", "%s:setshift1:%d" % (base, number)),
                   ("شفتان", "%s:setshift2:%d" % (base, number))],
                  [("رجوع", "%s:back" % base)]])
+            return True
+        if action == "today":
+            views[str(chat_id)] = {"mode": "today", "number": number,
+                                   "page": view.get("page", 0)}
+            self.save_settings()
+            emp = self.data.employees[idx]
+            current = today_exception_text(emp, today.day)
+            rows = [[("شفت واحد اليوم",
+                      "%s:todayone:%d" % (base, number)),
+                     ("شفتان اليوم",
+                      "%s:todaytwo:%d" % (base, number))],
+                    [("🌙 عمل ليلاً", "%s:night:%d" % (base, number)),
+                     ("وقت يدوي", "%s:todaymanual:%d" % (base, number))]]
+            if current:
+                rows.append([("إلغاء دوام اليوم",
+                              "%s:todaycancel:%d" % (base, number))])
+            rows.append([("رجوع", "%s:back" % base)])
+            self.edit_inline(
+                chat_id, message_id,
+                "دوام اليوم %d — %s\nشفته الأصلي: %s%s\n"
+                "اختر دوامه لليوم فقط، وشفته الأصلي لا يتغير "
+                "لباقي الأيام:"
+                % (number, name, self.data.shift_label(idx),
+                   "\nالحالي: " + current if current else ""),
+                rows)
+            return True
+        if action == "todaymanual":
+            views[str(chat_id)] = {"mode": "today", "number": number,
+                                   "page": view.get("page", 0)}
+            self.save_settings()
+            self.states[chat_id] = {
+                "step": "today_manual_start", "idx": idx,
+                "number": number, "name": name, "day": today.day,
+                "absent_key": key, "absent_code": code,
+                "absent_stamp": stamp}
+            self.send(chat_id, self._manual_start_prompt(number, name),
+                      buttons=[[("✖ إلغاء", "cancel")]])
             return True
         if action == "night":
             views[str(chat_id)] = {"mode": "night", "number": number,
@@ -2464,6 +2887,20 @@ class Bot:
             confirm = ("حُفظ: رقم %d — %s صار %s ✓"
                        % (number, name,
                           "شفتان" if value == 2 else "شفت واحد"))
+        elif action in ("todayone", "todaytwo"):
+            sched_type = "one" if action == "todayone" else "two"
+            record = self.data.set_day_schedule(
+                idx, today.day, sched_type, by=supervisor,
+                source=source)
+            done_action = day_schedule_text(record)
+            confirm = ("سُجّل %d — %s: %s ✓"
+                       % (number, name, day_schedule_text(record)))
+        elif action == "todaycancel":
+            cancelled = self.data.cancel_today_schedule(
+                idx, today.day, source=source)
+            done_action = "إلغاء دوام اليوم والرجوع للشفت الأصلي"
+            confirm = ("أُلغي دوام اليوم لرقم %d — %s، ورجع "
+                       "لشفته الأصلي ✓" % (number, name))
         elif action == "nightset":
             end = parse_night_end("%s:%s" % (extra[:2], extra[2:4]))
             if not end:
@@ -2500,6 +2937,10 @@ class Bot:
         self.save_settings()
         self.refresh_absent_alert(key, today)
         self.send(chat_id, confirm, buttons=self.main_buttons(chat_id))
+        if action in ("todaycancel", "todayone", "todaytwo"):
+            # رجع لأصليّه أو بدأ دوامه المختار: إن فات موعد
+            # إشعار لم يحضر وصل الآن
+            self.check_absent_alerts(self._now())
         return True
 
     # ---- التحضير بالأسماء (أزرار داخل الرسالة، بصلاحية المدير) ----
@@ -2539,42 +2980,41 @@ class Bot:
                 continue
             status = emp.get("days", {}).get(str(day), "")
             punches = emp.get("punches", {}).get(str(check_day), {})
-            shifts = int(emp.get("shifts", 1) or 1)
+            # مجموعة الشفت في الأسماء تتبع دوام اليوم المختار
+            periods = self.data.effective_periods(emp, day)
+            if today_exception_of(emp, day):
+                effective_shift = 2 if len(periods) == 2 else 1
+            else:
+                effective_shift = self.data.shift_of(i) or 0
             if kind == "absent":
-                exc = night_exception_of(emp, day)
-                if exc and not status:
+                if today_exception_of(emp, day) and not status:
                     now = self._now()
                     if (now.hour * 60 + now.minute
-                            < int(exc["start"][:2]) * 60
-                            + int(exc["start"][3:])):
-                        continue  # قبل موعده الجديد: لا يظهر غائباً
+                            < periods[0][0]):
+                        continue  # قبل بداية دوامه: لا يظهر غائباً
                 if not status:
                     out.append((i, emp_number(i), emp["name"],
-                                self.data.shift_of(i) or 0))
+                                effective_shift))
             elif kind == "out":
                 if self._inside(emp, check_day):
                     out.append((i, emp_number(i), emp["name"],
-                                self.data.shift_of(i) or 0))
-            else:  # دخول: من لم يدخل بعد (أو لم يدخل شفته الثاني)
+                                effective_shift))
+            else:  # دخول: من لم يدخل بعد أو لم يدخل فترته الثانية
                 if status in ("حاضر", "غائب", "سكليف", "إجازة أسبوعية"):
                     continue
-                inside = self._inside(emp, day)
-                if inside:
+                if self._inside(emp, day):
                     continue
-                if punches.get("in1") and not (
-                        shifts == 2 and not friday
-                        and not night_exception_of(emp, day)
-                        and punches.get("out1") and not punches.get("in2")):
+                if not self.data._punch_available(emp, day, "in"):
                     continue
                 out.append((i, emp_number(i), emp["name"],
-                                self.data.shift_of(i) or 0))
+                            effective_shift))
         return out
 
     @staticmethod
     def _inside(emp, day):
-        p = emp.get("punches", {}).get(str(day), {})
-        return bool((p.get("in2") and not p.get("out2"))
-                    or (p.get("in1") and not p.get("out1")))
+        events = Data._punch_events(
+            emp.get("punches", {}).get(str(day), {}))
+        return bool(events and events[-1][0] == "in")
 
     def names_keyboard(self, state):
         candidates = state["candidates"]
@@ -2752,12 +3192,14 @@ class Bot:
         return self.settings.get("names", {}).get(str(chat_id), "مشرف")
 
     def main_buttons(self, chat_id=None):
-        """رئيسية أربعة أزرار فقط وزر المزيد، والباقي في «المزيد»."""
+        """القائمة الرئيسية (المجموعة الأولى) لكل دور: دخول|خروج،
+        تعديل|غياب، دوام اليوم الاستثنائي|المزيد."""
         return [[("🟢 دخول جماعي لليوم", "bulk_entry"),
                  ("🔴 خروج جماعي لليوم", "bulk_exit")],
                 [("✏️ تعديل تحضير عامل", "edit"),
                  ("❌ غياب جماعي", "bulk_absent")],
-                [("المزيد ⬇", "more")]]
+                [("دوام اليوم الاستثنائي", "today_schedule"),
+                 ("المزيد ⬇", "more")]]
 
     def more_buttons(self, chat_id=None):
         """قائمة «المزيد» الفرعية بالباقي بحسب صلاحيات المشرف."""
@@ -3061,13 +3503,7 @@ class Bot:
                          for j in range(i, min(i + 2, len(STATUSES)))])
         rows.append([("🕐 نسيت تحضيره", "forgot")])
         if edit:
-            rows.append([("🌙 عمل ليلاً", "night")])
-            exc = night_exception_of(emp, day) if emp is not None else None
-            punches = (emp.get("punches", {}).get(str(day), {})
-                       if emp is not None else {})
-            if exc and not (punches.get("in1") or punches.get("in2")):
-                rows.append([("🌙 إلغاء استثناء العمل الليلي",
-                              "night_cancel")])
+            rows.append([("دوام اليوم", "today_schedule")])
             rows.append([("🗑 إلغاء التحضير", "cancel_attendance")])
         rows.append([("🏠 القائمة الرئيسية", "home")])
         return rows
@@ -3081,24 +3517,152 @@ class Bot:
                 [("وقت آخر", "night_other")],
                 [("🏠 القائمة الرئيسية", "home")]]
 
+    # ---- «دوام اليوم» من البوت: زر واحد يجمع الاستثناءات ----
+    def _manual_start_prompt(self, number, name):
+        return ("وقت يدوي لدوام اليوم %d — %s\n"
+                "اكتب بداية الدوام بالساعة والدقائق: 24 ساعة مثل "
+                "14:00، أو 12 ساعة مع الكلمة مثل 2 ظهراً.\n"
+                "12 صباحاً تعني 12:00 بعد منتصف الليل بداية اليوم."
+                % (number, name))
+
+    def _manual_end_prompt(self, number, name, start):
+        return ("وقت يدوي لدوام اليوم %d — %s\n"
+                "البداية %s. اكتب نهاية الدوام بالساعة والدقائق: "
+                "24 ساعة مثل 22:00، أو 12 ساعة مع الكلمة مثل "
+                "10 ليلاً. و12 ليلاً تعني نهاية اليوم 24:00."
+                % (number, name, arabic_clock(start)))
+
+    def _today_buttons(self, emp, day):
+        rows = [[("شفت واحد اليوم", "today_one"),
+                 ("شفتان اليوم", "today_two")],
+                [("🌙 عمل ليلاً", "today_night"),
+                 ("وقت يدوي", "today_manual")]]
+        if today_exception_of(emp, day):
+            rows.append([("إلغاء دوام اليوم", "today_cancel")])
+        return rows
+
+    def _start_today(self, chat_id, idx, number, day):
+        emp = self.data.employees[idx]
+        self.states[chat_id] = {
+            "step": "today_pick", "idx": idx, "number": number,
+            "name": emp.get("name", ""), "day": int(day)}
+        current = today_exception_text(emp, day)
+        self.send(
+            chat_id,
+            "دوام اليوم %d — %s — يوم %d\nشفته الأصلي: %s%s\n"
+            "اختر دوامه لليوم فقط، وشفته الأصلي لا يتغير لباقي "
+            "الأيام:"
+            % (number, emp.get("name", ""), int(day),
+               self.data.shift_label(idx),
+               "\nالحالي: " + current if current else ""),
+            buttons=self._today_buttons(emp, day))
+
+    def _today_result_text(self, idx, day, headline):
+        emp = self.data.employees[idx]
+        punches = emp.get("punches", {}).get(str(day), {})
+        status = emp.get("days", {}).get(str(day), "")
+        late = (punches.get("late1_min", 0) or 0) + \
+            (punches.get("late2_min", 0) or 0)
+        lines = [headline]
+        entered = punches.get("in1") or punches.get("in2")
+        if entered:
+            lines.append(
+                "دخوله %s باقٍ، حالته %s، %s."
+                % (arabic_clock(entered), status or "—",
+                   "التأخير %d دقيقة" % late if late
+                   else "بلا تأخير"))
+        elif status:
+            lines.append("حالته %s." % status)
+        else:
+            lines.append("لم يدخل بعد، وإشعار «لم يحضر» بعد "
+                         "بداية دوامه المختار + 15 دقيقة.")
+        return "\n".join(lines)
+
+    def _mark_absent_handled(self, state, action_text):
+        if not state or not state.get("absent_key"):
+            return
+        alerts = self.data.absent_alerts()
+        entry = alerts.get(state["absent_key"]) or {}
+        worker = (entry.get("workers") or {}).setdefault(
+            str(state["number"]), {"name": state.get("name", "")})
+        worker["handled_by"] = state.get("handled_by", "")
+        worker["action"] = action_text
+        alerts[state["absent_key"]] = entry
+        self.data.save_absent_alerts(alerts)
+
+    def _refresh_today_alerts(self, day):
+        today = self._today()
+        if int(day) == today.day:
+            for key in list(self._absent_local()):
+                if key.startswith(today.isoformat() + "|"):
+                    self.refresh_absent_alert(key, today)
+            self.check_absent_alerts(self._now())
+
+    def _apply_day_schedule(self, chat_id, state, sched_type,
+                            start=None, end=None):
+        supervisor = self.sup_name(chat_id)
+        record = self.data.set_day_schedule(
+            state["idx"], state["day"], sched_type, by=supervisor,
+            source="البوت — %s" % supervisor,
+            start_text=start, end_text=end)
+        self.states.pop(chat_id, None)
+        if record is None:
+            self.send(chat_id,
+                      "⚠️ الوقت غير صحيح، لم يُسجل شيء.",
+                      buttons=self.main_buttons(chat_id))
+            return None
+        state = dict(state, handled_by=supervisor)
+        self._mark_absent_handled(state, day_schedule_text(record))
+        self.on_change()
+        self.send(chat_id, self._today_result_text(
+            state["idx"], state["day"],
+            "سُجّل %d — %s — يوم %d: %s ✓"
+            % (state["number"], state["name"], state["day"],
+               day_schedule_text(record))),
+            buttons=self.main_buttons(chat_id))
+        self._refresh_today_alerts(state["day"])
+        return record
+
+    def _apply_cancel_today(self, chat_id, state):
+        supervisor = self.sup_name(chat_id)
+        cancelled = self.data.cancel_today_schedule(
+            state["idx"], state["day"],
+            source="البوت — %s" % supervisor)
+        self.states.pop(chat_id, None)
+        if not cancelled:
+            self.send(chat_id,
+                      "لا يوجد دوام يوم استثنائي لهذا العامل، "
+                      "ولم يتغير شيء.",
+                      buttons=self.main_buttons(chat_id))
+            return ""
+        state = dict(state, handled_by=supervisor)
+        self._mark_absent_handled(
+            state, "إلغاء دوام اليوم والرجوع للشفت الأصلي")
+        self.on_change()
+        self.send(chat_id, self._today_result_text(
+            state["idx"], state["day"],
+            "أُلغي دوام اليوم لرقم %d — %s — يوم %d، ورجع "
+            "لشفته الأصلي ✓"
+            % (state["number"], state["name"], state["day"])),
+            buttons=self.main_buttons(chat_id))
+        self._refresh_today_alerts(state["day"])
+        return cancelled
+
     def _apply_night(self, chat_id, idx, number, name, day, end):
-        """تطبيق الاستثناء من البوت وتأكيده، وتحديث إشعارات اليوم
-        المفتوحة فيختفي العامل من عند الكل."""
+        """تطبيق الاستثناء الليلي من البوت وتأكيده بالكلمات،
+        وتحديث إشعارات اليوم فيختفي العامل من عند الكل."""
         supervisor = self.sup_name(chat_id)
         exc = self.data.set_night_exception(
             idx, day, end, by=supervisor,
             source="البوت — %s" % supervisor)
         self.states.pop(chat_id, None)
         self.on_change()
-        today = self._today()
-        if day == today.day:
-            for key in list(self._absent_local()):
-                if key.startswith(today.isoformat() + "|"):
-                    self.refresh_absent_alert(key, today)
-        self.send(chat_id,
-                  "🌙 سُجّل %d — %s — يوم %d: %s ✓"
-                  % (number, name, day, night_exception_text(exc)),
-                  buttons=self.main_buttons(chat_id))
+        self.send(chat_id, self._today_result_text(
+            idx, day,
+            "🌙 سُجّل %d — %s — يوم %d: %s ✓"
+            % (number, name, day, night_exception_text(exc))),
+            buttons=self.main_buttons(chat_id))
+        self._refresh_today_alerts(day)
         return exc
 
     # ---- «نسيت تحضيره» من البوت ----
@@ -3305,6 +3869,102 @@ class Bot:
                                    "أرسل كود المشرفين للربط.")
             return
         state = self.states.get(chat_id)
+        if state and str(state.get("step", "")).startswith("today_"):
+            if text in ("الرئيسية", "إلغاء", "انتهاء"):
+                self.states.pop(chat_id, None)
+                self.send(chat_id, "أُلغي دوام اليوم، لم يُسجل شيء.",
+                          buttons=self.main_buttons(chat_id))
+                return
+            if state["step"] == "today_number":
+                # من زر «دوام اليوم الاستثنائي» في القائمة الرئيسية
+                number = int(text) if text.isdigit() else 0
+                idx = number - NUMBER_BASE
+                emp = (self.data.employees[idx]
+                       if 0 <= idx < len(self.data.employees)
+                       else None)
+                if emp is None or not emp.get("name", "").strip():
+                    self.send(
+                        chat_id,
+                        "لا يوجد عامل بهذا الرقم. أرسل رقم العامل "
+                        "الصحيح لدوام اليوم الاستثنائي:",
+                        buttons=[[("🏠 القائمة الرئيسية", "home")]])
+                    return
+                self._start_today(chat_id, idx, number,
+                                  self._today().day)
+                return
+            if state["step"] == "today_pick":
+                if text == "شفت واحد اليوم":
+                    self._apply_day_schedule(chat_id, state, "one")
+                    return
+                if text == "شفتان اليوم":
+                    self._apply_day_schedule(chat_id, state, "two")
+                    return
+                if text == "🌙 عمل ليلاً":
+                    self.states[chat_id] = dict(
+                        state, step="night_pick")
+                    self.send(
+                        chat_id,
+                        "🌙 %d — %s — يوم %d عمل ليلاً، متى انتهى "
+                        "فجراً؟\nسيرتاح 12 ساعة ويداوم عصراً بنفس "
+                        "الرقم، وشفته الأصلي لا يتغير لباقي الأيام."
+                        % (state["number"], state["name"],
+                           state["day"]),
+                        buttons=self.night_buttons())
+                    return
+                if text == "وقت يدوي":
+                    self.states[chat_id] = dict(
+                        state, step="today_manual_start")
+                    self.send(
+                        chat_id,
+                        self._manual_start_prompt(state["number"],
+                                                  state["name"]),
+                        buttons=[[("✖ إلغاء", "cancel")]])
+                    return
+                if text == "إلغاء دوام اليوم":
+                    self._apply_cancel_today(chat_id, state)
+                    return
+                emp = self.data.employees[state["idx"]]
+                self.send(chat_id,
+                          "اختر دوام اليوم من الكيبورد:",
+                          buttons=self._today_buttons(
+                              emp, state["day"]))
+                return
+            if state["step"] == "today_manual_start":
+                start = parse_day_time(text)
+                if not start:
+                    self.send(
+                        chat_id,
+                        "⚠️ الوقت غير صحيح، لم يُسجل شيء.\n"
+                        + self._manual_start_prompt(
+                            state["number"], state["name"]),
+                        buttons=[[("✖ إلغاء", "cancel")]])
+                    return
+                self.states[chat_id] = dict(
+                    state, step="today_manual_end", start=start)
+                self.send(
+                    chat_id,
+                    self._manual_end_prompt(state["number"],
+                                            state["name"], start),
+                    buttons=[[("✖ إلغاء", "cancel")]])
+                return
+            if state["step"] == "today_manual_end":
+                end = parse_day_time(text, allow_24=True)
+                if not end or _time_min(end) <= _time_min(
+                        state["start"]):
+                    self.send(
+                        chat_id,
+                        "⚠️ نهاية الدوام غير صحيحة أو ليست بعد "
+                        "البداية %s، لم يُسجل شيء.\n"
+                        % arabic_clock(state["start"])
+                        + self._manual_end_prompt(
+                            state["number"], state["name"],
+                            state["start"]),
+                        buttons=[[("✖ إلغاء", "cancel")]])
+                    return
+                self._apply_day_schedule(
+                    chat_id, state, "manual",
+                    start=state["start"], end=end)
+                return
         if state and state.get("step") in ("night_pick", "night_time"):
             if text in ("الرئيسية", "إلغاء", "انتهاء"):
                 self.states.pop(chat_id, None)
@@ -3325,7 +3985,7 @@ class Bot:
                     self.send(chat_id,
                               "🌙 %d — %s: اكتب وقت انتهاء عمله "
                               "الليلي فجراً بالساعة والدقائق، مثل "
-                              "6:30 أو ٦:٣٠:"
+                              "6:30 أو ٦:٣٠ أو 6:30 صباحاً:"
                               % (state["number"], state["name"]),
                               buttons=[[("✖ إلغاء", "cancel")]])
                     return
@@ -3333,26 +3993,21 @@ class Bot:
                           "متى انتهى عمله الليلي فجراً؟ اختر:",
                           buttons=self.night_buttons())
                 return
-            # night_time: وقت يدوي بالساعة والدقائق
+            # night_time: وقت يدوي بصيغتي 24/12 ساعة
             end = parse_night_end(text)
             if not end:
                 self.send(chat_id,
                           "⚠️ الوقت غير صحيح، لم يُسجل شيء. اكتب وقت "
                           "انتهاء العمل الليلي فجراً بالساعة والدقائق، "
-                          "مثل 6:30 أو ٦:٣٠:",
+                          "مثل 6:30 أو ٦:٣٠ أو 6:30 صباحاً:",
                           buttons=[[("✖ إلغاء", "cancel")]])
                 return
             if state.get("absent_key"):
                 # من إشعار لم يحضر: يُعالج فيختفي من عند الكل
-                alerts = self.data.absent_alerts()
-                entry = alerts.get(state["absent_key"]) or {}
-                worker = (entry.get("workers") or {}).setdefault(
-                    str(state["number"]), {"name": state["name"]})
-                worker["handled_by"] = self.sup_name(chat_id)
-                worker["action"] = "عمل ليلاً: %s" % night_exception_text(
-                    {"end": end, "start": night_start_for(end)})
-                alerts[state["absent_key"]] = entry
-                self.data.save_absent_alerts(alerts)
+                self._mark_absent_handled(
+                    dict(state, handled_by=self.sup_name(chat_id)),
+                    "عمل ليلاً: %s" % night_exception_text(
+                        {"end": end, "start": night_start_for(end)}))
             self._apply_night(chat_id, state["idx"], state["number"],
                               state["name"], state["day"], end)
             return
@@ -3390,7 +4045,7 @@ class Bot:
                 self.send(chat_id,
                           "🕐 %d — %s — يوم %d: ما وقت %s الفعلي؟ "
                           "اكتبه بالساعة والدقائق، مثل 9:05 أو "
-                          "٩:٠٥ أو 18:10:"
+                          "٩:٠٥ أو 18:10 أو 6:10 مغرباً:"
                           % (state["number"], state["name"],
                              state["day"],
                              "الدخول" if kind == "in" else "الخروج"),
@@ -3402,7 +4057,7 @@ class Bot:
                     self.send(chat_id,
                               "⚠️ الوقت غير صحيح، لم يُسجل شيء. "
                               "اكتب الوقت الفعلي بالساعة والدقائق، "
-                              "مثل 9:05 أو ٩:٠٥ أو 18:10:",
+                              "مثل 9:05 أو ٩:٠٥ أو 18:10 أو 6:10 مغرباً:",
                               buttons=[[("✖ إلغاء", "cancel")]])
                     return
                 effective = period_date(self.data.year,
@@ -3826,7 +4481,9 @@ class Bot:
                 self.data.clear_shift(idx)
                 self.data.employees[idx] = {
                     "name": name, "off": "", "section": "", "days": {},
-                    "times": {}, "punches": {}, "marked_by": {}}
+                    "times": {}, "punches": {}, "marked_by": {},
+                    "corrections": {}, "night_exceptions": {},
+                    "day_schedules": {}}
                 self.data.save()
                 self.data.propagate_worker_forward(name, idx)
                 supervisor = self.sup_name(chat_id)
@@ -3899,6 +4556,12 @@ class Bot:
                                 ("شفتان", "shift2")],
                                [("✖ إلغاء", "cancel")]])
             return
+        if text == "دوام اليوم الاستثنائي":
+            self.states[chat_id] = {"step": "today_number"}
+            self.send(chat_id,
+                      "دوام اليوم الاستثنائي: أرسل رقم العامل.",
+                      buttons=[[("🏠 القائمة الرئيسية", "home")]])
+            return
         if text == "تعديل":
             self.states[chat_id] = {"step": "edit_number"}
             self.send(chat_id, "تعديل تحضير: أرسل رقم العامل الذي أخطأت "
@@ -3936,25 +4599,33 @@ class Bot:
             old = emp.get("days", {}).get(str(day), "") or "غير محضّر"
             punches = emp.get("punches", {}).get(str(day), {})
             clock = ""
-            if punches.get("in1"):
-                clock = "دخول " + punches["in1"]
+            if punches.get("in1") or punches.get("in2"):
+                parts = []
+                if punches.get("in1"):
+                    parts.append("دخول "
+                                 + arabic_clock(punches["in1"]))
                 if punches.get("out1"):
-                    clock += " وخروج " + punches["out1"]
+                    parts.append("خروج "
+                                 + arabic_clock(punches["out1"]))
                 if punches.get("in2"):
-                    clock += " ودخول الشفت الثاني " + punches["in2"]
+                    parts.append("دخول الشفت الثاني "
+                                 + arabic_clock(punches["in2"]))
                 if punches.get("out2"):
-                    clock += " وخروجه " + punches["out2"]
+                    parts.append("خروجه "
+                                 + arabic_clock(punches["out2"]))
+                clock = " و".join(parts)
             elif emp.get("times", {}).get(str(day), ""):
-                clock = "حُضّر الساعة " + emp["times"][str(day)]
+                clock = ("حُضّر الساعة "
+                         + arabic_clock(emp["times"][str(day)]))
             self.states[chat_id] = {"step": "edit_status", "emp": emp,
                                     "idx": state.get(
                                         "idx", state["number"]
                                         - NUMBER_BASE),
                                     "number": state["number"], "day": day,
                                     "old": old}
-            exc = night_exception_of(emp, day)
-            night_note = ("\n🌙 %s" % night_exception_text(exc)
-                          if exc else "")
+            today_note_text = today_exception_text(emp, day)
+            night_note = ("\n" + today_note_text
+                          if today_note_text else "")
             self.send(chat_id,
                       "رقم %d — %s — يوم %d: الحالي «%s»%s%s\n"
                       "اختر الحالة الصحيحة:"
@@ -3967,6 +4638,10 @@ class Bot:
             if text == "🕐 نسيت تحضيره":
                 self._start_forgot(chat_id, state["idx"],
                                    state["number"], state["day"])
+                return
+            if text == "دوام اليوم":
+                self._start_today(chat_id, state["idx"],
+                                  state["number"], state["day"])
                 return
             if text == "🌙 عمل ليلاً":
                 self.states[chat_id] = {
@@ -4003,7 +4678,7 @@ class Bot:
                               buttons=self.main_buttons(chat_id))
                 else:
                     self.send(chat_id,
-                              "لا يمكن إلغاء الاستثناء بعد دخول العامل، "
+                              "لا يوجد استثناء عمل ليلي لهذا العامل، "
                               "ولم يتغير شيء.",
                               buttons=self.main_buttons(chat_id))
                 return
@@ -4454,7 +5129,9 @@ class Bot:
                           "✓ %d — %s (%s) %s الساعة %s (المجموع %d). "
                           "التالي أو «✔ انتهاء»."
                           % (number, emp["name"],
-                             self.data.shift_label(i), label, time_text,
+                             self.data.day_shift_label(
+                                 i, self._today().day),
+                             label, arabic_clock(time_text),
                              state["count"]),
                           buttons=[[("✔ انتهاء", "finish")]])
                 return
@@ -4553,7 +5230,8 @@ class Bot:
         self.send(chat_id,
                   "الرقم %d — %s (%s)\nاعتمد دخوله أو خروجه:"
                   % (number, name,
-                     self.data.shift_label(idx) if idx is not None else ""),
+                     self.data.day_shift_label(idx, self._today().day)
+                     if idx is not None else ""),
                   buttons=[[("🟢 اعتماد دخول", "confirm_in"),
                             ("🔴 اعتماد خروج", "confirm_out")],
                            [("✖ إلغاء", "cancel")]])
@@ -4786,18 +5464,17 @@ class Bot:
             if entered or status == "نصف دوام":
                 line = "%d %s — %s" % (emp_number(i),
                                         self._esc(emp["name"]),
-                                        self.data.shift_label(i))
+                                        self.data.day_shift_label(i, day))
                 if entered:
                     line += "، دخل %s" % self._time_ar(entered)
                 incomplete.append(line)
             elif not status:
-                exc = night_exception_of(emp, day)
-                if exc and now_min < (int(exc["start"][:2]) * 60
-                                      + int(exc["start"][3:])):
-                    continue  # قبل موعده الجديد: لا يظهر لم يدخل
+                if today_exception_of(emp, day) and now_min < \
+                        self.data.effective_periods(emp, day)[0][0]:
+                    continue  # قبل بداية دوامه: لا يظهر لم يدخل
                 not_in.append("%d %s — %s" % (
                     emp_number(i), self._esc(emp["name"]),
-                    self.data.shift_label(i)))
+                    self.data.day_shift_label(i, day)))
         lines = ["<b>لم يُحضّروا اليوم</b> — %s" % self._today_label()]
         if not not_in and not incomplete:
             lines.append("حُضّر جميع العمال اليوم")
@@ -4814,39 +5491,38 @@ class Bot:
         return "\n".join(lines)
 
     def no_exit_text(self):
-        """الشكل 3: مجموعتان بموعد الخروج المتوقع."""
+        """الشكل 3: مجموعات بموعد الخروج المتوقع من دوام اليوم."""
         today = self._today()
         day = today.day
-        friday = today.weekday() == 4
-        noon, night = [], []
+        groups = {}
         for i, emp in enumerate(self.data.employees):
             if not emp.get("name", "").strip():
                 continue
             punches = emp.get("punches", {}).get(str(day), {})
-            shifts = int(emp.get("shifts", 1) or 1)
-            if punches.get("in2") and not punches.get("out2"):
-                entered, late, exits_noon = (punches["in2"],
-                                             punches.get("late2"), False)
-            elif punches.get("in1") and not punches.get("out1"):
-                entered, late = punches["in1"], punches.get("late1")
-                exits_noon = (shifts == 2 and not friday
-                              and not night_exception_of(emp, day))
-            else:
+            events = Data._punch_events(punches)
+            if not events or events[-1][0] != "in":
                 continue
+            periods = self.data.effective_periods(emp, day)
+            _slots, _late, _complete, _inside, event_periods = \
+                self.data._assign_events(events, periods)
+            period = event_periods[-1] if event_periods else 0
+            end_min = periods[min(period, len(periods) - 1)][1]
+            entered = events[-1][1]
+            late = bool(punches.get("late1") or punches.get("late2"))
             line = "%d %s — دخل %s%s" % (
                 emp_number(i), self._esc(emp["name"]),
                 self._time_ar(entered), " متأخراً" if late else "")
-            (noon if exits_noon else night).append(line)
+            groups.setdefault(end_min, []).append(line)
         lines = ["<b>من لم يخرج</b> — %s" % self._today_label()]
-        if not noon and not night:
+        if not groups:
             lines.append("لا عمال داخلين الآن")
             return "\n".join(lines)
-        if noon:
-            lines.append("<blockquote><b>يخرجون 12 ظهراً</b>\n%s</blockquote>"
-                         % "\n".join(noon))
-        if night:
-            lines.append("<blockquote><b>يخرجون 12 ليلاً</b>\n%s</blockquote>"
-                         % "\n".join(night))
+        for end_min in sorted(groups):
+            end_text = "%02d:%02d" % (end_min // 60, end_min % 60)
+            lines.append(
+                "<blockquote><b>يخرجون %s</b>\n%s</blockquote>"
+                % (arabic_clock(end_text),
+                   "\n".join(groups[end_min])))
         return "\n".join(lines)
 
     def summary_text(self):
@@ -4865,12 +5541,11 @@ class Bot:
             if status in counts:
                 counts[status] += 1
             elif not status:
-                exc = night_exception_of(emp, day)
                 now = self._now()
-                if exc and (now.hour * 60 + now.minute
-                            < int(exc["start"][:2]) * 60
-                            + int(exc["start"][3:])):
-                    pass  # قبل موعده الجديد: لا يظهر لم يُحضّر
+                if today_exception_of(emp, day) and (
+                        now.hour * 60 + now.minute
+                        < self.data.effective_periods(emp, day)[0][0]):
+                    pass  # قبل بداية دوامه: لا يظهر لم يُحضّر
                 else:
                     missing.append((i, emp))
             punches = emp.get("punches", {}).get(str(day), {})
@@ -4878,12 +5553,9 @@ class Bot:
                 (punches.get("late2_min", 0) or 0)
             if late_min or status == "تأخير":
                 late_list.append((i, emp, late_min))
-            shifts = int(emp.get("shifts", 1) or 1)
-            if punches.get("in1") and not punches.get("out1"):
-                no_exit.append((i, emp, punches["in1"]))
-            elif shifts == 2 and punches.get("in2") and not punches.get(
-                    "out2"):
-                no_exit.append((i, emp, punches["in2"]))
+            events = Data._punch_events(punches)
+            if events and events[-1][0] == "in":
+                no_exit.append((i, emp, events[-1][1]))
         weekdays = ["الاثنين", "الثلاثاء", "الأربعاء", "الخميس",
                     "الجمعة", "السبت", "الأحد"]
         lines = ["ملخص اليوم — %s %d/%d" % (
@@ -4906,12 +5578,14 @@ class Bot:
         if missing:
             lines.append("لم يُحضّروا:")
             lines += ["%d %s — %s" % (
-                emp_number(i), emp["name"], self.data.shift_label(i))
+                emp_number(i), emp["name"],
+                self.data.day_shift_label(i, day))
                 for i, emp in missing]
         if no_exit:
             lines.append("لم يخرجوا بعد:")
             lines += ["%d %s — دخل %s" % (
-                emp_number(i), emp["name"], t) for i, emp, t in no_exit]
+                emp_number(i), emp["name"], arabic_clock(t))
+                for i, emp, t in no_exit]
         return chr(10).join(lines)
 
 
@@ -5610,18 +6284,19 @@ class App(tk.Tk):
                            or punches_cell.get("late2")
                            else sup_color or STATUS_BG.get(status, band))
                 night_exc = night_exception_of(emp, day)
+                day_sched = day_schedule_of(emp, day)
+                today_exc = today_exception_of(emp, day)
                 if not self.official and status:
-                    # تفاصيل التحضير: مربع اليوم مقسم على أجزاء الشفتات
+                    # تفاصيل التحضير: مربع اليوم مقسم على فترات
+                    # دوام اليوم الفعلي
                     punches = emp.get("punches", {}).get(str(day), {})
-                    shifts = int(emp.get("shifts", 1) or 1)
-                    friday = self.data.expected_start(
-                        shifts, "in1", day) == "14:00"
+                    two_periods = len(self.data.effective_periods(
+                        emp, day)) == 2
                     squares = ([("دخول", "in1", "late1"),
                                  ("خروج", "out1", None),
                                  ("دخول", "in2", "late2"),
                                  ("خروج", "out2", None)]
-                               if shifts == 2 and not friday
-                               and not night_exc else
+                               if two_periods else
                                [("دخول", "in1", "late1"),
                                 ("خروج", "out1", None)])
                     cols = 2
@@ -5648,25 +6323,47 @@ class App(tk.Tk):
                             text=(punches.get(key, "—")
                                   + (" تأخر %dد" % late_m if late_m else "")),
                             font=("Segoe UI", 8), fill="#374151")
+                    if today_exc:
+                        canvas.create_text(
+                            x1 + 7, y1 + 7,
+                            text="🌙" if night_exc else "◷",
+                            font=("Segoe UI", 9, "bold"),
+                            fill="#5B21B6")
                     continue
                 canvas.create_rectangle(
                     x1, y1, x2, y2, outline="#D1D5DB",
-                    fill="#EDE9FE" if night_exc and not status else cell_bg)
-                if night_exc and not status and not self.official:
+                    fill="#EDE9FE" if today_exc and not status
+                    else cell_bg)
+                if today_exc and not status and not self.official:
+                    if night_exc:
+                        lines = ["🌙 عمل ليلاً",
+                                 "دوامه %s" % arabic_clock(
+                                     night_exc["start"]),
+                                 "حتى %s فجراً" % _clock12(
+                                     night_exc["end"])]
+                    elif day_sched["type"] == "one":
+                        lines = ["دوام اليوم", "شفت واحد",
+                                 "%s–%s" % (arabic_clock("12:00"),
+                                            arabic_clock("24:00"))]
+                    elif day_sched["type"] == "two":
+                        lines = ["دوام اليوم", "شفتان",
+                                 "%s–%s" % (arabic_clock("09:00"),
+                                            arabic_clock("24:00"))]
+                    else:
+                        lines = ["دوام اليوم", "وقت يدوي",
+                                 "%s–%s" % (
+                                     arabic_clock(day_sched["start"]),
+                                     arabic_clock(day_sched["end"]))]
+                    for line_index, line in enumerate(lines):
+                        canvas.create_text(
+                            (x1 + x2) / 2, y1 + 14 + line_index * 17,
+                            text=line,
+                            font=("Segoe UI", 8, "bold"),
+                            fill="#5B21B6")
+                elif today_exc and not status and self.official:
                     canvas.create_text(
-                        (x1 + x2) / 2, y1 + 14, text="🌙 عمل ليلاً",
-                        font=("Segoe UI", 9, "bold"), fill="#5B21B6")
-                    canvas.create_text(
-                        (x1 + x2) / 2, y1 + 32,
-                        text="دوامه %s" % _clock12(night_exc["start"]),
-                        font=("Segoe UI", 9, "bold"), fill="#5B21B6")
-                    canvas.create_text(
-                        (x1 + x2) / 2, y1 + 48,
-                        text="حتى %s فجراً" % _clock12(night_exc["end"]),
-                        font=("Segoe UI", 8), fill="#6D28D9")
-                elif night_exc and not status and self.official:
-                    canvas.create_text(
-                        (x1 + x2) / 2, (y1 + y2) / 2, text="🌙",
+                        (x1 + x2) / 2, (y1 + y2) / 2,
+                        text="🌙" if night_exc else "◷",
                         font=("Segoe UI", 12, "bold"), fill="#5B21B6")
                 if status:
                     punches = emp.get("punches", {}).get(str(day), {})
@@ -5684,10 +6381,12 @@ class App(tk.Tk):
                     late_min = (punches.get("late1_min", 0)
                                 + punches.get("late2_min", 0))
                     label = SYMBOL.get(status, "")
-                    if night_exc:
-                        label = "🌙 " + label
+                    if today_exc and not self.official:
+                        label = ("🌙 " if night_exc else "◷ ") + label
                     if self.official:
                         label = label.split(" ")[0]
+                        if today_exc:
+                            label += "🌙" if night_exc else "◷"
                     canvas.create_text(
                         (x1 + x2) / 2,
                         y1 + (14 if self.official else 11),
@@ -5737,7 +6436,7 @@ class App(tk.Tk):
         menu.add_command(
             label="%d — %s — يوم %d: %s%s"
             % (emp_number(idx), emp["name"], day, current,
-               " الساعة " + clock if clock else ""),
+               " الساعة " + arabic_clock(clock) if clock else ""),
             state="disabled")
         menu.add_separator()
         for status in STATUSES:
@@ -5745,20 +6444,13 @@ class App(tk.Tk):
                 label=("✓ " if status == current else "") + status,
                 command=lambda s=status: self._set_cell(idx, day, s))
         menu.add_separator()
-        exc = night_exception_of(emp, day)
-        if exc:
-            menu.add_command(
-                label="🌙 " + night_exception_text(exc),
-                state="disabled")
-            punches = emp.get("punches", {}).get(str(day), {})
-            if not (punches.get("in1") or punches.get("in2")):
-                menu.add_command(
-                    label="🌙 إلغاء استثناء العمل الليلي",
-                    command=lambda: self._cancel_night(idx, day))
+        today_text = today_exception_text(emp, day)
+        if today_text:
+            menu.add_command(label=today_text, state="disabled")
         menu.add_command(label="🕐 نسيت تحضيره",
                          command=lambda: self._forgot_dialog(idx, day))
-        menu.add_command(label="🌙 عمل ليلاً",
-                         command=lambda: self._night_dialog(idx, day))
+        menu.add_command(label="دوام اليوم",
+                         command=lambda: self._today_dialog(idx, day))
         menu.add_separator()
         menu.add_command(label="🗑 إلغاء التحضير",
                          command=lambda: self._set_cell(idx, day, ""))
@@ -5773,22 +6465,150 @@ class App(tk.Tk):
                 for key in list(self.bot._absent_local()):
                     if key.startswith(today.isoformat() + "|"):
                         self.bot.refresh_absent_alert(key, today)
+                self.bot.check_absent_alerts()
             except Exception:
                 pass
+
+    _refresh_after_today = _refresh_after_night
 
     def _cancel_night(self, idx, day):
         if self._period_locked() and not self._unlock_period():
             return
         if self.data.cancel_night_exception(idx, day):
             self._refresh_after_night(day)
-            try:
-                self.bot.check_absent_alerts()
-            except Exception:
-                pass
         else:
             messagebox.showwarning(
                 "استثناء العمل الليلي",
-                "لا يمكن إلغاء الاستثناء بعد دخول العامل.")
+                "لا يوجد استثناء عمل ليلي لهذا العامل.")
+
+    def _today_dialog(self, idx, day):
+        """حوار «دوام اليوم» من خلية العامل: شفت واحد/شفتان اليوم،
+        عمل ليلاً، وقت يدوي بداية ونهاية، أو إلغاء والرجوع
+        للأصلي. الشفت الأصلي لا يتغير لباقي الأيام، وإن كان
+        دخل أُعيد حسابه فوراً وبقي دخوله."""
+        if self._period_locked() and not self._unlock_period():
+            return
+        emp = self.data.employees[idx]
+        win = tk.Toplevel(self)
+        win.title("دوام اليوم")
+        win.geometry("470x620")
+        win.transient(self)
+        tk.Label(win, text="دوام اليوم %d — %s — يوم %d"
+                 % (emp_number(idx), emp["name"], day),
+                 font=("Segoe UI", 13, "bold")).pack(pady=(12, 2))
+        current = today_exception_text(emp, day)
+        tk.Label(win, text="شفته الأصلي: %s%s"
+                 % (self.data.shift_label(idx),
+                    "\nالحالي: " + current if current else ""),
+                 font=("Segoe UI", 11), wraplength=430).pack(pady=4)
+
+        def done(headline):
+            win.destroy()
+            self._refresh_after_today(day)
+            messagebox.showinfo(
+                "دوام اليوم",
+                self.bot._today_result_text(idx, day, headline))
+
+        def apply_type(sched_type):
+            record = self.data.set_day_schedule(
+                idx, day, sched_type, by="البرنامج",
+                source="البرنامج")
+            done("سُجّل %s ✓" % day_schedule_text(record))
+
+        row = tk.Frame(win)
+        row.pack(pady=8)
+        tk.Button(row, text="شفت واحد اليوم\n%s–%s"
+                  % (arabic_clock("12:00"), arabic_clock("24:00")),
+                  font=("Segoe UI", 12, "bold"), width=18,
+                  command=lambda: apply_type("one")).pack(
+                      side="right", padx=4)
+        tk.Button(row, text="شفتان اليوم\n%s–%s و%s–%s"
+                  % (arabic_clock("09:00"), arabic_clock("12:00"),
+                     arabic_clock("16:00"), arabic_clock("24:00")),
+                  font=("Segoe UI", 12, "bold"), width=22,
+                  command=lambda: apply_type("two")).pack(
+                      side="right", padx=4)
+        tk.Label(win, text="🌙 عمل ليلاً: متى انتهى فجراً؟ سيرتاح "
+                           "12 ساعة ويداوم عصراً بنفس الرقم.",
+                 font=("Segoe UI", 11, "bold")).pack(pady=(12, 4))
+
+        def apply_night(end_text):
+            end = parse_night_end(end_text)
+            if not end:
+                messagebox.showwarning(
+                    "وقت غير صحيح",
+                    "اكتب وقت انتهاء العمل الليلي فجراً بالساعة "
+                    "والدقائق، مثل 6:30 أو ٦:٣٠ أو 6:30 صباحاً. "
+                    "لم يُسجل شيء.", parent=win)
+                return
+            exc = self.data.set_night_exception(
+                idx, day, end, by="البرنامج", source="البرنامج")
+            done("🌙 سُجّل %s ✓" % night_exception_text(exc))
+
+        quick = tk.Frame(win)
+        quick.pack(pady=4)
+        for label, end in (("4 فجراً", "04:00"), ("5 فجراً", "05:00"),
+                           ("6 فجراً", "06:00")):
+            tk.Button(quick, text=label,
+                      font=("Segoe UI", 12, "bold"), width=10,
+                      command=lambda e=end: apply_night(e)).pack(
+                          side="right", padx=4)
+        night_entry = tk.Entry(win, font=("Segoe UI", 14), width=14,
+                               justify="center")
+        night_entry.pack(pady=4)
+        tk.Button(win, text="حفظ عمل ليلاً بوقت آخر",
+                  font=("Segoe UI", 11, "bold"),
+                  command=lambda: apply_night(
+                      night_entry.get())).pack(pady=2)
+        tk.Label(win, text="وقت يدوي لدوام اليوم: البداية والنهاية "
+                           "بالساعة والدقائق، 24 ساعة مثل 14:00 "
+                           "و22:00 أو 12 ساعة مع الكلمة مثل 2 ظهراً "
+                           "و10 ليلاً. 12 صباحاً تعني 12:00 بعد "
+                           "منتصف الليل بداية اليوم، و12 ليلاً "
+                           "نهاية اليوم 24:00.",
+                 font=("Segoe UI", 11), wraplength=430).pack(
+                     pady=(14, 4))
+        manual_row = tk.Frame(win)
+        manual_row.pack(pady=4)
+        tk.Label(manual_row, text="البداية:",
+                 font=("Segoe UI", 11, "bold")).pack(side="right")
+        start_entry = tk.Entry(manual_row, font=("Segoe UI", 14),
+                               width=12, justify="center")
+        start_entry.pack(side="right", padx=4)
+        tk.Label(manual_row, text="النهاية:",
+                 font=("Segoe UI", 11, "bold")).pack(side="right")
+        end_entry = tk.Entry(manual_row, font=("Segoe UI", 14),
+                             width=12, justify="center")
+        end_entry.pack(side="right", padx=4)
+
+        def apply_manual():
+            record = self.data.set_day_schedule(
+                idx, day, "manual", by="البرنامج",
+                source="البرنامج", start_text=start_entry.get(),
+                end_text=end_entry.get())
+            if record is None:
+                messagebox.showwarning(
+                    "وقت غير صحيح",
+                    "اكتب بداية ونهاية صحيحتين والنهاية بعد "
+                    "البداية، مثل 14:00 إلى 22:00 أو 2 ظهراً "
+                    "إلى 10 ليلاً. لم يُسجل شيء.", parent=win)
+                return
+            done("سُجّل %s ✓" % day_schedule_text(record))
+
+        tk.Button(win, text="حفظ الوقت اليدوي",
+                  font=("Segoe UI", 12, "bold"),
+                  command=apply_manual).pack(pady=6)
+        if current:
+            def apply_cancel():
+                self.data.cancel_today_schedule(
+                    idx, day, source="البرنامج")
+                done("أُلغي دوام اليوم ورجع لشفته الأصلي ✓")
+            tk.Button(win, text="إلغاء دوام اليوم والرجوع "
+                                "للشفت الأصلي",
+                      font=("Segoe UI", 11, "bold"),
+                      command=apply_cancel).pack(pady=4)
+        tk.Button(win, text="إغلاق", font=("Segoe UI", 11),
+                  command=win.destroy).pack(pady=4)
 
     def _night_dialog(self, idx, day):
         """حوار استثناء العمل الليلي من قائمة خلية العامل:
@@ -5819,7 +6639,8 @@ class App(tk.Tk):
                 messagebox.showwarning(
                     "وقت غير صحيح",
                     "اكتب وقت انتهاء العمل الليلي فجراً بالساعة "
-                    "والدقائق، مثل 6:30 أو ٦:٣٠. لم يُسجل شيء.",
+                    "والدقائق، مثل 6:30 أو ٦:٣٠ أو 6:30 صباحاً. "
+                    "لم يُسجل شيء.",
                     parent=win)
                 return
             self.data.set_night_exception(idx, day, end, by="البرنامج",
@@ -5845,8 +6666,7 @@ class App(tk.Tk):
                   font=("Segoe UI", 12, "bold"),
                   command=lambda: apply(entry.get())).pack(pady=8)
         entry.bind("<Return>", lambda _e: apply(entry.get()))
-        punches = emp.get("punches", {}).get(str(day), {})
-        if exc and not (punches.get("in1") or punches.get("in2")):
+        if exc:
             tk.Button(win, text="🌙 إلغاء استثناء العمل الليلي",
                       font=("Segoe UI", 11),
                       command=lambda: (win.destroy(),
@@ -5882,7 +6702,7 @@ class App(tk.Tk):
                        font=("Segoe UI", 12, "bold")).pack(
                            side="right", padx=10)
         tk.Label(win, text="الوقت الفعلي (ساعة:دقائق، مثل 9:05 "
-                           "أو ٩:٠٥ أو 18:10):",
+                           "أو ٩:٠٥ أو 18:10 أو 6:10 مغرباً):",
                  font=("Segoe UI", 11)).pack(pady=(12, 2))
         entry = tk.Entry(win, font=("Segoe UI", 14), width=12,
                          justify="center")
@@ -5906,7 +6726,7 @@ class App(tk.Tk):
                 messagebox.showwarning(
                     "وقت غير صحيح",
                     "اكتب الوقت الفعلي بالساعة والدقائق، مثل "
-                    "9:05 أو ٩:٠٥ أو 18:10. لم يُسجل شيء.",
+                    "9:05 أو ٩:٠٥ أو 18:10 أو 6:10 مغرباً. لم يُسجل شيء.",
                     parent=win)
                 entry.focus_set()
                 return
@@ -6011,12 +6831,11 @@ class App(tk.Tk):
             if status:
                 counts[status] = counts.get(status, 0) + 1
             else:
-                exc = night_exception_of(emp, day)
                 now = datetime.datetime.now()
-                if exc and (now.hour * 60 + now.minute
-                            < int(exc["start"][:2]) * 60
-                            + int(exc["start"][3:])):
-                    continue  # قبل موعده الجديد: لا يظهر لم يُحضّر
+                if today_exception_of(emp, day) and (
+                        now.hour * 60 + now.minute
+                        < self.data.effective_periods(emp, day)[0][0]):
+                    continue  # قبل بداية دوامه: لا يظهر لم يُحضّر
                 missing += 1
         parts = ["اليوم %d:" % day]
         parts += ["%s %d" % (s, counts[s]) for s in STATUSES if s in counts]
@@ -6307,23 +7126,37 @@ class App(tk.Tk):
                     late_count += 1
                     late_minutes += late
                 exc = night_exception_of(emp, int(day))
+                sched = day_schedule_of(emp, int(day))
                 result = ("✓ حاضر كامل" if status == "حاضر" else
                           "½ نصف دوام" if status == "نصف دوام" else
                           status or "—")
                 if exc:
                     result = "🌙 " + result
+                elif sched:
+                    result = "◷ " + result
                 supervisor = str(emp.get("marked_by", {}).get(
                     day, "")).split("—")[-1].strip()
+                if not supervisor:
+                    found = today_exception_of(emp, int(day))
+                    if found:
+                        supervisor = str(found[1].get("by", "") or "")
                 tag = ("late" if late else "full" if status == "حاضر"
                        else "half" if status == "نصف دوام" else "")
                 tree.insert("", "end", tags=(tag,), values=(
                     emp_number(i), name,
-                    punches.get("in1", "—"), punches.get("out1", "—"),
-                    punches.get("in2", "—"), punches.get("out2", "—"),
+                    arabic_clock(punches["in1"])
+                    if punches.get("in1") else "—",
+                    arabic_clock(punches["out1"])
+                    if punches.get("out1") else "—",
+                    arabic_clock(punches["in2"])
+                    if punches.get("in2") else "—",
+                    arabic_clock(punches["out2"])
+                    if punches.get("out2") else "—",
                     result, ("%d دقيقة" % late) if late else "—",
                     (" | ".join(part for part in (
                         emp.get("exit_reasons", {}).get(day, ""),
-                        "🌙 " + night_exception_text(exc) if exc else "",
+                        today_exception_text(emp, int(day),
+                                             with_by=True),
                         " | ".join(correction_text(
                             emp_number(i), name, item)
                             for item in corrections_of(emp, day)))
@@ -6365,6 +7198,9 @@ class App(tk.Tk):
             emp["punches"] = {}
             emp["marked_by"] = {}
             emp["corrections"] = {}
+            emp["night_exceptions"] = {}
+            emp["day_schedules"] = {}
+            emp["exit_reasons"] = {}
         self.data.save()
         self.data.log("مسح تفاصيل الشهر %s كاملة بأمر المدير" % period)
         self.refresh_grid()
