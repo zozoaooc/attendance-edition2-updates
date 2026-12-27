@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.64"
+EDITION2_VERSION = "2.65"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
                      "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
@@ -1154,9 +1154,22 @@ class Bot:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
+    # فكرة 14: صف ثابت أسفل كل قائمة/خطوة
+    FIXED_ROW = [("✔ انتهاء", "finish"), ("🏠 القائمة الرئيسية", "home")]
+
     def send(self, chat_id, text, buttons=None):
         payload = {"chat_id": chat_id, "text": text}
-        if buttons:
+        if buttons is None and chat_id in self.states:
+            buttons = []
+        if buttons is not None:
+            labels = [label for row in buttons for label, _ in row]
+            if "🟢 دخول جماعي لليوم" not in labels:  # ليست القائمة الرئيسية
+                buttons = [[b for b in row
+                            if b[0] not in ("✔ انتهاء",
+                                            "🏠 القائمة الرئيسية")]
+                           for row in buttons]
+                buttons = [row for row in buttons if row]
+                buttons.append(list(self.FIXED_ROW))
             # أزرار في كيبورد تلقرام نفسه، لا داخل الرسالة
             payload["reply_markup"] = {
                 "keyboard": [[{"text": label} for label, _ in row]
@@ -1265,6 +1278,8 @@ class Bot:
             time_text = datetime.datetime.now().strftime("%H:%M")
         if "القائمة الرئيسية" in text:
             text = "الرئيسية"
+        if text.replace("✔", "").replace("✓", "").strip() == "انتهاء":
+            text = "انتهاء"
         text = {"/list": "قائمة", "/summary": "ملخص",
                 "📋 قائمة العمال": "قائمة", "📊 ملخص اليوم": "ملخص",
                 "🏠 القائمة الرئيسية": "الرئيسية",
@@ -1310,6 +1325,15 @@ class Bot:
         if text == "الرئيسية":
             self.states.pop(chat_id, None)
             self.send(chat_id, "القائمة الرئيسية:",
+                      buttons=self.main_buttons(chat_id))
+            return
+        if text == "انتهاء" and not (
+                state and state.get("step") in
+                ("punch", "bulk_exit", "bulk_numbers", "bulk_kind")):
+            count = state.get("count", 0) if state else 0
+            self.states.pop(chat_id, None)
+            self.send(chat_id,
+                      "انتهى: %d عاملاً ✓" % count if count else "انتهى ✓",
                       buttons=self.main_buttons(chat_id))
             return
         if state and state.get("step") == "assign_shift":
@@ -1941,8 +1965,9 @@ class Bot:
                                            emp["days"][str(day)]))
                                 else:
                                     self.data.set_status(
-                                        i, day, "غائب", time_text,
-                                        source="البوت — %s" % supervisor)
+                                        emp, day, "غائب",
+                                        source="البوت — %s" % supervisor,
+                                        number=number, time_text=time_text)
                                     state["count"] += 1
                                     done.append("%d %s غائب"
                                                 % (number, emp["name"]))
