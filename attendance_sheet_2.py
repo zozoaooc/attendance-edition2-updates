@@ -42,7 +42,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
           "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.69"
+EDITION2_VERSION = "2.70"
 SUPERVISOR_COLORS = ["#BBF7D0", "#BFDBFE", "#FDE68A", "#FBCFE8",
                      "#DDD6FE", "#A7F3D0", "#FED7AA", "#C7D2FE",
                      "#FECACA", "#99F6E4", "#E7E5E4", "#FDE68A",
@@ -1193,6 +1193,212 @@ class Bot:
         return (self.is_manager(chat_id)
                 or chat_id in self.settings.get("bulk_permission", []))
 
+    def has_names(self, chat_id):
+        """صلاحية التحضير بالأسماء: مستقلة، يمنحها المدير وحده."""
+        return (self.is_manager(chat_id)
+                or chat_id in self.settings.get("names_permission", []))
+
+    def send_inline(self, chat_id, text, rows):
+        """رسالة بأزرار داخلها (inline) للتحضير بالأسماء فقط."""
+        payload = {"chat_id": chat_id, "text": text,
+                   "reply_markup": {"inline_keyboard": [
+                       [{"text": label, "callback_data": data}
+                        for label, data in row] for row in rows]}}
+        try:
+            result = self.api("sendMessage", payload, timeout=15)
+            return (result.get("result") or {}).get("message_id")
+        except Exception:
+            return None
+
+    def edit_inline(self, chat_id, message_id, text, rows):
+        payload = {"chat_id": chat_id, "message_id": message_id,
+                   "text": text,
+                   "reply_markup": {"inline_keyboard": [
+                       [{"text": label, "callback_data": data}
+                        for label, data in row] for row in rows]}}
+        try:
+            self.api("editMessageText", payload, timeout=15)
+            return True
+        except Exception:
+            return False
+
+    # ---- التحضير بالأسماء (أزرار داخل الرسالة، بصلاحية المدير) ----
+    NAMES_TITLES = {"in": "تحضير بالأسماء", "out": "خروج بالأسماء",
+                    "absent": "غياب بالأسماء"}
+
+    def names_candidates(self, kind, time_text=""):
+        """[(idx, number, name)] المعنيون الآن بحسب نوع التحضير."""
+        self.data.apply_shifts()
+        today = datetime.date.today()
+        day = today.day
+        friday = today.weekday() == 4
+        out = []
+        employees = self.data.employees
+        check_day = day
+        if kind == "out" and time_text and int(time_text[:2]) < 6:
+            # بعد منتصف الليل الداخلون هم داخلون أمس
+            days = period_days(self.data.year, self.data.month)
+            if day in days and days.index(day) > 0:
+                check_day = days[days.index(day) - 1]
+            elif day == 26:
+                cur = (self.data.year, self.data.month)
+                pm = cur[1] - 1 or 12
+                py = cur[0] - (1 if cur[1] == 1 else 0)
+                self.data.switch(py, pm)
+                try:
+                    prev = [(i, emp_number(i), e["name"])
+                            for i, e in enumerate(self.data.employees)
+                            if e.get("name", "").strip()
+                            and self._inside(e, 25)]
+                finally:
+                    self.data.switch(*cur)
+                return prev
+        for i, emp in enumerate(employees):
+            if not emp.get("name", "").strip():
+                continue
+            status = emp.get("days", {}).get(str(day), "")
+            punches = emp.get("punches", {}).get(str(check_day), {})
+            shifts = int(emp.get("shifts", 1) or 1)
+            if kind == "absent":
+                if not status:
+                    out.append((i, emp_number(i), emp["name"]))
+            elif kind == "out":
+                if self._inside(emp, check_day):
+                    out.append((i, emp_number(i), emp["name"]))
+            else:  # دخول: من لم يدخل بعد (أو لم يدخل شفته الثاني)
+                if status in ("حاضر", "غائب", "سكليف", "إجازة أسبوعية"):
+                    continue
+                inside = self._inside(emp, day)
+                if inside:
+                    continue
+                if punches.get("in1") and not (
+                        shifts == 2 and not friday
+                        and punches.get("out1") and not punches.get("in2")):
+                    continue
+                out.append((i, emp_number(i), emp["name"]))
+        return out
+
+    @staticmethod
+    def _inside(emp, day):
+        p = emp.get("punches", {}).get(str(day), {})
+        return bool((p.get("in2") and not p.get("out2"))
+                    or (p.get("in1") and not p.get("out1")))
+
+    def names_keyboard(self, state):
+        candidates = state["candidates"]
+        selected = state["selected"]
+        page = state["page"]
+        pages = max(1, (len(candidates) + 9) // 10)
+        page = min(page, pages - 1)
+        state["page"] = page
+        chunk = candidates[page * 10:(page + 1) * 10]
+        rows = []
+        for j in range(0, len(chunk), 2):
+            row = []
+            for idx, number, name in chunk[j:j + 2]:
+                mark = "✓ " if number in selected else ""
+                row.append(("%s%d %s" % (mark, number, name),
+                            "names:t:%d" % number))
+            rows.append(row)
+        nav = []
+        if page > 0:
+            nav.append(("السابق", "names:page:%d" % (page - 1)))
+        if page < pages - 1:
+            nav.append(("التالي", "names:page:%d" % (page + 1)))
+        if nav:
+            rows.append(nav)
+        verb = {"in": "تحضير", "out": "خروج", "absent": "غياب"}[state["kind"]]
+        rows.append([("تم — %s المختارين (%d)" % (verb, len(selected)),
+                      "names:done")])
+        rows.append([("إلغاء", "names:cancel")])
+        return rows
+
+    def names_text(self, state):
+        candidates = state["candidates"]
+        pages = max(1, (len(candidates) + 9) // 10)
+        hint = {"in": "اختر من حضر", "out": "اختر من خرج",
+                "absent": "اختر الغائبين"}[state["kind"]]
+        return ("%s — %s ثم اضغط تم\nالمختارون حتى الآن: %d"
+                "\nالدفعة %d من %d — المعنيون %d"
+                % (self.NAMES_TITLES[state["kind"]], hint,
+                   len(state["selected"]), state["page"] + 1, pages,
+                   len(candidates)))
+
+    def start_names(self, chat_id, kind, time_text=""):
+        candidates = self.names_candidates(kind, time_text)
+        if not candidates:
+            empty = {"in": "لا عامل بانتظار الدخول الآن.",
+                     "out": "لا عمال داخلين الآن.",
+                     "absent": "لا عامل بلا تحضير الآن."}[kind]
+            self.send(chat_id, empty, buttons=self.main_buttons(chat_id))
+            return
+        state = {"step": "names_pick", "kind": kind,
+                 "candidates": candidates, "selected": [], "page": 0}
+        self.states[chat_id] = state
+        message_id = self.send_inline(chat_id, self.names_text(state),
+                                      self.names_keyboard(state))
+        state["message_id"] = message_id
+
+    def finish_names(self, chat_id, state, message_id, time_text):
+        kind = state["kind"]
+        selected = list(state["selected"])
+        self.states.pop(chat_id, None)
+        if not selected:
+            self.edit_inline(chat_id, message_id,
+                             "لم تختر عاملاً، لم يُسجل شيء.", [])
+            return
+        supervisor = self.settings.get("names", {}).get(
+            str(chat_id), "مشرف")
+        source = "البوت — %s" % supervisor
+        day = datetime.date.today().day
+        done, skipped, early = [], [], []
+        # إعادة تحقق على البيانات الحالية قبل التسجيل الجماعي
+        valid = {number for _, number, _ in
+                 self.names_candidates(kind, time_text)}
+        for number in selected:
+            idx = next((i for i, e in enumerate(self.data.employees)
+                        if emp_number(i) == number
+                        and e.get("name", "").strip()), None)
+            if idx is None or number not in valid:
+                name = (self.data.employees[idx]["name"]
+                        if idx is not None else "")
+                skipped.append("%d %s (لم يعد معنياً)" % (number, name))
+                continue
+            emp = self.data.employees[idx]
+            if kind == "absent":
+                self.data.set_status(emp, day, "غائب", source=source,
+                                     number=number, time_text=time_text)
+                done.append("%d %s غائب" % (number, emp["name"]))
+            else:
+                label = self.data.punch(idx, kind, day, time_text,
+                                        source=source)
+                if label is None:
+                    skipped.append("%d %s (لم يُسجل)" % (number, emp["name"]))
+                else:
+                    done.append("%d %s %s" % (number, emp["name"], label))
+                    if kind == "out" and self.data.early_exit(
+                            idx, day, time_text):
+                        early.append((idx, number, day))
+        self.on_change()
+        verb = {"in": "دخول", "out": "خروج", "absent": "غياب"}[kind]
+        lines = ["سُجّل %s %d عمال — الساعة %s"
+                 % (verb, len(done), time_text)]
+        lines += done
+        if skipped:
+            lines.append("لم يُسجل:")
+            lines += skipped
+        self.edit_inline(chat_id, message_id, "\n".join(lines), [])
+        if early:
+            # سبب الخروج المبكر يُسأل جماعياً بالتتابع كما في الخروج الجماعي
+            self.states[chat_id] = {"step": "exit_reason",
+                                    "queue": early, "back": "names",
+                                    "count": len(done)}
+            idx, number, eday = early[0]
+            self.send(chat_id,
+                      "%d — %s خرج قبل انتهاء دوامه، ما السبب؟ اكتبه "
+                      "وسيُحفظ في ملف العامل:"
+                      % (number, self.data.employees[idx].get("name", "")))
+
     def sup_name(self, chat_id):
         if self.is_manager(chat_id):
             return self.settings.get("names", {}).get(
@@ -1214,8 +1420,12 @@ class Bot:
                  ("🚪 من لم يخرج", "no_exit")],
                 [("📊 ملخص اليوم", "summary")],
                 [("🔁 تغيير شفت عامل", "change_shift"),
-                 ("➕ إضافة عامل", "add_worker")],
-                [("🔄 تحديث", "refresh")]]
+                 ("➕ إضافة عامل", "add_worker")]]
+        if self.has_names(chat_id):
+            rows.append([("تحضير بالأسماء", "names_in"),
+                         ("خروج بالأسماء", "names_out")])
+            rows.append([("غياب بالأسماء", "names_absent")])
+        rows.append([("🔄 تحديث", "refresh")])
         if self.is_manager(chat_id):
             pending = len(self.settings.get("pending_supervisors", []))
             rows.append([("👑 المشرفون", "admin_supervisors"),
@@ -1263,9 +1473,11 @@ class Bot:
         for i, target in enumerate(supervisors, 1):
             granted = self.has_bulk(target)
             crown = " 👑 المدير" if self.is_manager(target) else ""
-            label = "%d. %s%s — %s" % (
+            label = "%d. %s%s — %s%s" % (
                 i, self.sup_name(target), crown,
-                "✓ تحضير كامل" if granted else "عادي")
+                "✓ تحضير كامل" if granted else "عادي",
+                " + ✓ بالأسماء" if self.has_names(target)
+                and not self.is_manager(target) else "")
             lines.append(label)
             rows.append([(label, "admin_sup:%d" % i)])
         if not supervisors:
@@ -1281,20 +1493,27 @@ class Bot:
         self.states[chat_id] = {"step": "admin_sup_detail",
                                 "target": target}
         granted = target in self.settings.get("bulk_permission", [])
+        names_granted = target in self.settings.get(
+            "names_permission", [])
         lines = []
         if note:
             lines.append(note)
         lines.append("👑 %s — %s" % (self.sup_name(target), target))
         if self.is_manager(target):
-            lines.append("هذا أنت، المدير: صلاحية التحضير الكامل دائماً، "
-                         "ولا يُلغى ربطك من هنا.")
+            lines.append("هذا أنت، المدير: صلاحية التحضير الكامل "
+                         "والتحضير بالأسماء دائماً، ولا يُلغى ربطك من هنا.")
             rows = [[("↩ رجوع للمشرفين", "admin_back_sup")]]
         else:
             lines.append("صلاحية التحضير الكامل: %s"
                          % ("✓ ممنوحة" if granted else "غير ممنوحة"))
+            lines.append("صلاحية التحضير بالأسماء: %s"
+                         % ("✓ ممنوحة" if names_granted else "غير ممنوحة"))
             rows = [[(("🚫 سحب صلاحية التحضير الكامل" if granted
                        else "✅ منح صلاحية التحضير الكامل"),
                       "admin_toggle_bulk")],
+                    [(("🚫 سحب صلاحية التحضير بالأسماء" if names_granted
+                       else "✅ منح صلاحية التحضير بالأسماء"),
+                      "admin_toggle_names")],
                     [("🔌 إلغاء الربط", "admin_unlink")],
                     [("↩ رجوع للمشرفين", "admin_back_sup")]]
         self.send(chat_id, "\n".join(lines), buttons=rows)
@@ -1366,6 +1585,24 @@ class Bot:
             return True
         if step == "admin_sup_detail":
             target = state.get("target")
+            if "صلاحية التحضير بالأسماء" in text and \
+                    not self.is_manager(target):
+                granted = self.settings.setdefault("names_permission", [])
+                if target in granted:
+                    granted.remove(target)
+                    action = "سحب"
+                else:
+                    granted.append(target)
+                    action = "منح"
+                self.save_settings()
+                self._admin_log("%s صلاحية التحضير بالأسماء للمشرف %s"
+                                % (action, self.sup_name(target)))
+                self._push_one_silent(target)
+                self.admin_sup_detail(
+                    chat_id, target,
+                    "%s صلاحية التحضير بالأسماء ✓ وحُدّثت أزراره صامتاً."
+                    % action)
+                return True
             if "صلاحية التحضير الكامل" in text and \
                     not self.is_manager(target):
                 granted = self.settings.setdefault("bulk_permission", [])
@@ -1406,6 +1643,9 @@ class Bot:
                     if c != target]
                 self.settings["bulk_permission"] = [
                     c for c in self.settings.get("bulk_permission", [])
+                    if c != target]
+                self.settings["names_permission"] = [
+                    c for c in self.settings.get("names_permission", [])
                     if c != target]
                 self.settings.get("names", {}).pop(str(target), None)
                 self.save_settings()
@@ -1503,9 +1743,14 @@ class Bot:
                         chat = ((callback.get("message") or {})
                                 .get("chat") or {}).get("id")
                         if chat:
-                            self.queue.put(("cb", chat,
-                                            callback.get("data", ""),
-                                            callback.get("id", "")))
+                            stamp = (callback.get("message") or {}).get(
+                                "date") or 0
+                            self.queue.put((
+                                "cb", chat, callback.get("data", ""),
+                                callback.get("id", ""),
+                                (callback.get("message") or {}).get(
+                                    "message_id"),
+                                datetime.datetime.now().strftime("%H:%M")))
                         continue
                     msg = update.get("message") or {}
                     photos = msg.get("photo") or []
@@ -1571,6 +1816,10 @@ class Bot:
                     "منح صلاحية التحضير الكامل",
                 "🚫 سحب صلاحية التحضير الكامل":
                     "سحب صلاحية التحضير الكامل",
+                "✅ منح صلاحية التحضير بالأسماء":
+                    "منح صلاحية التحضير بالأسماء",
+                "🚫 سحب صلاحية التحضير بالأسماء":
+                    "سحب صلاحية التحضير بالأسماء",
                 "🔌 إلغاء الربط": "إلغاء الربط",
                 "✔ تأكيد إلغاء الربط": "تأكيد إلغاء الربط",
                 "✅ موافقة": "موافقة",
@@ -1622,7 +1871,9 @@ class Bot:
             return
         admin_texts = ("المشرفون", "طلبات معلقة", "رجوع للمشرفين",
                        "رجوع للطلبات", "منح صلاحية التحضير الكامل",
-                       "سحب صلاحية التحضير الكامل", "إلغاء الربط",
+                       "سحب صلاحية التحضير الكامل",
+                       "منح صلاحية التحضير بالأسماء",
+                       "سحب صلاحية التحضير بالأسماء", "إلغاء الربط",
                        "تأكيد إلغاء الربط", "موافقة", "رفض")
         in_admin = bool(state) and str(
             state.get("step", "")).startswith("admin_")
@@ -1642,6 +1893,17 @@ class Bot:
                 self.send(chat_id,
                           "افتح «👑 المشرفون» أو «📥 طلبات معلقة» أولاً.",
                           buttons=self.main_buttons(chat_id))
+            return
+        if text in ("تحضير بالأسماء", "خروج بالأسماء", "غياب بالأسماء"):
+            if not self.has_names(chat_id):
+                self.send(chat_id,
+                          "التحضير بالأسماء بصلاحية المدير فقط، "
+                          "وليست ممنوحة لك.",
+                          buttons=self.main_buttons(chat_id))
+                return
+            kind = {"تحضير بالأسماء": "in", "خروج بالأسماء": "out",
+                    "غياب بالأسماء": "absent"}[text]
+            self.start_names(chat_id, kind, time_text)
             return
         if state and state.get("step") == "assign_shift":
             if text in ("شفت واحد", "شفتان"):
@@ -1775,7 +2037,11 @@ class Bot:
                              self.data.employees[nidx].get("name", "")))
                 return
             back = state.get("back")
-            if back == "bulk_exit":
+            if back == "names":
+                self.states.pop(chat_id, None)
+                self.send(chat_id, "حُفظ السبب في ملف العامل ✓",
+                          buttons=self.main_buttons(chat_id))
+            elif back == "bulk_exit":
                 self.states[chat_id] = {"step": "bulk_exit",
                                         "count": state.get("count", 0)}
                 self.send(chat_id,
@@ -2565,7 +2831,54 @@ class Bot:
                             ("🔴 اعتماد خروج", "confirm_out")],
                            [("✖ إلغاء", "cancel")]])
 
-    def handle_callback(self, chat_id, data, callback_id=""):
+    def handle_callback(self, chat_id, data, callback_id="",
+                        message_id=None, time_text=""):
+        if not time_text:
+            time_text = datetime.datetime.now().strftime("%H:%M")
+        if str(data).startswith("names:"):
+            # التحضير بالأسماء: تحقق الصلاحية أولاً، وجواب دائماً
+            alert = ""
+            if chat_id not in self.settings.get("supervisors", []) \
+                    and not self.is_manager(chat_id):
+                alert = "هذا بوت المشرفين فقط."
+            elif not self.has_names(chat_id):
+                alert = "التحضير بالأسماء بصلاحية المدير فقط."
+            try:
+                payload = {"callback_query_id": callback_id}
+                if alert:
+                    payload["text"] = alert
+                    payload["show_alert"] = True
+                self.api("answerCallbackQuery", payload, timeout=10)
+            except Exception:
+                pass
+            if alert:
+                return
+            state = self.states.get(chat_id)
+            if not state or state.get("step") != "names_pick":
+                return
+            if message_id is None:
+                message_id = state.get("message_id")
+            if data.startswith("names:t:"):
+                number = int(data.rsplit(":", 1)[1])
+                if number in state["selected"]:
+                    state["selected"].remove(number)
+                elif number in [n for _, n, _ in state["candidates"]]:
+                    state["selected"].append(number)
+                self.edit_inline(chat_id, message_id,
+                                 self.names_text(state),
+                                 self.names_keyboard(state))
+            elif data.startswith("names:page:"):
+                state["page"] = int(data.rsplit(":", 1)[1])
+                self.edit_inline(chat_id, message_id,
+                                 self.names_text(state),
+                                 self.names_keyboard(state))
+            elif data == "names:cancel":
+                self.states.pop(chat_id, None)
+                self.edit_inline(chat_id, message_id,
+                                 "أُلغي التحضير بالأسماء، لم يُسجل شيء.", [])
+            elif data == "names:done":
+                self.finish_names(chat_id, state, message_id, time_text)
+            return
         try:
             self.api("answerCallbackQuery",
                      {"callback_query_id": callback_id}, timeout=10)
@@ -4363,6 +4676,9 @@ class App(tk.Tk):
             label = names.get(str(chat_id)) or "مشرف"
             perm = (" — ✓ صلاحية التحضير الكامل"
                     if self.bot.has_bulk(chat_id) else "")
+            if self.bot.has_names(chat_id) and \
+                    not self.bot.is_manager(chat_id):
+                perm += " — ✓ صلاحية التحضير بالأسماء"
             crown = " 👑 المدير" if self.bot.is_manager(chat_id) else ""
             box.insert("end", "%s%s — %s (لونه في الكشف)%s"
                        % (label, crown, chat_id, perm))
@@ -4385,6 +4701,12 @@ class App(tk.Tk):
                 return
             self.bot.settings["supervisors"] = [
                 c for c in supervisors if c != chat_id]
+            self.bot.settings["bulk_permission"] = [
+                c for c in self.bot.settings.get("bulk_permission", [])
+                if c != chat_id]
+            self.bot.settings["names_permission"] = [
+                c for c in self.bot.settings.get("names_permission", [])
+                if c != chat_id]
             self.bot.settings.get("names", {}).pop(str(chat_id), None)
             self.bot.save_settings()
             self.data.log("إلغاء ربط مشرف %s" % label)
@@ -4444,10 +4766,38 @@ class App(tk.Tk):
             win.destroy()
             self._supervisors_window()
 
+        def toggle_names():
+            selection = box.curselection()
+            if not selection or not supervisors:
+                messagebox.showwarning("المشرفون", "اختر مشرفاً من القائمة.")
+                return
+            chat_id = supervisors[selection[0]]
+            if self.bot.is_manager(chat_id):
+                messagebox.showwarning(
+                    "المشرفون", "المدير له صلاحية التحضير بالأسماء دائماً.")
+                return
+            label = names.get(str(chat_id)) or chat_id
+            granted = self.bot.settings.setdefault("names_permission", [])
+            if chat_id in granted:
+                granted.remove(chat_id)
+                action = "سحب"
+            else:
+                granted.append(chat_id)
+                action = "منح"
+            self.bot.save_settings()
+            self.data.log("%s صلاحية التحضير بالأسماء للمشرف %s"
+                          % (action, label))
+            self.bot.push_buttons_silent()
+            win.destroy()
+            self._supervisors_window()
+
         actions = tk.Frame(win)
         actions.pack(pady=6)
         tk.Button(actions, text="منح/سحب صلاحية التحضير الكامل",
                   command=toggle_bulk,
+                  font=("Segoe UI", 12, "bold")).pack(side="right", padx=6)
+        tk.Button(actions, text="منح/سحب صلاحية التحضير بالأسماء",
+                  command=toggle_names,
                   font=("Segoe UI", 12, "bold")).pack(side="right", padx=6)
         tk.Button(actions, text="✏️ تحرير الاسم", command=edit_name,
                   font=("Segoe UI", 12, "bold")).pack(side="right", padx=6)
@@ -4595,7 +4945,9 @@ class App(tk.Tk):
                 if item and item[0] == "photo":
                     self.bot.handle_photo(item[1], item[2], item[3])
                 elif item and item[0] == "cb":
-                    self.bot.handle_callback(item[1], item[2], item[3])
+                    self.bot.handle_callback(item[1], item[2], item[3],
+                                         item[4] if len(item) > 4 else None,
+                                         item[5] if len(item) > 5 else "")
                 else:
                     chat_id, text, name = item[:3]
                     self.bot.handle(chat_id, text, name,
