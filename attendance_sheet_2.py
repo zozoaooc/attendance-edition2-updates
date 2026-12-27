@@ -636,6 +636,33 @@ class Data:
             os.replace(tmp, DATA_FILE)
         return added
 
+    def clear_worker_forward(self, name, from_key=None):
+        """حذف/إزالة/تصفية عامل تفرّغ خانته في الشهور التالية فقط،
+        وتبقى فارغة حتى يملأها عامل جديد. الماضي لا يُمس."""
+        name = (name or "").strip()
+        if not name:
+            return 0
+        from_key = from_key or period_key(self.year, self.month)
+        data = self._read_file()
+        periods = self._sheet2(data).get("periods", {})
+        cleared = 0
+        for key in sorted(periods):
+            if key <= from_key:
+                continue
+            for i, e in enumerate(periods[key].get("employees", [])):
+                if e.get("name", "").strip() == name:
+                    periods[key]["employees"][i] = {
+                        "name": "", "off": "", "section": "الرجال",
+                        "days": {}, "times": {}, "punches": {},
+                        "marked_by": {}}
+                    cleared += 1
+        if cleared:
+            tmp = DATA_FILE + ".tmp2"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, DATA_FILE)
+        return cleared
+
     def heal_forward_once(self):
         """إصلاح مرة واحدة: عمال فترة اليوم المضافون قبل هذا الإصلاح
         يظهرون في الفترات التالية الموجودة. المحذوف والمزال والمصفّى
@@ -712,6 +739,7 @@ class Data:
         emp["off"] = ""
         emp["days"] = {str(d): "" for d in period_days(self.year, self.month)}
         self.save()
+        self.clear_worker_forward(name)
         self.log("تصفية رقم %d — %s" % (emp_number(idx), name))
         return record
 
@@ -778,6 +806,7 @@ class Data:
         emp["times"] = {}
         emp["punches"] = {}
         self.save()
+        self.clear_worker_forward(name)
         self.log("إزالة من الكشف رقم %d — %s" % (emp_number(idx), name))
         return record
 
@@ -833,6 +862,7 @@ class Data:
         self.employees[idx]["days"] = {
             str(d): "" for d in period_days(self.year, self.month)}
         self.save()
+        self.clear_worker_forward(name)
         self.log("حذف اسم رقم %d — %s" % (emp_number(idx), name))
 
     def rename(self, idx, name):
