@@ -45,7 +45,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "سكليف": "سكليف", "إجازة": "إجازة",
           "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.86"
+EDITION2_VERSION = "2.87"
 # ألوان مميزة لا تتكرر داخل القائمة، ولا تشبه أصفر نصف الدوام
 # ولا برتقالي التأخير حتى لا يلتبس لون المشرف بحالة العامل.
 SUPERVISOR_COLORS = ["#86EFAC", "#93C5FD", "#F9A8D4", "#C4B5FD",
@@ -2605,7 +2605,7 @@ def read_card_number(image_path):
         result = subprocess.run(
             [exe, image_path, "stdout", "--psm", psm, "-c",
              "tessedit_char_whitelist=0123456789"],
-            capture_output=True, text=True, timeout=60)
+            capture_output=True, text=True, timeout=10)
         for run in re.findall(r"\d{4,}", result.stdout or ""):
             for pos in range(len(run) - 3):
                 number = int(run[pos:pos + 4])
@@ -2696,6 +2696,9 @@ class Bot:
         self._out_thread = None
         self._out_lock = threading.Lock()
         self._poll_error_at = 0
+        # صور الكرت: 3 قراءات متوازية كحد أقصى، فصورة بطيئة
+        # لا تخنق المعالج ولا تحبس رسائل مشرف آخر
+        self._photo_sem = threading.BoundedSemaphore(3)
 
     def _now(self):
         return self._now_override or datetime.datetime.now()
@@ -5809,6 +5812,13 @@ class Bot:
                   buttons=[[("✔ انتهاء", "finish")]])
 
     def handle_photo(self, chat_id, file_id, time_text=""):
+        # التنزيل والقراءة في الخلفية، وتعديل حالة المشرف
+        # والتسجيل في طابور المعالجة الرئيسي وحده: مشرفان
+        # معاً لا تتزاحم حالتاهما ولا تحبس صورة رسائل الآخر
+        with self._photo_sem:
+            self._handle_photo_bg(chat_id, file_id, time_text)
+
+    def _handle_photo_bg(self, chat_id, file_id, time_text=""):
         if chat_id not in self.settings.setdefault("supervisors", []):
             self.send(chat_id, "هذا بوت كشف الأجانب للمشرفين فقط.\n"
                                "أرسل كود المشرفين للربط.")
@@ -5868,8 +5878,21 @@ class Bot:
             self.send(chat_id, "قرأت الرقم %d ولا يوجد عامل بهذا الرقم."
                       % number, buttons=self.main_buttons(chat_id))
             return
+        self.queue.put(("photo_done", chat_id, number, time_text))
+
+    def photo_done(self, chat_id, number, time_text):
+        name = ""
+        for i, emp in enumerate(self.data.employees):
+            if emp_number(i) == number:
+                name = emp.get("name", "").strip()
+                break
+        if not name:
+            self.send(chat_id, "قرأت الرقم %d ولا يوجد عامل بهذا الرقم."
+                      % number, buttons=self.main_buttons(chat_id))
+            return
         state = self.states.get(chat_id)
-        if state and state.get("step") == "photo_confirm":
+        if state and state.get("step") in ("photo_confirm",
+                                           "photo_shift"):
             state.setdefault("pending", []).append((number, time_text))
             self.send(chat_id, "وصل كرت %d — %s، سيظهر بعد اعتماد "
                                "الكرت الحالي." % (number, name))
@@ -6272,7 +6295,8 @@ class App(tk.Tk):
         self.refresh_grid()
         # افتح على جهة الرقم والاسم (يمين الكشف) لا على آخر الأيام
         self.after_idle(lambda: self.canvas.xview_moveto(1.0))
-        self.after(300, self._drain_bot_queue)
+        self.after(50 if not self.bot.queue.empty() else 300,
+                   self._drain_bot_queue)
         if self.bot.settings.get("token"):
             self.bot.start()
             self.bot_status.set("البوت يعمل")
@@ -8719,6 +8743,8 @@ class App(tk.Tk):
                             target=self.bot.handle_photo,
                             args=(item[1], item[2], item[3]),
                             daemon=True).start()
+                    elif item and item[0] == "photo_done":
+                        self.bot.photo_done(item[1], item[2], item[3])
                     elif item and item[0] == "cb":
                         self.bot.handle_callback(
                             item[1], item[2], item[3],
