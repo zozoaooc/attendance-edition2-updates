@@ -37,12 +37,14 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 # تُستخدم فقط إن لم يوجد ملف البيانات أصلاً.
 DEFAULT_NAMES = ['احمد احمد حسن عبده', 'اسامه عبدالله قايد عقيل', 'اصيل محمد شوقي المغوري', 'امجد عبدالله عمر', 'ايمن ناظم عبدالحبيب', 'إسماعيل حسين سوهج هاني', 'إسماعيل عبده ناجي إسماعيل', 'إسماعيل علي حمود إسماعيل', 'بدر محمد حسن سبلل', 'بديع عيظة عوض باحميش', 'بياش', 'حسن نشوان حسن إسماعيل', 'حسين صالح راشد', 'حسين فارس عبده احمد شمسان', 'زيد عبده احمد يحي عمار', 'سراج مياه سلطان احمد', 'سعد صابر  سعد باعياش', 'سعد عبده مارش احمد', 'سعد محمد سعد الوصابي', 'سلطان ماهر عبيد ناصر', 'شومان', 'صالح محمد صالح النهدي', 'صدام عبدالله محمد المخلافي', 'صديق صادق جسار سعيد', 'صلاح عبد علي شريان', 'صلاح محمد عبده  ناجي الكامل', 'عادل يحيى علي يحيى', 'عبد الخالق عبدالله حسين البحري', 'عبدالباسط منصور قائد', 'عبدالقدوس دولال', 'عبدالقوي احمد صالح عبدالقوي', 'عبدالله حسين قائد مردم', 'عبدالله عبدالعزيز علي عمر', 'عبده علي خالد حسن', 'عدنان عمر سالم بن بشر', 'علي عادل علي عادل', 'علي محمد سلمان بلجذم', 'عماد عبده مارش احمد', 'عمرو صالح احمد عمر', 'عواد علي حمدو اسماعيل', 'عيسى عبده مهيوب الحبيشي', 'قصي محمد شوعي المغوري', 'كمال الدين', 'ماجد صالح محمد سعيد', 'مازن عبدالفتاح ثابت الجمل', 'مالك احمد احمد الناصري', 'محمد اريفال اسلام', 'محمد إبراهيم سعد علي', 'محمد حسين حسين محمد', 'محمد راجو مياه', 'محمد رياض محمد ناشر', 'محمد عبدالله محمد خالد', 'محمد فاضل علي احمد', 'محمد مقبل عبدالله محمد', 'محمد ياسر عبدالله مقبل', 'محمود مسعد إبراهيم السيد', 'مد سجون ميا ابوبكار', 'مد مامون حسين حسين', 'مفتاح محمد سنان حمود', 'مكرم حميد محمد العواضي', 'مينت علي', 'نايف عمر المهري', 'نصر سمير الدبعي', 'هشام محسن احمد العواضي', 'يعقوب عبدالله حمود', 'يلياس علي رشيد علي', 'يوسف عبدالله محمد قائد']
 
-STATUSES = ["حاضر", "غائب", "نصف دوام", "تأخير", "سكليف", "إجازة أسبوعية"]
+STATUSES = ["حاضر", "غائب", "نصف دوام", "تأخير", "سكليف", "إجازة",
+            "إجازة أسبوعية"]
 SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "نصف دوام": "½ نصف دوام", "تأخير": "ت تأخير",
-          "سكليف": "سكليف", "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
+          "سكليف": "سكليف", "إجازة": "إجازة",
+          "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.82"
+EDITION2_VERSION = "2.83"
 # ألوان مميزة لا تتكرر داخل القائمة، ولا تشبه أصفر نصف الدوام
 # ولا برتقالي التأخير حتى لا يلتبس لون المشرف بحالة العامل.
 SUPERVISOR_COLORS = ["#86EFAC", "#93C5FD", "#F9A8D4", "#C4B5FD",
@@ -90,6 +92,9 @@ def supervisor_name_of(emp, day):
         name = _supervisor_name(item.get("by", ""))
         if name:
             return name
+    leave = leave_of(emp, day)
+    if leave:
+        return _supervisor_name(leave.get("by", ""))
     found = today_exception_of(emp, int(day))
     if found:
         return _supervisor_name(found[1].get("by", ""))
@@ -115,7 +120,10 @@ def emp_number(idx):
 
 
 STATUS_BG = {"حاضر": "#C6EFCE", "غائب": "#FFC7CE", "نصف دوام": "#DDEBF7",
-             "تأخير": "#FFE699", "سكليف": "#FFEB9C", "إجازة أسبوعية": "#D9D9D9"}
+             "تأخير": "#FFE699", "سكليف": "#FFEB9C", "إجازة": "#BFDBFE",
+             "إجازة أسبوعية": "#D9D9D9"}
+LEAVE_TYPES = ["سنوية", "بلا راتب", "أخرى"]
+LEAVE_BG = "#BFDBFE"
 
 
 # ---- كتابة الوقت اليدوية بصيغتين معاً في كل مكان (دوام اليوم
@@ -373,6 +381,94 @@ def correction_text(number, name, item):
                number, name, arabic_clock(item.get("actual", "")),
                arabic_clock(item.get("corrected_at", "")), who,
                item.get("reason", "") or "—"))
+
+
+# ---- «إجازة»: تضغط على العامل وتختار إجازة من لوحة التحكم ----
+# نموذج البيانات المتفق عليه مع التابلت: داخل سجل العامل في
+# sheet2 حقل leaves قائمة سجلات {"from": "YYYY-MM-DD",
+# "to": "YYYY-MM-DD", "type": "سنوية"|"بلا راتب"|"أخرى",
+# "by": "...", "cancelled": ["YYYY-MM-DD"],
+# "ended_early": "YYYY-MM-DD"} وحقل leave_days قاموس بمفتاح
+# رقم اليوم نصاً لهذه الفترة {from,to,type,by} للأيام المشمولة
+# غير الملغاة، وحالتها في days هي «إجازة» بلون #BFDBFE.
+# تُحفظ مع بيانات العامل في kashf_data.json فتدخل مزامنة
+# السحابة، وتوكن البوت لا يدخلها أبداً.
+def parse_leave_date(text):
+    """تاريخ إجازة يدوي: «2026-12-28» أو «28/12/2026» أو
+    «28-12-2026» أو «28/12» (سنة اليوم)، أرقام عربية مقبولة.
+    يرجع datetime.date أو None إن كان خاطئاً."""
+    text = str(text or "").strip().translate(str.maketrans(
+        "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"))
+    match = re.fullmatch(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})", text)
+    if match:
+        year, month, day = (int(match.group(1)), int(match.group(2)),
+                            int(match.group(3)))
+    else:
+        match = re.fullmatch(
+            r"(\d{1,2})[-/](\d{1,2})(?:[-/](\d{2,4}))?", text)
+        if not match:
+            return None
+        day, month = int(match.group(1)), int(match.group(2))
+        year = int(match.group(3)) if match.group(3) else \
+            datetime.date.today().year
+        if year < 100:
+            year += 2000
+    try:
+        return datetime.date(year, month, day)
+    except ValueError:
+        return None
+
+
+def leave_records(emp):
+    """سجلات إجازة العامل السليمة فقط."""
+    if not isinstance(emp, dict):
+        return []
+    records = emp.get("leaves")
+    if not isinstance(records, list):
+        return []
+    out = []
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        start = parse_leave_date(record.get("from", ""))
+        end = parse_leave_date(record.get("to", ""))
+        if not start or not end or end < start:
+            continue
+        cancelled = record.get("cancelled")
+        out.append({
+            "from": start.isoformat(), "to": end.isoformat(),
+            "type": record.get("type") if record.get("type")
+            in LEAVE_TYPES else "أخرى",
+            "by": record.get("by", "") or "",
+            "cancelled": [str(c) for c in cancelled]
+            if isinstance(cancelled, list) else [],
+            **({"ended_early": record["ended_early"]}
+               if record.get("ended_early") else {})})
+    return out
+
+
+def leave_of(emp, day):
+    """إجازة العامل في يوم من هذه الفترة أو None."""
+    if not isinstance(emp, dict):
+        return None
+    leave = (emp.get("leave_days") or {}).get(str(day))
+    return leave if isinstance(leave, dict) and leave.get("from") \
+        else None
+
+
+def leave_text(record, with_by=False):
+    """«إجازة سنوية من 28/12/2026 إلى 5/1/2027»."""
+    start = parse_leave_date(record.get("from", ""))
+    end = parse_leave_date(record.get("to", ""))
+    if not start or not end:
+        return "إجازة"
+    text = ("إجازة %s من %d/%d/%d إلى %d/%d/%d"
+            % (record.get("type", "أخرى"), start.day, start.month,
+               start.year, end.day, end.month, end.year))
+    by = str(record.get("by", "") or "").strip()
+    if with_by and by and by != "البرنامج":
+        text += " — بواسطة المشرف %s" % by
+    return text
 
 
 def period_date(year, month, day):
@@ -699,7 +795,9 @@ class Data:
             latest = periods[sorted(periods)[-1]]
             return [{"name": e.get("name", ""), "off": e.get("off", ""),
                      "section": e.get("section", "الرجال"), "days": {},
-                     "shifts": e.get("shifts", 1)}
+                     "shifts": e.get("shifts", 1),
+                     "leaves": json.loads(json.dumps(
+                         leave_records(e)))}
                     for e in latest.get("employees", [])]
         return ([{"name": n, "off": "", "section": "الرجال", "days": {}}
                  for n in DEFAULT_NAMES]
@@ -898,12 +996,15 @@ class Data:
         return sum(1 for n in names if n.strip())
 
     def _ensure_period(self, sheet2):
-        key = period_key(self.year, self.month)
+        self._ensure_period_in(sheet2, self.year, self.month)
+
+    def _ensure_period_in(self, sheet2, year, month):
+        key = period_key(year, month)
         periods = sheet2.setdefault("periods", {})
         if key not in periods:
-            periods[key] = {"year": self.year, "month": self.month,
+            periods[key] = {"year": year, "month": month,
                             "employees": self._roster(sheet2)}
-        days = [str(d) for d in period_days(self.year, self.month)]
+        days = [str(d) for d in period_days(year, month)]
         # خانات الأرقام من 1001 إلى 1100 كاملة (100 خانة)
         while len(periods[key]["employees"]) < 100:
             periods[key]["employees"].append(
@@ -919,6 +1020,7 @@ class Data:
             emp.setdefault("days", {})
             for d in days:
                 emp["days"].setdefault(d, "")
+            self._apply_leaves_emp(emp, year, month)
 
     def switch(self, year, month):
         self.year, self.month = year, month
@@ -1101,7 +1203,9 @@ class Data:
                   "night_exceptions": dict(
                       emp.get("night_exceptions", {})),
                   "day_schedules": dict(emp.get("day_schedules", {})),
-                  "corrections": dict(emp.get("corrections", {}))}
+                  "corrections": dict(emp.get("corrections", {})),
+                  "leaves": json.loads(json.dumps(
+                      leave_records(emp)))}
         settled = self.settled_list()
         settled.append(record)
         tmp = SETTLED_FILE + ".tmp"
@@ -1114,6 +1218,8 @@ class Data:
         emp["night_exceptions"] = {}
         emp["day_schedules"] = {}
         emp["corrections"] = {}
+        emp.pop("leaves", None)
+        emp.pop("leave_days", None)
         self.clear_shift(idx)
         self.save()
         self.clear_worker_forward(name)
@@ -1200,7 +1306,9 @@ class Data:
                   "night_exceptions": dict(
                       emp.get("night_exceptions", {})),
                   "day_schedules": dict(emp.get("day_schedules", {})),
-                  "corrections": dict(emp.get("corrections", {}))}
+                  "corrections": dict(emp.get("corrections", {})),
+                  "leaves": json.loads(json.dumps(
+                      leave_records(emp)))}
         removed = self.removed_list()
         removed.append(record)
         self._save_removed(removed)
@@ -1212,6 +1320,8 @@ class Data:
         emp["night_exceptions"] = {}
         emp["day_schedules"] = {}
         emp["corrections"] = {}
+        emp.pop("leaves", None)
+        emp.pop("leave_days", None)
         self.clear_shift(idx)
         self.save()
         self.clear_worker_forward(name)
@@ -1245,6 +1355,9 @@ class Data:
                 record.get("night_exceptions", {}))
             emp["day_schedules"] = dict(record.get("day_schedules", {}))
             emp["corrections"] = dict(record.get("corrections", {}))
+            emp["leaves"] = json.loads(json.dumps(
+                record.get("leaves") or []))
+            self._apply_leaves_emp(emp, self.year, self.month)
         else:
             emp["days"] = {str(d): "" for d in period_days(
                 self.year, self.month)}
@@ -1253,6 +1366,9 @@ class Data:
             emp["night_exceptions"] = {}
             emp["day_schedules"] = {}
             emp["corrections"] = {}
+            emp["leaves"] = json.loads(json.dumps(
+                record.get("leaves") or []))
+            self._apply_leaves_emp(emp, self.year, self.month)
         removed.pop(pos)
         self._save_removed(removed)
         self.save()
@@ -1276,6 +1392,8 @@ class Data:
         emp["night_exceptions"] = {}
         emp["day_schedules"] = {}
         emp["corrections"] = {}
+        emp.pop("leaves", None)
+        emp.pop("leave_days", None)
         self.save()
         self.propagate_worker_forward(emp["name"], idx)
         self.log("إضافة عامل على رقم %d — %s" % (emp_number(idx), emp["name"]))
@@ -1290,6 +1408,8 @@ class Data:
         self.employees[idx]["night_exceptions"] = {}
         self.employees[idx]["day_schedules"] = {}
         self.employees[idx]["corrections"] = {}
+        self.employees[idx].pop("leaves", None)
+        self.employees[idx].pop("leave_days", None)
         self.clear_shift(idx)
         self.save()
         self.clear_worker_forward(name)
@@ -1359,6 +1479,238 @@ class Data:
 
     def day_schedule(self, idx, day):
         return day_schedule_of(self.employees[idx], day)
+
+    @staticmethod
+    def _period_of_date(date):
+        if date.day >= 26:
+            return date.year, date.month
+        if date.month == 1:
+            return date.year - 1, 12
+        return date.year, date.month - 1
+
+    def _apply_leaves_emp(self, emp, year, month):
+        """ملء أيام الإجازة في فترة: حالة «إجازة» وleave_days،
+        ولا دهس لحضور فعلي مسجل (يُلغى يومه من الإجازة)،
+        ومسح حالة إجازة لم تعد مشمولة بعد إنهاء مبكر."""
+        records = leave_records(emp)
+        if records:
+            emp["leaves"] = records
+        else:
+            emp.pop("leaves", None)
+        leave_days = {}
+        for day in period_days(year, month):
+            date = period_date(year, month, day)
+            iso = date.isoformat()
+            covering = next(
+                (r for r in records
+                 if r["from"] <= iso <= r["to"]
+                 and iso not in r["cancelled"]), None)
+            status = emp.setdefault("days", {}).get(str(day), "")
+            punches = (emp.get("punches") or {}).get(str(day), {})
+            actual = (any(punches.get(k) for k in
+                          ("in1", "out1", "in2", "out2"))
+                      or status in ("حاضر", "نصف دوام", "تأخير"))
+            if covering and actual:
+                if iso not in covering["cancelled"]:
+                    covering["cancelled"].append(iso)
+                covering = None
+            if covering:
+                leave_days[str(day)] = {
+                    "from": covering["from"], "to": covering["to"],
+                    "type": covering["type"], "by": covering["by"]}
+                emp["days"][str(day)] = "إجازة"
+                emp.setdefault("marked_by", {})[str(day)] = \
+                    covering["by"] or "البرنامج"
+                emp.setdefault("times", {}).pop(str(day), None)
+            elif status == "إجازة":
+                emp["days"][str(day)] = ""
+                emp.setdefault("marked_by", {}).pop(str(day), None)
+                emp.setdefault("times", {}).pop(str(day), None)
+        if leave_days:
+            emp["leave_days"] = leave_days
+        else:
+            emp.pop("leave_days", None)
+        if records:
+            emp["leaves"] = records
+        return leave_days
+
+    def _write_data_file(self, data):
+        tmp = DATA_FILE + ".tmp2"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, DATA_FILE)
+        try:
+            shutil.copy(DATA_FILE, os.path.join(
+                script_dir(), "kashf_data_backup.json"))
+        except Exception:
+            pass
+
+    def _sync_leave_all_periods(self, name, mutate):
+        """تطبيق تعديل إجازة على سجل العامل بالاسم في كل الفترات
+        الموجودة، وإنشاء الفترات المغطاة إن لزم، ثم الكتابة.
+        mutate(emp, year, month) يعدّل leaves ثم يُملأ leave_days."""
+        data = self._read_file()
+        sheet2 = self._sheet2(data)
+        periods = sheet2.setdefault("periods", {})
+        for key in list(periods):
+            year, month = periods[key].get("year"), periods[key].get(
+                "month")
+            if not year or not month:
+                continue
+            self._ensure_period_in(sheet2, int(year), int(month))
+        cancelled_union = set()
+        for key, period in periods.items():
+            year, month = int(period["year"]), int(period["month"])
+            for emp in period.get("employees", []):
+                if emp.get("name", "").strip() == name:
+                    mutate(emp, year, month)
+                    self._apply_leaves_emp(emp, year, month)
+                    for record in leave_records(emp):
+                        cancelled_union.update(record["cancelled"])
+        for period in periods.values():
+            for emp in period.get("employees", []):
+                if emp.get("name", "").strip() == name:
+                    for record in emp.get("leaves") or []:
+                        record["cancelled"] = sorted(cancelled_union)
+        self._write_data_file(data)
+        return cancelled_union
+
+    def set_leave(self, idx, from_text, to_text, leave_type,
+                  by="", source="البرنامج"):
+        """ضبط إجازة عامل من تاريخ إلى تاريخ: تُملأ أيامها في
+        الكشفين إن امتدت عبر شهرين، ولا إشعارات فيها، ويعود
+        لشفته الأصلي بعد تاريخها وحده. يرجع السجل أو None."""
+        start = parse_leave_date(from_text)
+        end = parse_leave_date(to_text)
+        emp = self.employees[idx]
+        name = emp.get("name", "").strip()
+        if (not start or not end or end < start or not name
+                or leave_type not in LEAVE_TYPES):
+            return None
+        record = {"from": start.isoformat(), "to": end.isoformat(),
+                  "type": leave_type, "by": by or "", "cancelled": []}
+
+        def mutate(target, _year, _month):
+            kept = [r for r in leave_records(target)
+                    if r["to"] < record["from"]
+                    or r["from"] > record["to"]]
+            kept.append(json.loads(json.dumps(record)))
+            target["leaves"] = kept
+
+        on_save, self.on_save = self.on_save, None
+        try:
+            mutate(emp, self.year, self.month)
+            self._apply_leaves_emp(emp, self.year, self.month)
+            self.save()
+            # إنشاء الفترات المغطاة قبل المزامنة حتى تُملأ كلها
+            data = self._read_file()
+            sheet2 = self._sheet2(data)
+            date = start
+            while date <= end:
+                self._ensure_period_in(
+                    sheet2, *self._period_of_date(date))
+                date += datetime.timedelta(days=1)
+            self._write_data_file(data)
+            cancelled = self._sync_leave_all_periods(name, mutate)
+            for current in emp.get("leaves") or []:
+                current["cancelled"] = sorted(cancelled)
+        finally:
+            self.on_save = on_save
+        if self.on_save:
+            try:
+                self.on_save()
+            except Exception:
+                pass
+        self.log("إجازة رقم %d — %s: %s"
+                 % (emp_number(idx), name,
+                    leave_text(record, with_by=True)), source=source)
+        return record
+
+    def end_leave(self, idx, return_text, source="البرنامج"):
+        """إنهاء الإجازة مبكراً: العامل عاد في تاريخ العودة،
+        فآخر يوم إجازة قبله، وتُمسح الأيام بعده من الكشفين.
+        يرجع السجل بعد الإنهاء أو None إن لا إجازة قائمة."""
+        return_date = parse_leave_date(return_text)
+        emp = self.employees[idx]
+        name = emp.get("name", "").strip()
+        if not return_date or not name:
+            return None
+        candidates = [r for r in leave_records(emp)
+                      if r["to"] >= return_date.isoformat()]
+        if not candidates:
+            return None
+        target = sorted(candidates, key=lambda r: r["from"])[0]
+        new_to = return_date - datetime.timedelta(days=1)
+
+        def mutate(emp2, _year, _month):
+            kept = []
+            for record in leave_records(emp2):
+                if (record["from"] == target["from"]
+                        and record["type"] == target["type"]):
+                    if new_to.isoformat() >= record["from"]:
+                        record = dict(
+                            record, to=new_to.isoformat(),
+                            ended_early=return_date.isoformat())
+                        kept.append(record)
+                else:
+                    kept.append(record)
+            emp2["leaves"] = kept
+
+        on_save, self.on_save = self.on_save, None
+        try:
+            mutate(emp, self.year, self.month)
+            self._apply_leaves_emp(emp, self.year, self.month)
+            self.save()
+            cancelled = self._sync_leave_all_periods(name, mutate)
+            for current in emp.get("leaves") or []:
+                current["cancelled"] = sorted(cancelled)
+        finally:
+            self.on_save = on_save
+        if self.on_save:
+            try:
+                self.on_save()
+            except Exception:
+                pass
+        self.log("إنهاء إجازة رقم %d — %s: عاد %d/%d/%d، وكانت %s"
+                 % (emp_number(idx), name, return_date.day,
+                    return_date.month, return_date.year,
+                    leave_text(target, with_by=True)), source=source)
+        return target
+
+    def _cancel_leave_day(self, idx, day, source="البرنامج"):
+        """حضر العامل أثناء إجازته: تُلغى إجازة هذا اليوم فقط
+        ويُسجل حضوره، وباقي أيام الإجازة كما هي. يرجع نص
+        الإجازة الملغاة يومها أو "" إن لم يكن في إجازة."""
+        emp = self.employees[idx]
+        leave = leave_of(emp, day)
+        if not leave:
+            return ""
+        date = period_date(self.year, self.month, int(day))
+        iso = date.isoformat()
+        name = emp.get("name", "").strip()
+
+        def mutate(target, _year, _month):
+            records = leave_records(target)
+            for record in records:
+                if (record["from"] <= iso <= record["to"]
+                        and iso not in record["cancelled"]):
+                    record["cancelled"].append(iso)
+            target["leaves"] = records
+
+        mutate(emp, self.year, self.month)
+        (emp.get("leave_days") or {}).pop(str(day), None)
+        if not emp.get("leave_days"):
+            emp.pop("leave_days", None)
+        try:
+            self._sync_leave_all_periods(name, mutate)
+        except Exception:
+            pass
+        self.log("حضر أثناء إجازته رقم %d — %s — يوم %d (%d/%d): "
+                 "أُلغيت إجازة هذا اليوم فقط، وكانت %s"
+                 % (emp_number(idx), name, int(day), self.month,
+                    self.year, leave_text(leave, with_by=True)),
+                 source=source)
+        return leave_text(leave, with_by=True)
 
     def _is_friday(self, day):
         date = period_date(self.year, self.month, int(day))
@@ -1498,7 +1850,7 @@ class Data:
         status = emp.get("days", {}).get(str(day), "")
         if not events:
             if clear_if_no_events and status not in (
-                    "سكليف", "إجازة أسبوعية"):
+                    "سكليف", "إجازة", "إجازة أسبوعية"):
                 emp.setdefault("days", {})[str(day)] = ""
                 emp.setdefault("times", {}).pop(str(day), None)
                 emp.setdefault("marked_by", {}).pop(str(day), None)
@@ -1908,6 +2260,8 @@ class Data:
         period = event_periods[-1] if event_periods else 0
         self._recalc_day(idx, day, source=source)
         emp.setdefault("marked_by", {})[str(day)] = source
+        if kind == "in":
+            self._cancel_leave_day(idx, day, source=source)
         self.save()
         label = "دخول" if kind == "in" else "خروج"
         shift_no = (" الشفت الثاني"
@@ -1928,6 +2282,11 @@ class Data:
 
     def set_status(self, emp, day, status, source="البرنامج", number="",
                    time_text=""):
+        if status in ("حاضر", "نصف دوام", "تأخير"):
+            idx = next((i for i, e in enumerate(self.employees)
+                        if e is emp), None)
+            if idx is not None:
+                self._cancel_leave_day(idx, int(day), source=source)
         emp.setdefault("days", {})[str(day)] = status
         if status == "حاضر" and time_text:
             # التحضير اليدوي حاضراً يُحسب تأخيره أيضاً من وقت
@@ -2006,7 +2365,9 @@ def export_excel(employees, year, month, path):
             continue
         band = "DBEAFE" if (idx + 1) % 2 == 0 else "FFFFFF"
         values = [emp_number(idx), name] + [
-            (SYMBOL.get(emp.get("days", {}).get(str(d), ""), "")
+            ((SYMBOL.get(emp.get("days", {}).get(str(d), ""), "")
+              + ("\n" + leave_of(emp, d)["type"]
+                 if leave_of(emp, d) else ""))
              + ("\n" + " ".join(
                  emp.get("punches", {}).get(str(d), {}).get(k, "")
                  for k in ("in1", "out1", "in2", "out2")
@@ -2026,6 +2387,9 @@ def export_excel(employees, year, month, path):
                 sup_x = supervisor_color_of(emp, day_x)
                 if punches_x.get("late1") or punches_x.get("late2"):
                     cell.fill = PatternFill("solid", fgColor="FED7AA")
+                elif leave_of(emp, day_x):
+                    cell.fill = PatternFill(
+                        "solid", fgColor=LEAVE_BG.lstrip("#"))
                 elif sup_x:
                     cell.fill = PatternFill(
                         "solid", fgColor=sup_x.lstrip("#"))
@@ -2447,6 +2811,8 @@ class Bot:
             if slot == "two_pm" and shifts != 2:
                 continue
             status = emp.get("days", {}).get(day, "")
+            if status == "إجازة" or leave_of(emp, day):
+                continue  # في إجازة: لا إشعار لم يحضر
             punches = emp.get("punches", {}).get(day, {})
             if slot in ("two_pm", "day2"):
                 if punches.get("in2"):
@@ -3030,7 +3396,8 @@ class Bot:
                     out.append((i, emp_number(i), emp["name"],
                                 effective_shift))
             else:  # دخول: من لم يدخل بعد أو لم يدخل فترته الثانية
-                if status in ("حاضر", "غائب", "سكليف", "إجازة أسبوعية"):
+                if status in ("حاضر", "غائب", "سكليف", "إجازة",
+                              "إجازة أسبوعية"):
                     continue
                 if self._inside(emp, day):
                     continue
@@ -3527,10 +3894,13 @@ class Bot:
         return False
 
     def status_buttons(self, edit=False, emp=None, day=None):
+        # «إجازة» من لوحة التحكم فقط بتاريخيها ونوعها، فلا زر لها
+        # في البوت حتى لا تُسجل يوماً واحداً بلا تاريخين.
+        statuses = [st for st in STATUSES if st != "إجازة"]
         rows = []
-        for i in range(0, len(STATUSES), 2):
-            rows.append([(STATUSES[j], "status:%d" % j)
-                         for j in range(i, min(i + 2, len(STATUSES)))])
+        for i in range(0, len(statuses), 2):
+            rows.append([(statuses[j], "status:%d" % j)
+                         for j in range(i, min(i + 2, len(statuses)))])
         rows.append([("🕐 نسيت تحضيره", "forgot")])
         if edit:
             rows.append([("دوام اليوم", "today_schedule")])
@@ -4731,6 +5101,14 @@ class Bot:
                                     and 1 <= int(text) <= len(STATUSES)):
                 status = (text if text in STATUSES
                           else STATUSES[int(text) - 1])
+                if status == "إجازة":
+                    self.states.pop(chat_id, None)
+                    self.send(chat_id,
+                              "الإجازة تُضبط من لوحة التحكم: اضغط "
+                              "على العامل واختر «إجازة» ثم من تاريخ "
+                              "إلى تاريخ ونوعها.",
+                              buttons=self.main_buttons(chat_id))
+                    return
                 if status == "حاضر" and not self.has_bulk(chat_id):
                     self.states.pop(chat_id, None)
                     self.send(chat_id,
@@ -4995,6 +5373,14 @@ class Bot:
             if 0 <= idx < len(STATUSES):
                 emp = state["emp"]
                 status = STATUSES[idx]
+                if status == "إجازة":
+                    self.states.pop(chat_id, None)
+                    self.send(chat_id,
+                              "الإجازة تُضبط من لوحة التحكم: اضغط "
+                              "على العامل واختر «إجازة» ثم من تاريخ "
+                              "إلى تاريخ ونوعها.",
+                              buttons=self.main_buttons(chat_id))
+                    return
                 if state.get("mode") == "today":
                     self.states[chat_id] = {"step": "pick_day", "emp": emp,
                                             "status": status,
@@ -5562,7 +5948,7 @@ class Bot:
         if day not in days:
             return "اليوم خارج فترة الكشف المفتوحة (%d/%d)." % (
                 self.data.month, self.data.year)
-        counts = {"حاضر": 0, "نصف دوام": 0, "غائب": 0}
+        counts = {"حاضر": 0, "نصف دوام": 0, "غائب": 0, "إجازة": 0}
         missing, late_list, no_exit = [], [], []
         for i, emp in enumerate(self.data.employees):
             if not emp.get("name", "").strip():
@@ -5592,8 +5978,10 @@ class Bot:
                      weekdays[today.weekday()], day, today.month),
                  "حاضر كامل %d • نصف دوام %d" % (
                      counts["حاضر"], counts["نصف دوام"]),
-                 "غائب %d • لم يُحضّر %d" % (
-                     counts["غائب"], len(missing))]
+                 "غائب %d • لم يُحضّر %d%s" % (
+                     counts["غائب"], len(missing),
+                     " • إجازة %d" % counts["إجازة"]
+                     if counts["إجازة"] else "")]
         if late_list:
             lines.append("متأخرون %d، مجموع التأخير %d دقيقة" % (
                 len(late_list), sum(m for _, _, m in late_list)))
@@ -6120,7 +6508,7 @@ class App(tk.Tk):
         bar = tk.Frame(self)
         bar.pack(fill="x", padx=8, pady=6)
         tk.Label(bar, text="الدليل: ✓ حاضر كامل | ½ نصف دوام | "
-                           "× غائب | برتقالي = متأخر",
+                           "× غائب | أزرق = إجازة | برتقالي = متأخر",
                  font=("Segoe UI", 11, "bold"), fg="#065F46").pack(
                      side="right", padx=10)
         tk.Label(bar, text="اختر الحالة ثم اضغط خلية العامل:",
@@ -6311,6 +6699,7 @@ class App(tk.Tk):
                 sup_color = supervisor_color_of(emp, day)
                 cell_bg = ("#FED7AA" if punches_cell.get("late1")
                            or punches_cell.get("late2")
+                           else LEAVE_BG if leave_of(emp, day)
                            else sup_color or STATUS_BG.get(status, band))
                 night_exc = night_exception_of(emp, day)
                 day_sched = day_schedule_of(emp, day)
@@ -6337,6 +6726,7 @@ class App(tk.Tk):
                         sx1 = x2 - ((si % cols) + 1) * sq_w
                         sy1 = y1 + (si // cols) * sq_h
                         bg = ("#FED7AA" if klate and punches.get(klate)
+                              else LEAVE_BG if leave_of(emp, day)
                               else sup_color or STATUS_BG.get(status, band)
                               if punches.get(key) else band)
                         canvas.create_rectangle(
@@ -6405,6 +6795,8 @@ class App(tk.Tk):
                             clock += " " + punches["in2"]
                             if punches.get("out2"):
                                 clock += "←" + punches["out2"]
+                    elif leave_of(emp, day):
+                        clock = leave_of(emp, day)["type"]
                     else:
                         clock = emp.get("times", {}).get(str(day), "")
                     late_min = (punches.get("late1_min", 0)
@@ -6471,7 +6863,9 @@ class App(tk.Tk):
         for status in STATUSES:
             menu.add_command(
                 label=("✓ " if status == current else "") + status,
-                command=lambda s=status: self._set_cell(idx, day, s))
+                command=(lambda: self._leave_dialog(idx, day))
+                if status == "إجازة" else
+                (lambda s=status: self._set_cell(idx, day, s)))
         menu.add_separator()
         today_text = today_exception_text(emp, day)
         if today_text:
@@ -6636,6 +7030,133 @@ class App(tk.Tk):
                                 "للشفت الأصلي",
                       font=("Segoe UI", 11, "bold"),
                       command=apply_cancel).pack(pady=4)
+        tk.Button(win, text="إغلاق", font=("Segoe UI", 11),
+                  command=win.destroy).pack(pady=4)
+
+    def _leave_dialog(self, idx, day):
+        """حوار «إجازة» من خلية العامل/اسمه في لوحة التحكم:
+        من تاريخ إلى تاريخ ونوع الإجازة، وإنهاؤها إن عاد قبل
+        موعده. أيامها «إجازة» في الكشفين إن امتدت عبر شهرين،
+        ولا إشعارات فيها، ويعود لشفته بعد تاريخها وحده."""
+        if self._period_locked() and not self._unlock_period():
+            return
+        emp = self.data.employees[idx]
+        records = leave_records(emp)
+        clicked = period_date(self.data.year, self.data.month, day)
+        current = next(
+            (r for r in records
+             if r["from"] <= clicked.isoformat() <= r["to"]), None)
+        upcoming = current or next(
+            (r for r in sorted(records, key=lambda r: r["from"])
+             if r["to"] >= datetime.date.today().isoformat()), None)
+        win = tk.Toplevel(self)
+        win.title("إجازة")
+        win.geometry("470x520")
+        win.transient(self)
+        tk.Label(win, text="إجازة %d — %s"
+                 % (emp_number(idx), emp["name"]),
+                 font=("Segoe UI", 13, "bold")).pack(pady=(12, 2))
+        if upcoming:
+            tk.Label(win, text="الحالية: " + leave_text(
+                upcoming, with_by=True),
+                font=("Segoe UI", 11, "bold"), fg="#1D4ED8",
+                wraplength=430).pack(pady=4)
+        tk.Label(win, text="من تاريخ إلى تاريخ (مثل 28/12/2026 "
+                           "إلى 5/1/2027):",
+                 font=("Segoe UI", 11)).pack(pady=(10, 2))
+        row = tk.Frame(win)
+        row.pack(pady=4)
+        tk.Label(row, text="من:", font=("Segoe UI", 11, "bold")
+                 ).pack(side="right")
+        from_entry = tk.Entry(row, font=("Segoe UI", 13), width=13,
+                              justify="center")
+        from_entry.pack(side="right", padx=4)
+        tk.Label(row, text="إلى:", font=("Segoe UI", 11, "bold")
+                 ).pack(side="right")
+        to_entry = tk.Entry(row, font=("Segoe UI", 13), width=13,
+                            justify="center")
+        to_entry.pack(side="right", padx=4)
+        start_default = (parse_leave_date(upcoming["from"])
+                         if upcoming else clicked)
+        end_default = (parse_leave_date(upcoming["to"])
+                       if upcoming else clicked
+                       + datetime.timedelta(days=6))
+        from_entry.insert(0, "%d/%d/%d" % (
+            start_default.day, start_default.month, start_default.year))
+        to_entry.insert(0, "%d/%d/%d" % (
+            end_default.day, end_default.month, end_default.year))
+        tk.Label(win, text="نوع الإجازة:",
+                 font=("Segoe UI", 11, "bold")).pack(pady=(12, 2))
+        type_var = tk.StringVar(
+            value=upcoming["type"] if upcoming else "سنوية")
+        type_row = tk.Frame(win)
+        type_row.pack()
+        for leave_type in LEAVE_TYPES:
+            tk.Radiobutton(type_row, text=leave_type, value=leave_type,
+                           variable=type_var,
+                           font=("Segoe UI", 12)).pack(
+                               side="right", padx=8)
+
+        def refresh():
+            self.refresh_grid()
+            today = datetime.date.today()
+            try:
+                for key in list(self.bot._absent_local()):
+                    if key.startswith(today.isoformat() + "|"):
+                        self.bot.refresh_absent_alert(key, today)
+            except Exception:
+                pass
+
+        def apply():
+            record = self.data.set_leave(
+                idx, from_entry.get(), to_entry.get(), type_var.get(),
+                by="البرنامج", source="البرنامج")
+            if record is None:
+                messagebox.showwarning(
+                    "إجازة",
+                    "اكتب تاريخين صحيحين ونهاية الإجازة بعد "
+                    "بدايتها أو في يومها، مثل 28/12/2026 إلى "
+                    "5/1/2027. لم يُسجل شيء.", parent=win)
+                return
+            win.destroy()
+            refresh()
+            messagebox.showinfo(
+                "إجازة", "سُجّلت %s ✓\nأيامها «إجازة» في الكشف، "
+                "ولا إشعارات لم يحضر فيها، ويعود لشفته بعد "
+                "تاريخها." % leave_text(record))
+
+        tk.Button(win, text="حفظ الإجازة",
+                  font=("Segoe UI", 12, "bold"),
+                  command=apply).pack(pady=12)
+        if upcoming:
+            tk.Label(win, text="عاد قبل موعده؟ تاريخ عودته:",
+                     font=("Segoe UI", 11, "bold")).pack(pady=(8, 2))
+            return_entry = tk.Entry(win, font=("Segoe UI", 13),
+                                    width=13, justify="center")
+            today = datetime.date.today()
+            return_entry.insert(0, "%d/%d/%d" % (
+                today.day, today.month, today.year))
+            return_entry.pack(pady=4)
+
+            def apply_end():
+                ended = self.data.end_leave(
+                    idx, return_entry.get(), source="البرنامج")
+                if ended is None:
+                    messagebox.showwarning(
+                        "إنهاء الإجازة",
+                        "اكتب تاريخ عودة صحيحاً أثناء الإجازة، "
+                        "مثل 2/1/2027. لم يتغير شيء.", parent=win)
+                    return
+                win.destroy()
+                refresh()
+                messagebox.showinfo(
+                    "إنهاء الإجازة",
+                    "أُنهيت إجازة %s، ويرجع لشفته من تاريخ "
+                    "عودته ✓" % emp["name"])
+
+            tk.Button(win, text="إنهاء الإجازة",
+                      font=("Segoe UI", 12, "bold"),
+                      fg="#B45309", command=apply_end).pack(pady=6)
         tk.Button(win, text="إغلاق", font=("Segoe UI", 11),
                   command=win.destroy).pack(pady=4)
 
@@ -7134,6 +7655,7 @@ class App(tk.Tk):
                           fg="#B45309")
         totals.pack(pady=6)
         tree.tag_configure("late", background="#FED7AA")
+        tree.tag_configure("leave", background=LEAVE_BG)
         tree.tag_configure("half", background="#FEF3C7")
         tree.tag_configure("full", background="#BBF7D0")
         # لون كل مشرف وسماً خاصاً: بدونه كان جدول التفاصيل يلوّن
@@ -7173,6 +7695,7 @@ class App(tk.Tk):
                 # التأخير برتقالي دائماً، وغيره بلون المشرف، ومن
                 # بلا مشرف يبقى بلون حالته بلا لون مشرف.
                 tag = ("late" if late
+                       else "leave" if leave_of(emp, int(day))
                        else "sup_" + sup_color.lstrip("#") if sup_color
                        else "full" if status == "حاضر"
                        else "half" if status == "نصف دوام" else "")
@@ -7189,6 +7712,9 @@ class App(tk.Tk):
                     result, ("%d دقيقة" % late) if late else "—",
                     (" | ".join(part for part in (
                         emp.get("exit_reasons", {}).get(day, ""),
+                        leave_text(leave_of(emp, int(day)),
+                                   with_by=True)
+                        if leave_of(emp, int(day)) else "",
                         today_exception_text(emp, int(day),
                                              with_by=True),
                         " | ".join(correction_text(
@@ -7234,6 +7760,8 @@ class App(tk.Tk):
             emp["corrections"] = {}
             emp["night_exceptions"] = {}
             emp["day_schedules"] = {}
+            emp.pop("leaves", None)
+            emp.pop("leave_days", None)
             emp["exit_reasons"] = {}
         self.data.save()
         self.data.log("مسح تفاصيل الشهر %s كاملة بأمر المدير" % period)
@@ -7297,7 +7825,7 @@ class App(tk.Tk):
         if win is None:
             return
         win.title("تعديل / تحريك عامل")
-        win.geometry("460x440")
+        win.geometry("460x500")
         tk.Label(win, text="رقم العامل (1001 إلى 1100):",
                  font=("Segoe UI", 12)).pack(pady=(14, 2))
         number_var = tk.StringVar(
@@ -7405,6 +7933,21 @@ class App(tk.Tk):
 
         tk.Button(win, text="حفظ الاسم", font=("Segoe UI", 12, "bold"),
                   command=save_name).pack(pady=6)
+
+        def open_leave():
+            pos = current_idx()
+            if pos is None:
+                return
+            if not self.data.employees[pos].get("name", "").strip():
+                messagebox.showwarning("إجازة", "الخانة فارغة أصلاً.")
+                return
+            days = period_days(self.data.year, self.data.month)
+            today_day = datetime.date.today().day
+            self._leave_dialog(
+                pos, today_day if today_day in days else days[0])
+
+        tk.Button(win, text="إجازة", font=("Segoe UI", 12, "bold"),
+                  fg="#1D4ED8", command=open_leave).pack(pady=6)
         row = tk.Frame(win)
         row.pack(pady=6)
         tk.Button(row, text="تحريك لأعلى ▲",
