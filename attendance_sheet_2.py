@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import threading
 import tkinter as tk
 import urllib.error
@@ -44,7 +45,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "سكليف": "سكليف", "إجازة": "إجازة",
           "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.85"
+EDITION2_VERSION = "2.86"
 # ألوان مميزة لا تتكرر داخل القائمة، ولا تشبه أصفر نصف الدوام
 # ولا برتقالي التأخير حتى لا يلتبس لون المشرف بحالة العامل.
 SUPERVISOR_COLORS = ["#86EFAC", "#93C5FD", "#F9A8D4", "#C4B5FD",
@@ -65,15 +66,24 @@ def _supervisor_name(source):
     return name
 
 
+_SUP_COLOR_CACHE = {"stamp": None, "settings": {}}
+
+
 def supervisor_color(source):
-    """لون ثابت مميز لكل مشرف بترتيبه في قائمة المشرفين."""
+    """لون ثابت مميز لكل مشرف بترتيبه في قائمة المشرفين.
+    إعدادات المشرفين تُقرأ مرة وتُخزن مؤقتاً ببصمة الملف،
+    فلا قراءة ملف لكل خلية عند رسم كشف 100 عامل."""
     name = _supervisor_name(source)
     if not name:
         return None
     try:
-        with open(os.path.join(BASE, "kashf2_bot.json"),
-                  encoding="utf-8") as fh:
-            settings = json.load(fh)
+        path = os.path.join(BASE, "kashf2_bot.json")
+        stamp = (os.path.getmtime(path), os.path.getsize(path))
+        if _SUP_COLOR_CACHE["stamp"] != stamp:
+            with open(path, encoding="utf-8") as fh:
+                _SUP_COLOR_CACHE["settings"] = json.load(fh)
+            _SUP_COLOR_CACHE["stamp"] = stamp
+        settings = _SUP_COLOR_CACHE["settings"]
         names = settings.get("names", {})
         for index, chat_id in enumerate(settings.get("supervisors", [])):
             if _supervisor_name(names.get(str(chat_id))) == name:
@@ -781,13 +791,55 @@ class Data:
         self.year, self.month = today_period()
         self.employees = []
         self.on_save = None  # دفع سحابي تلقائي بعد الحفظ إن سُجل الدخول
+        # تخزين مؤقت ببصمة الملف: لا إعادة قراءة وتحليل لملف
+        # البيانات/السجل/الشفتات مع كل عامل وكل ضغطة
+        self._file_cache = None
+        self._file_stamp = None
+        self._log_cache = None
+        self._log_stamp = None
+        self._shifts_cache = None
+        self._shifts_stamp = None
+        self._batch_depth = 0
+        self._batch_dirty = False
+        self._batch_log_dirty = False
+        self._last_backup = 0
         self.load()
 
+    @staticmethod
+    def _stamp(path):
+        try:
+            st = os.stat(path)
+            return (st.st_mtime_ns, st.st_size)
+        except Exception:
+            return None
+
     def _read_file(self):
-        if os.path.exists(DATA_FILE):
-            with open(DATA_FILE, encoding="utf-8") as f:
-                return json.load(f)
-        return {}
+        stamp = self._stamp(DATA_FILE)
+        if stamp is None:
+            return {}
+        if self._file_cache is not None and stamp == self._file_stamp:
+            return self._file_cache
+        with open(DATA_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        self._file_cache, self._file_stamp = data, stamp
+        return data
+
+    def begin_batch(self):
+        """عملية جماعية: الحفظ والسجل مرة واحدة في النهاية،
+        لا كتابة ملف كامل لكل عامل من المئة."""
+        self._batch_depth += 1
+
+    def end_batch(self):
+        self._batch_depth = max(0, self._batch_depth - 1)
+        if self._batch_depth:
+            return
+        if self._batch_log_dirty:
+            self._batch_log_dirty = False
+            self._write_log()
+        if self._batch_dirty:
+            self._batch_dirty = False
+            with _FILE_LOCK:
+                self._save_locked()
 
     def _sheet2(self, data):
         sheets = data.setdefault("sheets", {})
@@ -821,13 +873,19 @@ class Data:
         self.log("تصفير شفتات كل العمال بأمر المدير")
 
     def shifts_map(self):
-        if os.path.exists(SHIFTS_FILE):
-            try:
-                with open(SHIFTS_FILE, encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception:
-                return {}
-        return {}
+        stamp = self._stamp(SHIFTS_FILE)
+        if stamp is None:
+            return {}
+        if self._shifts_cache is not None and \
+                stamp == self._shifts_stamp:
+            return self._shifts_cache
+        try:
+            with open(SHIFTS_FILE, encoding="utf-8") as f:
+                mapping = json.load(f)
+        except Exception:
+            return {}
+        self._shifts_cache, self._shifts_stamp = mapping, stamp
+        return mapping
 
     def _save_shifts_map(self, mapping):
         with _FILE_LOCK:
@@ -836,6 +894,8 @@ class Data:
                 json.dump(mapping, f, ensure_ascii=False,
                           separators=(",", ":"))
             os.replace(tmp, SHIFTS_FILE)
+            self._shifts_cache = mapping
+            self._shifts_stamp = self._stamp(SHIFTS_FILE)
 
     def set_shifts(self, idx, value, by=None):
         """حفظ شفتات العامل في ملف خاص بها حتى لا تضيع بأي حفظ آخر.
@@ -980,11 +1040,57 @@ class Data:
                 json.dump({"seeded": key}, f)
         self.employees = period["employees"]
         try:
+            self._cleanup_bogus_periods(sheet2)
+        except Exception:
+            pass
+        try:
             self.heal_forward_once()
         except Exception:
             pass
         self.reset_shifts_once()
         self.apply_shifts()
+
+    def _cleanup_bogus_periods(self, sheet2):
+        """تنظيف مرة واحدة: فترات وهمية قبل 2026-09 أنشأها
+        رجوع الخروج المكرر بالشهور بلا نهاية (30 فترة من
+        2024-03) فتضخم الملف وبطّأ كل حفظ. تُحذف فقط إن
+        خلت تماماً من أي حضور/أوقات/تصحيحات/إجازات، وبعد
+        نسخة احتياطية كاملة من الملف قبل الحذف."""
+        if sheet2.get("bogus_periods_cleaned_2_86"):
+            return 0
+        periods = sheet2.get("periods", {})
+        bogus = []
+        for key in sorted(periods):
+            if key >= "2026-09":
+                continue
+            empty = True
+            for emp in periods[key].get("employees", []):
+                if any(emp.get("days", {}).values()) or \
+                        emp.get("punches") or emp.get("times") or \
+                        emp.get("corrections") or \
+                        emp.get("day_schedules") or \
+                        emp.get("night_exceptions") or \
+                        leave_records(emp):
+                    empty = False
+                    break
+            if empty:
+                bogus.append(key)
+        sheet2["bogus_periods_cleaned_2_86"] = True
+        if bogus:
+            try:
+                shutil.copy(DATA_FILE, os.path.join(
+                    script_dir(),
+                    "kashf_data_before_cleanup_2_86.json"))
+            except Exception:
+                pass
+            for key in bogus:
+                periods.pop(key, None)
+        self.save()
+        if bogus:
+            self.log("تنظيف %d فترة وهمية أنشأها عطل الخروج "
+                     "المكرر، ونسخة احتياطية قبلها محفوظة"
+                     % len(bogus))
+        return len(bogus)
 
     def adopt_previous_roster(self):
         """اعتماد عمال وترتيب الشهر السابق في هذا الكشف."""
@@ -1055,6 +1161,9 @@ class Data:
         return employees
 
     def save(self):
+        if self._batch_depth:
+            self._batch_dirty = True
+            return
         with _FILE_LOCK:
             self._save_locked()
 
@@ -1077,11 +1186,16 @@ class Data:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
         os.replace(tmp, DATA_FILE)
-        try:
-            shutil.copy(DATA_FILE,
-                        os.path.join(script_dir(), "kashf_data_backup.json"))
-        except Exception:
-            pass
+        self._file_cache, self._file_stamp = data, self._stamp(DATA_FILE)
+        # النسخة الاحتياطية مرة في الدقيقة لا مع كل ضغطة
+        now = time.time()
+        if now - self._last_backup >= 60:
+            self._last_backup = now
+            try:
+                shutil.copy(DATA_FILE, os.path.join(
+                    script_dir(), "kashf_data_backup.json"))
+            except Exception:
+                pass
         if self.on_save:
             try:
                 self.on_save()
@@ -1189,27 +1303,38 @@ class Data:
         return total
 
     def log_list(self):
-        if os.path.exists(LOG_FILE):
-            try:
-                with open(LOG_FILE, encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception:
-                return []
-        return []
+        stamp = self._stamp(LOG_FILE)
+        if stamp is None:
+            return self._log_cache or []
+        if self._log_cache is not None and stamp == self._log_stamp:
+            return self._log_cache
+        try:
+            with open(LOG_FILE, encoding="utf-8") as f:
+                entries = json.load(f)
+        except Exception:
+            return []
+        self._log_cache, self._log_stamp = entries, stamp
+        return entries
+
+    def _write_log(self):
+        with _FILE_LOCK:
+            tmp = LOG_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self._log_cache or [], f,
+                          ensure_ascii=False, separators=(",", ":"))
+            os.replace(tmp, LOG_FILE)
+            self._log_stamp = self._stamp(LOG_FILE)
 
     def log(self, action, source="البرنامج"):
-        with _FILE_LOCK:
-            self._log_locked(action, source)
-
-    def _log_locked(self, action, source="البرنامج"):
         entries = self.log_list()
         entries.append({
             "time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "source": source, "action": action})
-        tmp = LOG_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(entries, f, ensure_ascii=False, separators=(",", ":"))
-        os.replace(tmp, LOG_FILE)
+        self._log_cache = entries
+        if self._batch_depth:
+            self._batch_log_dirty = True
+            return
+        self._write_log()
 
     def settled_list(self):
         if os.path.exists(SETTLED_FILE):
@@ -2232,7 +2357,7 @@ class Data:
                  % (emp_number(idx), emp.get("name", ""), day, reason),
                  source="البوت — %s" % supervisor)
 
-    def punch(self, idx, kind, day, time_text, source="البوت"):
+    def punch(self, idx, kind, day, time_text, source="البوت", _back=0):
         """دخول أو خروج بمنطق فترات دوام اليوم الفعلي: واحد/
         ليلي/يدوي فترة واحدة، وشفتان فترتان ودخول ثانٍ فقط
         بعد 1:00 ظهراً يبقى نصفاً. لا يكتمل حاضر إلا بالخروج."""
@@ -2249,14 +2374,21 @@ class Data:
         if not self._punch_available(emp, day, kind):
             # خروج بعد منتصف الليل: دوامه انتهى 12 ودخل اليوم
             # الجديد، فيُسجل خروجه على يوم دخوله أمس
-            if kind == "out" and int(time_text[:2]) < 6:
+            # رجوع واحد فقط ليوم أمس، وفقط إن كان العامل داخلاً
+            # فيه فعلاً: خروج مكرر بعد منتصف الليل كان يرجع
+            # يوماً بعد يوم ويبدّل الشهور بلا نهاية فيتجمد
+            # البرنامج ولا يرد البوت (عطل 00:32 يوم 28/12)
+            if kind == "out" and _back == 0 and \
+                    int(time_text[:2]) < 6:
                 days = period_days(self.year, self.month)
                 if day in days and days.index(day) > 0:
                     prev_day = days[days.index(day) - 1]
-                    label = self.punch(idx, kind, prev_day, time_text,
-                                       source=source)
-                    if label:
-                        return label + " ليوم %d" % prev_day
+                    if self._punch_available(emp, prev_day, kind):
+                        label = self.punch(idx, kind, prev_day,
+                                           time_text, source=source,
+                                           _back=1)
+                        if label:
+                            return label + " ليوم %d" % prev_day
                 elif day == 26:
                     # أول يوم في الشهر الجديد وخروجه عن دوام يوم 25
                     # في الشهر الماضي: يُسجل في كشف الشهر الماضي
@@ -2270,8 +2402,12 @@ class Data:
                             (i for i, e in enumerate(self.employees)
                              if e.get("name", "") == name), None)
                         label = (self.punch(prev_idx, kind, 25,
-                                            time_text, source=source)
-                                 if prev_idx is not None else None)
+                                            time_text, source=source,
+                                            _back=1)
+                                 if prev_idx is not None and
+                                 self._punch_available(
+                                     self.employees[prev_idx], 25, kind)
+                                 else None)
                     finally:
                         self.switch(cur_year, cur_month)
                     if label:
@@ -3641,6 +3777,7 @@ class Bot:
         # إعادة تحقق على البيانات الحالية قبل التسجيل الجماعي
         valid = {number for _, number, _, _sh in
                  self.names_candidates(kind, time_text)}
+        self.data.begin_batch()
         for number in selected:
             idx = next((i for i, e in enumerate(self.data.employees)
                         if emp_number(i) == number
@@ -3665,6 +3802,7 @@ class Bot:
                     if kind == "out" and self.data.early_exit(
                             idx, day, time_text):
                         early.append((idx, number, day))
+        self.data.end_batch()
         self.on_change()
         verb = {"in": "دخول", "out": "خروج", "absent": "غياب"}[kind]
         lines = ["سُجّل %s %d عمال — الساعة %s"
@@ -4890,6 +5028,7 @@ class Bot:
                 supervisor = self.settings.get("names", {}).get(
                     str(chat_id), "مشرف")
                 day = self._today().day
+                self.data.begin_batch()
                 for number in numbers:
                     found = False
                     for i, emp in enumerate(self.data.employees):
@@ -4912,6 +5051,7 @@ class Bot:
                             break
                     if not found:
                         skipped.append("%d (لا يوجد عامل)" % number)
+                self.data.end_batch()
                 self.on_change()
                 lines = []
                 if done:
@@ -5287,6 +5427,7 @@ class Bot:
             numbers = [int(n) for n in re.findall(r"\d{4}", text)]
             if numbers:
                 done, skipped, missing = [], [], []
+                self.data.begin_batch()
                 for number in numbers:
                     found = False
                     for i, emp in enumerate(self.data.employees):
@@ -5312,6 +5453,7 @@ class Bot:
                             break
                     if not found:
                         missing.append(str(number))
+                self.data.end_batch()
                 self.on_change()
                 lines = []
                 if done:
@@ -5378,6 +5520,7 @@ class Bot:
                 supervisor = self.settings.get("names", {}).get(
                     str(chat_id), "مشرف")
                 day = self._today().day
+                self.data.begin_batch()
                 for number in numbers:
                     found = False
                     for i, emp in enumerate(self.data.employees):
@@ -5414,6 +5557,7 @@ class Bot:
                             break
                     if not found:
                         skipped.append("%d (لا يوجد عامل)" % number)
+                self.data.end_batch()
                 self.on_change()
                 lines = []
                 if done:
@@ -8586,6 +8730,8 @@ class App(tk.Tk):
                             chat_id, text, name,
                             time_text=item[3] if len(item) > 3 else "")
                 except Exception:
+                    # خطأ رسالة لا يصمت البوت أبداً: يُحفظ ما تم،
+                    # ويُرد على المشرف، وتستمر الرسائل التالية
                     try:
                         import traceback
                         with open(os.path.join(
@@ -8594,6 +8740,22 @@ class App(tk.Tk):
                             f.write("\n--- %s ---\n"
                                     % datetime.datetime.now().isoformat())
                             traceback.print_exc(file=f)
+                    except Exception:
+                        pass
+                    try:
+                        if self.data._batch_depth:
+                            self.data._batch_depth = 1
+                            self.data.end_batch()
+                    except Exception:
+                        self.data._batch_depth = 0
+                    try:
+                        chat_id = (item[1] if item and item[0] in
+                                   ("photo", "cb") else item[0])
+                        self.bot.send(
+                            chat_id,
+                            "⚠️ حدث خطأ أثناء تنفيذ طلبك ولم يكتمل. "
+                            "أعد إرساله، وإن تكرر أخبر المدير.",
+                            buttons=self.bot.main_buttons(chat_id))
                     except Exception:
                         pass
         except Exception:
