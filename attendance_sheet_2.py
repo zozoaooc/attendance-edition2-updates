@@ -47,7 +47,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "سكليف": "سكليف", "إجازة": "إجازة",
           "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.90"
+EDITION2_VERSION = "2.91"
 # ألوان مميزة لا تتكرر داخل القائمة، ولا تشبه أصفر نصف الدوام
 # ولا برتقالي التأخير حتى لا يلتبس لون المشرف بحالة العامل.
 SUPERVISOR_COLORS = ["#86EFAC", "#93C5FD", "#F9A8D4", "#C4B5FD",
@@ -943,6 +943,10 @@ class Data:
         self._baseline_key = None
         self._log_baseline = None
         self._shifts_baseline = None
+        # آخر نسخة سليمة من قسم الأجانب في الذاكرة: حارس ضد كتابة
+        # خارجية ممسوحة (إصدار أول بذاكرة قديمة حفظ فأسقط أوقاتنا)
+        self._good_sheet2 = None
+        self._good_extra_count = 0
         self._period_ctx = []
         self.load()
 
@@ -971,6 +975,67 @@ class Data:
         return json.loads(raw.decode("utf-8")), \
             hashlib.sha256(raw).hexdigest()
 
+    _EXTRA_KEYS = ("times", "punches", "marked_by", "night_exceptions",
+                   "day_schedules", "corrections", "exit_reasons",
+                   "leaves", "leave_days")
+
+    @classmethod
+    def _extra_count(cls, sheet2):
+        total = 0
+        for period in (sheet2 or {}).get("periods", {}).values():
+            for emp in period.get("employees", []):
+                for key in cls._EXTRA_KEYS:
+                    value = emp.get(key)
+                    if isinstance(value, dict):
+                        total += sum(1 for v in value.values() if v)
+                    elif value:
+                        total += 1
+        return total
+
+    def _remember_good(self, data):
+        try:
+            sheet2 = self._sheet2(data)
+            self._good_sheet2 = copy.deepcopy(sheet2)
+            self._good_extra_count = self._extra_count(sheet2)
+        except Exception:
+            pass
+
+    def _guard_wipe(self, fresh):
+        """كتابة خارجية أسقطت مفاتيح الإصدار الثاني جماعياً؟
+        يرجع (البيانات، هل استُعيدت). الاستعادة: قسم الأجانب من
+        آخر نسخة سليمة في الذاكرة، وبقية الملف كما كتبه الخارجي
+        (تعديلات الكشف الأول لا تضيع)."""
+        if not self._good_sheet2 or self._good_extra_count < 10:
+            return fresh, False
+        try:
+            fresh_count = self._extra_count(self._sheet2(fresh))
+        except Exception:
+            return fresh, False
+        loss = self._good_extra_count - fresh_count
+        if loss < 10 or fresh_count >= self._good_extra_count * 0.85:
+            return fresh, False
+        restored = copy.deepcopy(fresh)
+        restored.setdefault("sheets", {})["sheet2"] = \
+            copy.deepcopy(self._good_sheet2)
+        return restored, True
+
+    def _restore_wiped(self, fresh):
+        """استعادة ملف ممسوح على القرص وتسجيلها. يرجع البيانات."""
+        restored, wiped = self._guard_wipe(fresh)
+        if not wiped:
+            return fresh, False
+        _atomic_write_json(DATA_FILE, restored)
+        self._file_cache = restored
+        self._file_stamp = self._stamp(DATA_FILE)
+        self._loaded_fingerprint = self._fingerprint(DATA_FILE)
+        try:
+            self.log("رُفضت كتابة خارجية ممسوحة أسقطت أوقات "
+                     "الإصدار الثاني، واستُعيدت بيانات الأجانب "
+                     "من آخر نسخة سليمة في الذاكرة")
+        except Exception:
+            pass
+        return restored, True
+
     def _read_file(self):
         stamp = self._stamp(DATA_FILE)
         if stamp is None:
@@ -978,6 +1043,10 @@ class Data:
         if self._file_cache is not None and stamp == self._file_stamp:
             return self._file_cache
         data, fp = self._read_fresh()
+        if self._file_cache is not None and self._good_sheet2:
+            data, wiped = self._restore_wiped(data)
+            if wiped:
+                return data
         self._file_cache, self._file_stamp = data, stamp
         if self._loaded_fingerprint is None:
             self._loaded_fingerprint = fp
@@ -999,8 +1068,11 @@ class Data:
                 self.employees != self._baseline_employees:
             return False  # عندنا غير محفوظ: الدمج عند الحفظ يحسم
         data, fp = self._read_fresh()
-        self._file_cache, self._file_stamp = data, stamp
-        self._loaded_fingerprint = fp
+        data, wiped = self._restore_wiped(data)
+        if not wiped:
+            self._file_cache, self._file_stamp = data, stamp
+            self._loaded_fingerprint = fp
+            self._remember_good(data)
         sheet2 = self._sheet2(data)
         self._ensure_period(sheet2)
         self.employees = sheet2["periods"][
@@ -1275,6 +1347,7 @@ class Data:
         self.reset_shifts_once()
         self.apply_shifts()
         self._set_baseline()
+        self._remember_good(self._read_file())
 
     def _cleanup_bogus_periods(self, sheet2):
         """تنظيف مرة واحدة: فترات وهمية قبل 2026-09 أنشأها
@@ -1421,6 +1494,13 @@ class Data:
         على نسخته الطازجة بدل دهس فترة كاملة. الكتابة ذرية
         بملف مؤقت فريد وfsync، وبعدها قراءة تحقق من القرص."""
         fresh, fp = self._read_fresh()
+        fresh, _wiped = self._guard_wipe(fresh)
+        if _wiped:
+            try:
+                self.log("رُفضت كتابة خارجية ممسوحة عند الحفظ، "
+                         "واستُعيدت بيانات الأجانب من الذاكرة")
+            except Exception:
+                pass
         sheet2 = self._sheet2(fresh)
         key = period_key(self.year, self.month)
         periods = sheet2.setdefault("periods", {})
@@ -1449,6 +1529,7 @@ class Data:
         self._file_stamp = self._stamp(DATA_FILE)
         self._loaded_fingerprint = self._fingerprint(DATA_FILE)
         self._set_baseline()
+        self._remember_good(fresh)
         now = time.time()
         if now - self._last_backup >= 60:
             self._last_backup = now
@@ -1566,6 +1647,7 @@ class Data:
             added += 1
         if added:
             _atomic_write_json(DATA_FILE, data)
+            self._remember_good(data)
             self._file_cache = data
             self._file_stamp = self._stamp(DATA_FILE)
             self._loaded_fingerprint = self._fingerprint(DATA_FILE)
@@ -1594,6 +1676,7 @@ class Data:
                     cleared += 1
         if cleared:
             _atomic_write_json(DATA_FILE, data)
+            self._remember_good(data)
             self._file_cache = data
             self._file_stamp = self._stamp(DATA_FILE)
             self._loaded_fingerprint = self._fingerprint(DATA_FILE)
@@ -1932,6 +2015,7 @@ class Data:
                     changed += 1
             if changed:
                 _atomic_write_json(DATA_FILE, data)
+                self._remember_good(data)
                 self._file_cache = data
                 self._file_stamp = self._stamp(DATA_FILE)
                 self._loaded_fingerprint = self._fingerprint(DATA_FILE)
@@ -2054,6 +2138,7 @@ class Data:
 
     def _write_data_file_locked(self, data):
         _atomic_write_json(DATA_FILE, data)
+        self._remember_good(data)
         self._file_cache = data
         self._file_stamp = self._stamp(DATA_FILE)
         self._loaded_fingerprint = self._fingerprint(DATA_FILE)
@@ -7671,6 +7756,10 @@ class App(tk.Tk):
                     ("info", "السحابة فارغة بعد: ادفع أولاً من هذا الجهاز."))
                 return
             backup = cloud_apply(remote["data"])
+            # سحب صريح بأمر المستخدم: لا يعارضه حارس المسح
+            self.data._good_sheet2 = None
+            self.data._good_extra_count = 0
+            self.data._file_stamp = None
             settings = self._cloud_settings()
             settings["version"] = int(remote["version"])
             settings["last_sync"] = datetime.datetime.now(
