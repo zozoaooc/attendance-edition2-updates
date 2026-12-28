@@ -47,7 +47,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "سكليف": "سكليف", "إجازة": "إجازة",
           "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.89"
+EDITION2_VERSION = "2.90"
 # ألوان مميزة لا تتكرر داخل القائمة، ولا تشبه أصفر نصف الدوام
 # ولا برتقالي التأخير حتى لا يلتبس لون المشرف بحالة العامل.
 SUPERVISOR_COLORS = ["#86EFAC", "#93C5FD", "#F9A8D4", "#C4B5FD",
@@ -3234,6 +3234,18 @@ class Bot:
         # لا تخنق المعالج ولا تحبس رسائل مشرف آخر
         self._photo_sem = threading.BoundedSemaphore(3)
         self._local = threading.local()  # تاريخ الرسالة الجارية
+        # منع التكرار جذرياً: نفس update_id لا يُعالج مرتين أبداً،
+        # وخيط استطلاع واحد فقط، ونسخة بوت واحدة على الجهاز
+        self._start_lock = threading.Lock()
+        self._seen_lock = threading.Lock()
+        self._seen_updates = set()
+        self._seen_order = []
+        self._processed_updates = set()
+        self._generation = 0
+        self._poll_thread = None
+        self._instance_lock_fh = None
+        self._lock_retry_thread = None
+        self.bot_blocked = False
 
     def _now(self):
         return (self._now_override
@@ -3256,6 +3268,83 @@ class Bot:
                 self.save_settings()
             except Exception:
                 pass
+
+    def claim_update(self, update_id):
+        """True لأول مرة فقط: نفس update_id من أي مصدر (إعادة
+        جلب قبل التأكيد، خيط قديم، نسخة ثانية) يُرفض بعدها."""
+        if not update_id:
+            return True
+        uid = int(update_id)
+        with self._seen_lock:
+            if uid < int(self.settings.get("offset", 0) or 0):
+                return False
+            if uid in self._seen_updates:
+                return False
+            self._seen_updates.add(uid)
+            self._seen_order.append(uid)
+            while len(self._seen_order) > 4000:
+                self._seen_updates.discard(self._seen_order.pop(0))
+            return True
+
+    def claim_processing(self, update_id):
+        """حارس ثانٍ عند المعالجة نفسها: ما عولج لا يُعالج ثانية
+        ولو وصل الطابور من طريقين."""
+        if not update_id:
+            return True
+        uid = int(update_id)
+        with self._seen_lock:
+            if uid in self._processed_updates:
+                return False
+            self._processed_updates.add(uid)
+            if len(self._processed_updates) > 4000:
+                self._processed_updates = {
+                    x for x in self._processed_updates
+                    if x >= uid - 2000}
+            return True
+
+    def _acquire_instance_lock(self):
+        """قفل ملف حصري: نسخة بوت واحدة تستطلع على هذا الجهاز.
+        True إن أخذناه أو كان معنا أصلاً."""
+        if self._instance_lock_fh is not None:
+            return True
+        path = os.path.join(script_dir(), "kashf2_bot.lock")
+        try:
+            fh = open(path, "a+b")
+            fh.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(),
+                            fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except Exception:
+            try:
+                fh.close()
+            except Exception:
+                pass
+            return False
+        self._instance_lock_fh = fh
+        return True
+
+    def _release_instance_lock(self):
+        fh, self._instance_lock_fh = self._instance_lock_fh, None
+        if fh is None:
+            return
+        try:
+            fh.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+        try:
+            fh.close()
+        except Exception:
+            pass
 
     def save_settings(self):
         with _FILE_LOCK:
@@ -3845,8 +3934,9 @@ class Bot:
                 self.refresh_absent_alert(key, date)
         return sent
 
-    def _absent_alert_loop(self):
-        while self.running:
+    def _absent_alert_loop(self, generation=None):
+        while self.running and (generation is None
+                                or generation == self._generation):
             try:
                 self.check_absent_alerts()
             except Exception:
@@ -5116,36 +5206,78 @@ class Bot:
         return rows
 
     def start(self):
-        if self.running:
-            return
-        self.running = True
-        if self.settings.get("buttons_version") != EDITION2_VERSION:
-            self.settings["buttons_version"] = EDITION2_VERSION
-            self.save_settings()
-            threading.Thread(target=self.push_buttons_silent,
+        """بدء واحد فقط: خيط استطلاع واحد ونسخة بوت واحدة.
+        إن كانت نسخة أخرى تعمل (تداخل إعادة تشغيل التحديث)
+        ننتظر ونعيد المحاولة حتى تخرج، فلا بوتان ولا بوت ميت."""
+        with self._start_lock:
+            if self.running and self._poll_thread is not None \
+                    and self._poll_thread.is_alive():
+                return True
+            if not self._acquire_instance_lock():
+                self.bot_blocked = True
+                if self._lock_retry_thread is None or \
+                        not self._lock_retry_thread.is_alive():
+                    self._lock_retry_thread = threading.Thread(
+                        target=self._lock_retry, daemon=True)
+                    self._lock_retry_thread.start()
+                return False
+            self.bot_blocked = False
+            self._generation += 1
+            generation = self._generation
+            self.running = True
+            if self.settings.get("buttons_version") != EDITION2_VERSION:
+                self.settings["buttons_version"] = EDITION2_VERSION
+                self.save_settings()
+                threading.Thread(target=self.push_buttons_silent,
+                                 daemon=True).start()
+            threading.Thread(target=self.notify_existing_no_shift,
                              daemon=True).start()
-        threading.Thread(target=self.notify_existing_no_shift,
-                         daemon=True).start()
-        # إشعار لم يحضر: فحص فوري عند التشغيل ثم كل 30 ثانية،
-        # فيظهر الآن لمن فات وقته والشفت لم ينتهِ
-        threading.Thread(target=self._absent_alert_loop,
-                         daemon=True).start()
-        threading.Thread(target=self._poll, daemon=True).start()
+            threading.Thread(target=self._absent_alert_loop,
+                             args=(generation,), daemon=True).start()
+            self._poll_thread = threading.Thread(
+                target=self._poll, args=(generation,), daemon=True)
+            self._poll_thread.start()
+            return True
+
+    def _lock_retry(self):
+        while self.bot_blocked:
+            threading.Event().wait(3)
+            if self.start():
+                return
 
     def stop(self):
-        self.running = False
+        with self._start_lock:
+            self.running = False
+            self.bot_blocked = False
+            self._generation += 1  # الخيوط القديمة تبطل فوراً
+            self._release_instance_lock()
 
-    def _poll(self):
-        while self.running:
+    def _poll(self, generation=None):
+        # offset محلي يتقدم فور وضع الرسالة في الطابور، فلا يعيد
+        # الاستطلاع جلبها قبل تأكيد معالجتها (سبب «كل شي دبل»
+        # في 2.89). offset المحفوظ لا يتقدم إلا بعد المعالجة،
+        # فإعادة التشغيل بين الجلب والمعالجة تعيدها ولا تضيع.
+        local_offset = int(self.settings.get("offset", 0) or 0)
+        while self.running and (generation is None
+                                or generation == self._generation):
             try:
+                fetch_offset = max(
+                    local_offset,
+                    int(self.settings.get("offset", 0) or 0))
                 result = self.api("getUpdates", {
-                    "offset": self.settings.get("offset", 0),
+                    "offset": fetch_offset,
                     "timeout": 25}, timeout=35)
                 for update in result.get("result", []):
-                    # offset لا يتقدم هنا: يتقدم بعد معالجة الرسالة
-                    # في الخيط الرئيسي (ack_offset)، فإعادة تشغيل
-                    # بين الاستطلاع والمعالجة تعيد الرسالة ولا تضيع
+                    if not self.running or (generation is not None
+                                            and generation
+                                            != self._generation):
+                        return  # خيط قديم: لا يضع شيئاً في الطابور
                     update_id = update.get("update_id")
+                    if update_id:
+                        local_offset = max(local_offset,
+                                           int(update_id) + 1)
+                    if not self.claim_update(update_id):
+                        continue  # مكرر: عولج أو في الطابور أصلاً
                     callback = update.get("callback_query") or {}
                     if callback:
                         chat = ((callback.get("message") or {})
@@ -5222,6 +5354,11 @@ class Bot:
             with self.data.period_context(date):
                 return self._handle_inner(chat_id, text, sender_name,
                                           time_text)
+        except Exception:
+            # خطأ/فشل حفظ: الحالة تُصفّى فلا تعلق الخطوة القديمة
+            # وتخطف ضغطة القائمة الرئيسية التالية
+            self.states.pop(chat_id, None)
+            raise
         finally:
             self._local.date = prev_date
             self._local.now = prev_now
@@ -6907,9 +7044,13 @@ class Bot:
 
     def handle_callback(self, chat_id, data, callback_id="",
                         message_id=None, time_text=""):
-        with self.data.period_context(self._today()):
-            return self._handle_callback_inner(
-                chat_id, data, callback_id, message_id, time_text)
+        try:
+            with self.data.period_context(self._today()):
+                return self._handle_callback_inner(
+                    chat_id, data, callback_id, message_id, time_text)
+        except Exception:
+            self.states.pop(chat_id, None)
+            raise
 
     def _handle_callback_inner(self, chat_id, data, callback_id="",
                                message_id=None, time_text=""):
@@ -7280,8 +7421,11 @@ class App(tk.Tk):
         self.after(50 if not self.bot.queue.empty() else 300,
                    self._drain_bot_queue)
         if self.bot.settings.get("token"):
-            self.bot.start()
-            self.bot_status.set("البوت يعمل")
+            if self.bot.start():
+                self.bot_status.set("البوت يعمل")
+            else:
+                self.bot_status.set(
+                    "نسخة بوت أخرى تعمل، سيبدأ هذا وحده عند خروجها")
         self.protocol("WM_DELETE_WINDOW", self.destroy)
         self._cloud_queue = queue.Queue()
         self._cloud_sync = None
@@ -9782,6 +9926,15 @@ class App(tk.Tk):
                     break
                 update_id = None
                 try:
+                    _uid = None
+                    if item and item[0] in ("photo",):
+                        _uid = item[5] if len(item) > 5 else None
+                    elif item and item[0] == "cb":
+                        _uid = item[6] if len(item) > 6 else None
+                    elif item and item[0] not in ("ack", "photo_done"):
+                        _uid = item[5] if len(item) > 5 else None
+                    if _uid and not self.bot.claim_processing(_uid):
+                        continue  # مكرر وصل الطابور مرتين: يُهمل
                     if item and item[0] == "ack":
                         self.bot.ack_offset(item[1])
                     elif item and item[0] == "photo":
@@ -9832,6 +9985,9 @@ class App(tk.Tk):
                         chat_id = (item[1] if item and item[0] in
                                    ("photo", "photo_done", "cb")
                                    else item[0])
+                        # حالة المحادثة تُصفّى مع رد الخطأ، فلا تعلق
+                        # الخطوة القديمة وتخطف ضغطة القائمة التالية
+                        self.bot.states.pop(chat_id, None)
                         if isinstance(exc, SaveError):
                             text = ("⚠️ لم يُحفظ طلبك، أعد الإرسال. "
                                     "لم يُسجل شيء.")
