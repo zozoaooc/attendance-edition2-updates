@@ -47,7 +47,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "سكليف": "سكليف", "إجازة": "إجازة",
           "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.93"
+EDITION2_VERSION = "2.94"
 # ألوان مميزة لا تتكرر داخل القائمة، ولا تشبه أصفر نصف الدوام
 # ولا برتقالي التأخير حتى لا يلتبس لون المشرف بحالة العامل.
 SUPERVISOR_COLORS = ["#86EFAC", "#93C5FD", "#F9A8D4", "#C4B5FD",
@@ -1316,6 +1316,18 @@ class Data:
         mapping["_absent_alerts"] = alerts
         self._save_shifts_map(mapping)
 
+    def noexit_alerts(self):
+        alerts = self.shifts_map().get("_noexit_alerts")
+        return alerts if isinstance(alerts, dict) else {}
+
+    def save_noexit_alerts(self, alerts):
+        mapping = self.shifts_map()
+        keys = sorted(alerts)
+        for key in keys[:-12]:
+            alerts.pop(key, None)
+        mapping["_noexit_alerts"] = alerts
+        self._save_shifts_map(mapping)
+
     def shift_label(self, idx):
         value = self.shift_of(idx)
         return ("شفتان" if value == 2 else "شفت واحد" if value == 1
@@ -2397,7 +2409,14 @@ class Data:
                      _time_min(sched["end"]))]
         if self._is_friday(day):
             return [(14 * 60, 24 * 60)]
-        shifts = int(emp.get("shifts", 1) or 1)
+        shifts = emp.get("shifts")
+        if shifts not in (1, 2):
+            # الحفظ يزيل مفتاح shifts من نسخة القرص، فالشفت
+            # الحقيقي في ملف الشفتات برقم العامل
+            idx = next((i for i, e in enumerate(self.employees)
+                        if e is emp), None)
+            shifts = self.shift_of(idx) if idx is not None else 1
+        shifts = int(shifts or 1)
         if shifts == 2:
             return [(9 * 60, 12 * 60), (16 * 60, 24 * 60)]
         return [(12 * 60, 24 * 60)]
@@ -3047,6 +3066,8 @@ class Data:
                 "days", {}).get(str(day)) == "حاضر" and emp.get(
                 "times", {}).get(str(day)):
             punches["in1"] = emp["times"][str(day)]
+        ins_before = {k: punches.get(k) for k in ("in1", "in2")
+                      if punches.get(k)}
         if not self._punch_available(emp, day, kind):
             # خروج بعد منتصف الليل: دوامه انتهى 12 ودخل اليوم
             # الجديد، فيُسجل خروجه على يوم دخوله أمس
@@ -3123,6 +3144,14 @@ class Data:
                     emp.pop("shift_absences", None)
                 cancelled_absence = which
         self._recalc_day(idx, day, source=source)
+        if kind == "out":
+            # الخروج خروج فقط بوقته الفعلي: لا خانة دخول جديدة
+            # ولا دخول ثانٍ يُنشأ من عنده في أي مسار خروج
+            now_p = emp.get("punches", {}).get(str(day), {})
+            ins_after = {k: now_p.get(k) for k in ("in1", "in2")
+                         if now_p.get(k)}
+            if ins_after != ins_before:
+                raise SaveError("الخروج أنشأ دخولاً، رُفض الحفظ")
         emp.setdefault("marked_by", {})[str(day)] = source
         if kind == "in":
             self._cancel_leave_day(idx, day, source=source)
@@ -3254,6 +3283,214 @@ class Data:
             return False
         return which in shift_absences_of(emps[idx], int(day))
 
+
+    def absent_options(self, idx, day):
+        """خيارا غياب الشفتين مع الوقت: الموجود من دخول/خروج،
+        وإلا وقت الشفت نفسه."""
+        emp = self.employees[idx]
+        day = int(day)
+        punches = emp.get("punches", {}).get(str(day), {})
+        options = []
+        for which, label, slots, span in (
+                ("morning", "الصباحي", ("in1", "out1"),
+                 "9:00 صباحاً–12:00 ظهراً"),
+                ("evening", "المسائي", ("in2", "out2"),
+                 "4:00 عصراً–12:00 ليلاً")):
+            parts = []
+            if punches.get(slots[0]):
+                parts.append("دخول " + arabic_clock(punches[slots[0]]))
+            if punches.get(slots[1]):
+                parts.append("خروج " + arabic_clock(punches[slots[1]]))
+            text = "%s: %s" % (label, " — ".join(parts) or span)
+            options.append({"which": which, "label": label,
+                            "slots": slots, "text": text})
+        return options
+
+    def edit_shift_absence(self, idx, day, which, source="البوت",
+                           time_text="", date=None):
+        """تغييب شفت واحد من التعديل: دخول/خروج ذلك الشفت
+        الخاطئ يُزال، وغيابه يُسجل وحده لا اليوم كاملاً،
+        والشفت الآخر باقٍ كما هو، مع الوقت في السجل وحفظ
+        متحقق بقراءة القرص."""
+        day = int(day)
+        emp = self.employees[idx]
+        option = next(o for o in self.absent_options(idx, day)
+                      if o["which"] == which)
+        snapshot = copy.deepcopy(emp)
+        log_before = copy.deepcopy(self._log_cache)
+        log_baseline_before = copy.deepcopy(self._log_baseline)
+        try:
+            punches = emp.setdefault("punches", {}).setdefault(
+                str(day), {})
+            for slot in option["slots"]:
+                punches.pop(slot, None)
+            store = emp.setdefault("shift_absences", {})
+            if not isinstance(store, dict):
+                store = emp["shift_absences"] = {}
+            entry = dict(shift_absences_of(emp, day))
+            entry[which] = {
+                "by": source.replace("البوت — ", "").strip(),
+                "time": time_text or ""}
+            store[str(day)] = entry
+            remaining = emp.get("punches", {}).get(str(day), {})
+            if len(entry) == 2:
+                status = "غائب"
+            elif remaining.get("in1") or remaining.get("in2"):
+                status = "نصف دوام"
+            else:
+                status = "غائب"
+            emp.setdefault("days", {})[str(day)] = status
+            emp.setdefault("marked_by", {})[str(day)] = source
+            if not (remaining.get("in1") or remaining.get("in2")):
+                emp.setdefault("times", {}).pop(str(day), None)
+                if time_text:
+                    emp["times"][str(day)] = time_text
+            self.save()
+            if not self.verify_shift_absence_on_disk(
+                    idx, day, which, date=date):
+                raise SaveError("قراءة التحقق لا تجد غياب الشفت")
+            fresh, _fp = self._read_fresh()
+            year, month = (self._period_of_date(date)
+                           if date is not None
+                           else (self.year, self.month))
+            period = self._sheet2(fresh).get("periods", {}).get(
+                period_key(year, month)) or {}
+            emps = period.get("employees") or []
+            disk_p = (emps[idx].get("punches", {}).get(str(day), {})
+                      if 0 <= idx < len(emps) else {})
+            if any(disk_p.get(slot) for slot in option["slots"]):
+                raise SaveError("قراءة التحقق تجد دخول الشفت باقياً")
+        except SaveError:
+            self.employees[idx] = snapshot
+            self._log_cache = log_before
+            self._log_baseline = log_baseline_before
+            raise
+        label = "غياب الشفت " + option["label"]
+        text = ("%s رقم %d — %s — يوم %d (%d/%d): %s — حالته "
+                "الآن %s" % (label, emp_number(idx),
+                             emp.get("name", ""), day, self.month,
+                             self.year, option["text"], status))
+        self.log(text, source=source)
+        return {"ok": True, "text": text, "status": status,
+                "label": label}
+
+    def cancel_options(self, idx, day):
+        """خيارات إلغاء التحضير بالشفت مع الوقت، الموجود فقط:
+        الصباحي (دخول/خروج الشفت الأول)، العصرية (الثاني)،
+        والظهر لعامل الفترة الواحدة. كل خيار بنص وقته."""
+        emp = self.employees[idx]
+        day = int(day)
+        punches = emp.get("punches", {}).get(str(day), {})
+        periods = self.effective_periods(emp, day)
+        def text_of(slots):
+            parts = []
+            if punches.get(slots[0]):
+                parts.append("دخول " + arabic_clock(punches[slots[0]]))
+            if punches.get(slots[1]):
+                parts.append("خروج " + arabic_clock(punches[slots[1]]))
+            return " — ".join(parts)
+        options = []
+        if len(periods) == 2:
+            for which, label, slots in (
+                    ("morning", "الصباحي", ("in1", "out1")),
+                    ("evening", "العصرية", ("in2", "out2"))):
+                if punches.get(slots[0]) or punches.get(slots[1]):
+                    options.append({"which": which, "label": label,
+                                    "slots": slots,
+                                    "text": "%s: %s" % (label,
+                                                        text_of(slots))})
+        else:
+            label = "العصرية" if periods[0][0] >= 16 * 60 else "الظهر"
+            slots = ("in1", "out1")
+            if punches.get("in1") or punches.get("out1"):
+                options.append({"which": "noon", "label": label,
+                                "slots": slots,
+                                "text": "%s: %s" % (label,
+                                                    text_of(slots))})
+        return options
+
+    def cancel_attendance_verified(self, idx, day, which,
+                                   source="البرنامج", date=None):
+        """إلغاء تحضير شفت واحد (صباحي/ظهر/عصرية) أو اليوم
+        كاملاً، مع الوقت في السجل، وإعادة حساب النتيجة
+        والتأخير من الباقي، ولا تم إلا بعد حفظ متحقق بقراءة
+        القرص. يرجع dict ok/text/status أو ok=False/reason."""
+        day = int(day)
+        emp = self.employees[idx]
+        options = self.cancel_options(idx, day)
+        if which == "all":
+            if not options and not emp.get("days", {}).get(str(day)):
+                return {"ok": False,
+                        "reason": "لا تحضير مسجل لهذا اليوم أصلاً"}
+            label = "اليوم كاملاً"
+            detail = "، ".join(o["text"] for o in options) or \
+                emp.get("days", {}).get(str(day), "")
+            slots = ("in1", "out1", "in2", "out2")
+        else:
+            option = next((o for o in options
+                           if o["which"] == which), None)
+            if option is None:
+                return {"ok": False,
+                        "reason": "لا تحضير مسجل لهذا الشفت"}
+            label, detail, slots = (option["label"], option["text"],
+                                    option["slots"])
+        snapshot = copy.deepcopy(emp)
+        log_before = copy.deepcopy(self._log_cache)
+        log_baseline_before = copy.deepcopy(self._log_baseline)
+        try:
+            punches = emp.setdefault("punches", {}).setdefault(
+                str(day), {})
+            for slot in slots:
+                punches.pop(slot, None)
+            if which == "all":
+                emp.setdefault("days", {})[str(day)] = ""
+                emp.setdefault("times", {}).pop(str(day), None)
+                emp.setdefault("marked_by", {}).pop(str(day), None)
+                emp["punches"].pop(str(day), None)
+                if isinstance(emp.get("shift_absences"), dict):
+                    emp["shift_absences"].pop(str(day), None)
+                    if not emp["shift_absences"]:
+                        emp.pop("shift_absences", None)
+            else:
+                result = self._recalc_day(
+                    idx, day, source=source, clear_if_no_events=True)
+                remaining = emp.get("punches", {}).get(str(day), {})
+                if not (remaining.get("in1")
+                        or remaining.get("in2")):
+                    emp.setdefault("times", {}).pop(str(day), None)
+                if result["status"]:
+                    emp.setdefault("marked_by", {})[str(day)] = source
+            self.save()
+            # قراءة تحقق: الخانات الملغاة غائبة على القرص فعلاً
+            fresh, _fp = self._read_fresh()
+            if date is not None:
+                year, month = self._period_of_date(date)
+            else:
+                year, month = self.year, self.month
+            period = self._sheet2(fresh).get("periods", {}).get(
+                period_key(year, month)) or {}
+            emps = period.get("employees") or []
+            disk = emps[idx] if 0 <= idx < len(emps) else {}
+            disk_p = disk.get("punches", {}).get(str(day), {})
+            if any(disk_p.get(slot) for slot in slots):
+                raise SaveError("قراءة التحقق تجد الملغي باقياً")
+            if which == "all" and disk.get("days", {}).get(
+                    str(day)):
+                raise SaveError("قراءة التحقق تجد اليوم باقياً")
+        except SaveError:
+            self.employees[idx] = snapshot
+            self._log_cache = log_before
+            self._log_baseline = log_baseline_before
+            raise
+        status = emp.get("days", {}).get(str(day), "")
+        text = ("أُلغي تحضير %s رقم %d — %s — يوم %d (%d/%d): %s"
+                " — حالته الآن %s"
+                % (label, emp_number(idx), emp.get("name", ""), day,
+                   self.month, self.year, detail,
+                   status or "فارغة"))
+        self.log(text, source=source)
+        return {"ok": True, "text": text, "status": status,
+                "label": label, "detail": detail}
 
     def set_status(self, emp, day, status, source="البرنامج", number="",
                    time_text=""):
@@ -4174,6 +4411,319 @@ class Bot:
         self.refresh_absent_alert(key, date)
         return len(fresh)
 
+    # ---- إشعار «لم يخرج» بعد وقت الخروج بـ10 دقائق ----
+    def noexit_candidates(self, work_date, now):
+        """[(slot, idx, number, name, entry, due_end)] من دخل
+        ولم يخرج بعد نهاية فترته بـ10 دقائق."""
+        out = []
+        day = work_date.day
+        for idx, emp in enumerate(
+                self.data.employees_for_date(work_date)):
+            name = emp.get("name", "").strip()
+            if not name:
+                continue
+            punches = emp.get("punches", {}).get(str(day), {})
+            periods = self.data.effective_periods(emp, day)
+            for pi, (start, end) in enumerate(periods):
+                in_slot = "in1" if pi == 0 else "in2"
+                out_slot = "out1" if pi == 0 else "out2"
+                if not punches.get(in_slot) or punches.get(out_slot):
+                    continue
+                if pi == 0 and punches.get("in2"):
+                    continue  # عاد للعصرية: لم يعد داخلاً صباحاً
+                due = (datetime.datetime.combine(work_date,
+                       datetime.time()) +
+                       datetime.timedelta(minutes=end + 10))
+                if now < due:
+                    continue
+                if end == 720 and len(periods) == 2:
+                    slot, cap = "noon", due.replace(
+                        hour=23, minute=59)
+                elif end == 1440:
+                    slot = "night"
+                    cap = due + datetime.timedelta(hours=6)
+                else:
+                    slot = "exc%d" % end
+                    cap = due + datetime.timedelta(hours=6)
+                if now > cap:
+                    continue
+                out.append((slot, idx, emp_number(idx), name,
+                            punches[in_slot], end))
+        return out
+
+    def _noexit_local(self):
+        store = self.settings.get("noexit_alert_messages")
+        if not isinstance(store, dict):
+            store = {}
+            self.settings["noexit_alert_messages"] = store
+        return store
+
+    def _noexit_remaining(self, key, work_date, now):
+        alerts = self.data.noexit_alerts()
+        entry = alerts.get(key) or {}
+        slot = entry.get("slot", "")
+        workers = entry.get("workers") or {}
+        current = {number: (idx, name, entry_t, end)
+                   for s_, idx, number, name, entry_t, end
+                   in self.noexit_candidates(work_date, now)
+                   if s_ == slot}
+        remaining = []
+        for num_text, info in workers.items():
+            if not isinstance(info, dict) or info.get("handled_by"):
+                continue
+            number = int(num_text)
+            if number in current and \
+                    current[number][1] == info.get("name"):
+                remaining.append((current[number][0], number,
+                                  info.get("name", ""),
+                                  current[number][2],
+                                  current[number][3]))
+        remaining.sort(key=lambda c: c[1])
+        return remaining
+
+    def _noexit_view(self, key, work_date, now, page):
+        entry = self.data.noexit_alerts().get(key) or {}
+        slot = entry.get("slot", "")
+        label = ("خروج الظهر" if slot == "noon" else
+                 "خروج الليل" if slot == "night" else "خروج دوامه")
+        remaining = self._noexit_remaining(key, work_date, now)
+        pages = max(1, (len(remaining) + 7) // 8)
+        page = max(0, min(page, pages - 1))
+        stamp = work_date.strftime("%Y%m%d")
+        lines = ["⚠️ لم يخرجوا بعد — %s — يوم %d (%d)"
+                 % (label, work_date.day, len(remaining))]
+        for _i, number, name, entry_t, end in remaining:
+            due_text = ("12:00 ليلاً" if end == 1440 else
+                        arabic_clock("%02d:%02d" % (end // 60,
+                                                    end % 60)))
+            lines.append("%d — %s: دخل %s، وخروجه المستحق %s"
+                         % (number, name, arabic_clock(entry_t),
+                            due_text))
+        rows = [[("🔴 تسجيل خروج %d — %s" % (number, name[:28]),
+                  "noexit:%s:%s:exit:%d" % (slot, stamp, number))]
+                for _i, number, name, _e, _end
+                in remaining[page * 8:(page + 1) * 8]]
+        nav = []
+        if page > 0:
+            nav.append(("السابق", "noexit:%s:%s:page:%d"
+                        % (slot, stamp, page - 1)))
+        if page < pages - 1:
+            nav.append(("التالي", "noexit:%s:%s:page:%d"
+                        % (slot, stamp, page + 1)))
+        if nav:
+            rows.append(nav)
+        rows.append([("تركها", "noexit:%s:%s:leave" % (slot, stamp))])
+        return "\n".join(lines), rows, page
+
+    def refresh_noexit_alert(self, key, work_date, now=None):
+        now = now or self._now()
+        store = self._noexit_local()
+        local = store.get(key)
+        if not isinstance(local, dict):
+            return
+        messages = local.get("messages") or {}
+        views = local.setdefault("views", {})
+        remaining = self._noexit_remaining(key, work_date, now)
+        changed = False
+        for chat_text in list(messages):
+            message_id = messages[chat_text]
+            if not remaining:
+                self.delete_inline(
+                    chat_text, message_id,
+                    on_fail=lambda c=chat_text, m=message_id:
+                    self.edit_inline(
+                        c, m, "انتهى إشعار لم يخرجوا: خرج الجميع ✓",
+                        []))
+                messages.pop(chat_text, None)
+                views.pop(chat_text, None)
+                changed = True
+                continue
+            view = views.get(chat_text) or {"page": 0}
+            text, rows, page = self._noexit_view(
+                key, work_date, now, view.get("page", 0))
+            signature = text + "|" + str(rows)
+            if view.get("signature") == signature:
+                continue
+            views[chat_text] = {"page": page,
+                                "signature": signature}
+            self.edit_inline(chat_text, message_id, text, rows)
+            changed = True
+        if not messages:
+            store.pop(key, None)
+            changed = True
+        if changed:
+            try:
+                self.save_settings()
+            except Exception:
+                pass
+
+    def check_noexit_alerts(self, now=None):
+        now = now or self._now()
+        sent = 0
+        # يوم الدوام اليوم وأمس (خروج الليل 12:10 بعد منتصف
+        # الليل على يوم الدوام نفسه، وحد الشهر كذلك)
+        for work_date in (now.date(),
+                          now.date() - datetime.timedelta(days=1)):
+            with self.data.period_context(work_date):
+                groups = {}
+                for cand in self.noexit_candidates(work_date, now):
+                    groups.setdefault(cand[0], []).append(cand)
+                for slot, candidates in groups.items():
+                    key = "%s|%s" % (work_date.isoformat(), slot)
+                    alerts = self.data.noexit_alerts()
+                    entry = alerts.get(key)
+                    if not isinstance(entry, dict):
+                        entry = {"date": work_date.isoformat(),
+                                 "slot": slot, "workers": {}}
+                        alerts[key] = entry
+                    workers = entry.setdefault("workers", {})
+                    fresh = []
+                    for _s, idx, number, name, _e, _end in candidates:
+                        info = workers.get(str(number))
+                        if isinstance(info, dict) and \
+                                info.get("name") == name:
+                            continue
+                        workers[str(number)] = {"name": name}
+                        fresh.append(number)
+                    targets = self._absent_targets()
+                    if fresh and targets and self.settings.get(
+                            "token", "").strip():
+                        self.data.save_noexit_alerts(alerts)
+                        store = self._noexit_local()
+                        local = store.get(key)
+                        if not isinstance(local, dict):
+                            local = {"messages": {}, "views": {}}
+                            store[key] = local
+                        text, rows, page = self._noexit_view(
+                            key, work_date, now, 0)
+                        for chat_id in targets:
+                            if str(chat_id) in local["messages"]:
+                                continue
+                            def _sent(message_id, c=chat_id,
+                                      t=text, r=rows, pg=page,
+                                      loc=local):
+                                if message_id:
+                                    loc["messages"][str(c)] = \
+                                        message_id
+                                    loc["views"][str(c)] = {
+                                        "page": pg,
+                                        "signature": t + "|" + str(r)}
+                                    try:
+                                        self.save_settings()
+                                    except Exception:
+                                        pass
+                            self.send_inline(chat_id, text, rows,
+                                             on_sent=_sent)
+                            sent += 1
+                        try:
+                            self.save_settings()
+                        except Exception:
+                            pass
+                    self.refresh_noexit_alert(key, work_date, now)
+        return sent
+
+    def handle_noexit_callback(self, chat_id, data, callback_id,
+                               message_id, time_text):
+        parts = str(data).split(":")
+        supervisor_ok = (chat_id in self.settings.get(
+            "supervisors", []) or self.is_manager(chat_id))
+        alert = "" if supervisor_ok else "هذا بوت المشرفين فقط."
+        try:
+            _tag, slot, stamp, action = parts[:4]
+            work_date = datetime.datetime.strptime(
+                stamp, "%Y%m%d").date()
+            number = int(parts[4]) if len(parts) > 4 else 0
+        except Exception:
+            slot, work_date, action, number = "", None, "", 0
+            alert = alert or "انتهت هذه الرسالة."
+        key = ("%s|%s" % (work_date.isoformat(), slot)
+               if work_date else "")
+        info = {}
+        if work_date and number:
+            entry = self.data.noexit_alerts().get(key) or {}
+            info = (entry.get("workers") or {}).get(
+                str(number)) or {}
+            if not alert and info.get("handled_by"):
+                alert = ("عالج المشرف %s العامل %d — %s قبلك: %s، "
+                         "ولم يتغير شيء."
+                         % (info["handled_by"], number,
+                            info.get("name", ""),
+                            info.get("action", "معالجة")))
+        self.answer_callback(callback_id, alert)
+        if not supervisor_ok or not work_date or not slot:
+            return True
+        store = self._noexit_local()
+        local = store.get(key)
+        if not isinstance(local, dict):
+            local = {"messages": {}, "views": {}}
+            store[key] = local
+        if message_id:
+            local["messages"][str(chat_id)] = message_id
+        now = self._now()
+        if action == "leave":
+            self.delete_inline(
+                chat_id, message_id,
+                on_fail=lambda: self.edit_inline(
+                    chat_id, message_id,
+                    "أُغلق إشعار لم يخرجوا عندك.", []))
+            local["messages"].pop(str(chat_id), None)
+            local.get("views", {}).pop(str(chat_id), None)
+            if not local["messages"]:
+                store.pop(key, None)
+            self.save_settings()
+            return True
+        if action == "page":
+            text, rows, page = self._noexit_view(
+                key, work_date, now, number)
+            local.setdefault("views", {})[str(chat_id)] = {
+                "page": page, "signature": text + "|" + str(rows)}
+            self.save_settings()
+            self.edit_inline(chat_id, message_id, text, rows)
+            return True
+        if action != "exit" or info.get("handled_by"):
+            with self.data.period_context(work_date):
+                self.refresh_noexit_alert(key, work_date, now)
+            return True
+        idx = number - NUMBER_BASE
+        supervisor = self.sup_name(chat_id)
+        with self.data.period_context(work_date):
+            remaining = {n for _i, n, _nm, _e, _end in
+                         self._noexit_remaining(key, work_date, now)}
+            if number not in remaining:
+                self.refresh_noexit_alert(key, work_date, now)
+                return True
+            try:
+                result = self.data.punch_verified(
+                    idx, "out", work_date.day,
+                    now.strftime("%H:%M"),
+                    source="البوت — %s" % supervisor,
+                    date=work_date)
+            except SaveError:
+                self.edit_inline(
+                    chat_id, message_id,
+                    "⚠️ لم يُحفظ خروج %d، أعد المحاولة." % number,
+                    [])
+                return True
+            if not result.get("ok"):
+                self.edit_inline(
+                    chat_id, message_id,
+                    "لم يُسجل خروج %d: %s"
+                    % (number, result.get("reason", "")), [])
+                return True
+            alerts = self.data.noexit_alerts()
+            entry = alerts.get(key) or {}
+            workers = entry.setdefault("workers", {})
+            workers[str(number)] = {
+                "name": info.get("name", ""),
+                "handled_by": supervisor,
+                "action": "سجل خروجه %s" % arabic_clock(
+                    now.strftime("%H:%M"))}
+            alerts[key] = entry
+            self.data.save_noexit_alerts(alerts)
+            self.on_change()
+            self.refresh_noexit_alert(key, work_date, now)
+        return True
+
     def check_absent_alerts(self, now=None):
         now = now or self._now()
         with self.data.period_context(now.date()):
@@ -4215,6 +4765,11 @@ class Bot:
         for key in list(self._absent_local()):
             if key.startswith(date.isoformat() + "|"):
                 self.refresh_absent_alert(key, date)
+        # إشعار لم يخرج بعد وقت الخروج بـ10 دقائق
+        try:
+            sent += self.check_noexit_alerts(now)
+        except Exception:
+            pass
         return sent
 
     def _absent_alert_loop(self, generation=None):
@@ -4944,7 +5499,8 @@ class Bot:
               ("غياب الشفت المسائي", "bulkabs:evening:%d" % number)],
              [("✖ إلغاء", "bulkabs:cancel")]])
 
-    def _bulk_absent_choose(self, chat_id, state, which, time_text):
+    def _bulk_absent_choose(self, chat_id, state, which, time_text,
+                            confirmed=False):
         number = state["queue"][0]
         idx = number - NUMBER_BASE
         emp = self.data.employees[idx]
@@ -4954,7 +5510,27 @@ class Bot:
         source = "البوت — %s" % supervisor
         # وقت الاختيار هو وقت التسجيل إن تأخر المشرف في الرد
         record_time = time_text or state.get("time_text", "")
-        reason = self.data.shift_absence_reject(idx, day, which)
+        entry_slot = "in1" if which == "morning" else "in2"
+        entry_time = emp.get("punches", {}).get(
+            str(day), {}).get(entry_slot)
+        if entry_time and not confirmed:
+            # دخل في هذا الشفت: لا رفض، بل تأكيد صريح بوقته
+            label = "الصباحي" if which == "morning" else "المسائي"
+            self.states[chat_id] = state
+            self.send_inline(
+                chat_id,
+                "%d — %s: سُجل دخوله %s، هل لم يحضر فعلاً "
+                "ويُلغى دخوله ويُسجل غياباً %s؟"
+                % (number, emp["name"], arabic_clock(entry_time),
+                   "صباحياً" if which == "morning" else "مسائياً"),
+                [[("✔ نعم، لم يحضر: ألغِ دخوله وغيّبه %s" % label,
+                   "bulkabs:confirm:%s:%d" % (which, number))],
+                 [("لا، أبقِ دخوله كما هو",
+                   "bulkabs:skip:%d" % number)],
+                 [("✖ إلغاء", "bulkabs:cancel")]])
+            return
+        reason = ("" if confirmed else
+                  self.data.shift_absence_reject(idx, day, which))
         state["queue"].pop(0)
         if reason:
             state["skipped"].append(
@@ -4967,8 +5543,15 @@ class Bot:
             return
         snapshot = copy.deepcopy(self.data.employees)
         try:
-            label = self.data.mark_shift_absence(
-                idx, day, which, source=source, time_text=record_time)
+            if confirmed:
+                result = self.data.edit_shift_absence(
+                    idx, day, which, source=source,
+                    time_text=record_time, date=today)
+                label = result["label"] + " — " + result["status"]
+            else:
+                label = self.data.mark_shift_absence(
+                    idx, day, which, source=source,
+                    time_text=record_time)
         except SaveError:
             self.data.employees = snapshot
             self.data._set_baseline()
@@ -5407,6 +5990,26 @@ class Bot:
             self.admin_pending_detail(chat_id, target)
             return True
         return False
+
+    def _absent_pick_prompt(self, chat_id, state, idx, number, day):
+        emp = self.data.employees[idx]
+        options = self.data.absent_options(idx, day)
+        labels = {}
+        rows = []
+        for option in options:
+            label = "غياب " + option["text"]
+            labels[label] = option["which"]
+            rows.append([(label, "absent_shift")])
+        rows.append([("تراجع", "absent_back")])
+        self.states[chat_id] = dict(
+            state, step="absent_pick", idx=idx, number=number,
+            day=int(day), labels=labels, options=options)
+        self.send(chat_id,
+                  "غياب رقم %d — %s — يوم %d:\nغياب الشفت "
+                  "الصباحي أم المسائي؟ اختر الشفت بوقته، "
+                  "فيُسجل غياب ذلك الشفت وحده لا اليوم كاملاً:"
+                  % (number, emp["name"], int(day)),
+                  buttons=rows)
 
     def status_buttons(self, edit=False, emp=None, day=None):
         # «إجازة» من لوحة التحكم فقط بتاريخيها ونوعها، فلا زر لها
@@ -5948,6 +6551,14 @@ class Bot:
                           buttons=self.main_buttons(chat_id))
                 return
             # أي رسالة أخرى تلغي حالة الزر وتكمل طريقها الطبيعي
+            self.states.pop(chat_id, None)
+            state = None
+        if state and state.get("step") in (
+                "noon_return", "noon_exit_time") and text in (
+                "خروج جماعي", "خروج"):
+            # زر الخروج أثناء سؤال «خرج ظهراً وعاد» لا يُبتلع:
+            # يلغي السؤال ويكمل لمسار الخروج فيسجل خروجاً فقط
+            # بوقته الفعلي ولا دخولاً ثانياً من عنده (حالة 1004)
             self.states.pop(chat_id, None)
             state = None
         if state and state.get("step") in (
@@ -6770,6 +7381,114 @@ class Bot:
                       buttons=self.status_buttons(edit=True, emp=emp,
                                                   day=day))
             return
+        if state and state.get("step") == "absent_pick":
+            emp = self.data.employees[state["idx"]]
+            if text in ("تراجع", "الرئيسية"):
+                self.states.pop(chat_id, None)
+                self.send(chat_id,
+                          "تراجعت، لم يُغيَّب شيء. رقم %d — %s "
+                          "كما هو." % (state["number"], emp["name"]),
+                          buttons=self.main_buttons(chat_id))
+                return
+            which = state.get("labels", {}).get(text)
+            if which is None:
+                rows = [[("غياب " + o["text"], "absent_shift")]
+                        for o in state["options"]]
+                rows.append([("تراجع", "absent_back")])
+                self.send(chat_id,
+                          "اختر من الأزرار: غياب الشفت الصباحي "
+                          "أم المسائي، بوقته:", buttons=rows)
+                return
+            supervisor = self.sup_name(chat_id)
+            try:
+                result = self.data.edit_shift_absence(
+                    state["idx"], state["day"], which,
+                    source="البوت — %s" % supervisor,
+                    time_text=time_text, date=self._today())
+            except SaveError:
+                self.states.pop(chat_id, None)
+                self.send(chat_id,
+                          "⚠️ لم يُحفظ الغياب، أعد المحاولة. "
+                          "لم يُسجل شيء.",
+                          buttons=self.main_buttons(chat_id))
+                return
+            self.states.pop(chat_id, None)
+            self.on_change()
+            self.send(chat_id, result["text"] + " ✓",
+                      buttons=self.main_buttons(chat_id))
+            return
+        if state and state.get("step") in (
+                "cancel_pick", "cancel_confirm"):
+            emp, day = state["emp"], state["day"]
+            supervisor = self.settings.get("names", {}).get(
+                str(chat_id), "مشرف")
+            if text == "تراجع" or text == "الرئيسية":
+                self.states[chat_id] = dict(state, step="edit_status")
+                self.send(chat_id,
+                          "تراجعت، لم يُلغَ شيء. رقم %d — %s — "
+                          "يوم %d كما هو. اختر الحالة الصحيحة:"
+                          % (state["number"], emp["name"], day),
+                          buttons=self.status_buttons(
+                              edit=True, emp=emp, day=day))
+                return
+            if state["step"] == "cancel_pick" and \
+                    text == "إلغاء اليوم كاملاً":
+                detail = "، ".join(o["text"]
+                                    for o in state["options"])
+                self.states[chat_id] = dict(state,
+                                            step="cancel_confirm")
+                self.send(chat_id,
+                          "تأكيد أخير: إلغاء تحضير اليوم كاملاً "
+                          "لرقم %d — %s — يوم %d؟\n%s\n"
+                          "سيصير اليوم فارغاً كله."
+                          % (state["number"], emp["name"], day,
+                             detail),
+                          buttons=[[("✔ تأكيد إلغاء اليوم كاملاً",
+                                     "cancel_all_yes")],
+                                   [("تراجع", "cancel_back")]])
+                return
+            which = None
+            if state["step"] == "cancel_confirm" and \
+                    text == "✔ تأكيد إلغاء اليوم كاملاً":
+                which = "all"
+            elif state["step"] == "cancel_pick":
+                which = state.get("labels", {}).get(text)
+            if which is None:
+                rows = [[("إلغاء " + o["text"], "cancel_shift")]
+                        for o in state["options"]]
+                if state["step"] == "cancel_pick":
+                    rows.append([("إلغاء اليوم كاملاً",
+                                  "cancel_all")])
+                else:
+                    rows = [[("✔ تأكيد إلغاء اليوم كاملاً",
+                              "cancel_all_yes")]]
+                rows.append([("تراجع", "cancel_back")])
+                self.send(chat_id,
+                          "اختر من الأزرار: إلغاء تحضير الصباح "
+                          "أم الظهر أم العصرية، بوقته:",
+                          buttons=rows)
+                return
+            try:
+                result = self.data.cancel_attendance_verified(
+                    state["idx"], day, which,
+                    source="البوت — %s" % supervisor,
+                    date=self._today())
+            except SaveError:
+                self.states.pop(chat_id, None)
+                self.send(chat_id,
+                          "⚠️ لم يُحفظ الإلغاء، أعد المحاولة. "
+                          "لم يُلغَ شيء.",
+                          buttons=self.main_buttons(chat_id))
+                return
+            self.states.pop(chat_id, None)
+            if not result["ok"]:
+                self.send(chat_id, "⚠️ " + result["reason"] + ".",
+                          buttons=self.main_buttons(chat_id))
+                return
+            self.on_change()
+            self.send(chat_id, result["text"] + " ✓",
+                      buttons=self.main_buttons(chat_id))
+            return
         if state and state.get("step") == "edit_status":
             if text == "🕐 نسيت تحضيره":
                 self._start_forgot(chat_id, state["idx"],
@@ -6819,24 +7538,47 @@ class Bot:
                               buttons=self.main_buttons(chat_id))
                 return
             if text == "🗑 إلغاء التحضير":
+                # لا يلغي اليوم كاملاً فوراً: يسأل بالشفت مع الوقت
                 emp, day = state["emp"], state["day"]
-                supervisor = self.settings.get("names", {}).get(
-                    str(chat_id), "مشرف")
-                self.data.set_status(
-                    emp, day, "", source="البوت — %s" % supervisor,
-                    number=state["number"])
-                self.states.pop(chat_id, None)
-                self.on_change()
+                options = self.data.cancel_options(state["idx"], day)
+                if not options and not emp.get(
+                        "days", {}).get(str(day)):
+                    self.send(chat_id,
+                              "لا تحضير مسجل برقم %d — %s — يوم %d، "
+                              "فلا شيء يُلغى."
+                              % (state["number"], emp["name"], day),
+                              buttons=self.status_buttons(
+                                  edit=True, emp=emp, day=day))
+                    return
+                labels = {}
+                rows = []
+                for option in options:
+                    label = "إلغاء " + option["text"]
+                    labels[label] = option["which"]
+                    rows.append([(label, "cancel_shift")])
+                rows.append([("إلغاء اليوم كاملاً", "cancel_all")])
+                rows.append([("تراجع", "cancel_back")])
+                self.states[chat_id] = dict(
+                    state, step="cancel_pick", labels=labels,
+                    options=options)
                 self.send(chat_id,
-                          "أُلغي تحضير رقم %d — %s — يوم %d، وصارت "
-                          "خانته فارغة ✓"
+                          "إلغاء تحضير رقم %d — %s — يوم %d:\n"
+                          "إلغاء تحضير الصباح أم الظهر أم العصرية؟ "
+                          "اختر الشفت بوقته:"
                           % (state["number"], emp["name"], day),
-                          buttons=self.main_buttons(chat_id))
+                          buttons=rows)
                 return
             if text in STATUSES or (text.isdigit()
                                     and 1 <= int(text) <= len(STATUSES)):
                 status = (text if text in STATUSES
                           else STATUSES[int(text) - 1])
+                if status == "غائب" and len(
+                        self.data.effective_periods(
+                            state["emp"], state["day"])) == 2:
+                    self._absent_pick_prompt(
+                        chat_id, state, state["idx"],
+                        state["number"], state["day"])
+                    return
                 if status == "إجازة":
                     self.states.pop(chat_id, None)
                     self.send(chat_id,
@@ -7151,6 +7893,17 @@ class Bot:
                                    "(26 إلى 25).")
                 return
             emp, status = state["emp"], state["status"]
+            if status == "غائب":
+                idx = next((i for i, e in enumerate(
+                    self.data.employees) if e is emp), None)
+                if idx is None:
+                    idx = int(state.get("number") or 1001) - NUMBER_BASE
+                if len(self.data.effective_periods(emp, day)) == 2:
+                    self._absent_pick_prompt(
+                        chat_id, state, idx,
+                        int(state.get("number") or emp_number(idx)),
+                        day)
+                    return
             if status == "حاضر" and not self.has_bulk(chat_id):
                 self.states.pop(chat_id, None)
                 self.send(chat_id,
@@ -7663,8 +8416,25 @@ class Bot:
                     "انتهت هذه الرسالة، لم يُسجل شيء. افتح "
                     "«غياب جماعي» من جديد.", [])
                 return
+            parts = str(data).split(":")
+            confirmed = False
             try:
-                _tag, which, number_text = str(data).split(":")
+                if parts[1] == "confirm":
+                    _tag, _c, which, number_text = parts
+                    confirmed = True
+                elif parts[1] == "skip":
+                    number = int(parts[2])
+                    if number != state["queue"][0]:
+                        raise ValueError
+                    state["queue"].pop(0)
+                    emp = self.data.employees[number - NUMBER_BASE]
+                    state["skipped"].append(
+                        "%d %s (أبقى المشرف دخوله كما هو)"
+                        % (number, emp["name"]))
+                    self._bulk_absent_next(chat_id, state)
+                    return
+                else:
+                    _tag, which, number_text = parts
                 number = int(number_text)
             except Exception:
                 which, number = "", 0
@@ -7675,7 +8445,13 @@ class Bot:
                     "انتهت هذه الرسالة، لم يُسجل شيء. افتح "
                     "«غياب جماعي» من جديد.", [])
                 return
-            self._bulk_absent_choose(chat_id, state, which, time_text)
+            self._bulk_absent_choose(chat_id, state, which,
+                                     time_text,
+                                     confirmed=confirmed)
+            return
+        if str(data).startswith("noexit:"):
+            self.handle_noexit_callback(chat_id, data, callback_id,
+                                        message_id, time_text)
             return
         if str(data).startswith("absent:"):
             self.handle_absent_callback(chat_id, data, callback_id,
@@ -8878,7 +9654,7 @@ class App(tk.Tk):
                          command=lambda: self._today_dialog(idx, day))
         menu.add_separator()
         menu.add_command(label="🗑 إلغاء التحضير",
-                         command=lambda: self._set_cell(idx, day, ""))
+                         command=lambda: self._cancel_dialog(idx, day))
         menu.tk_popup(event.x_root, event.y_root)
 
     def _refresh_after_night(self, day):
@@ -9410,8 +10186,117 @@ class App(tk.Tk):
         messagebox.showwarning("شهر مقفل", "الكود غير صحيح.")
         return False
 
+    def _cancel_dialog(self, idx, day):
+        """إلغاء التحضير بالشفت مع الوقت لا اليوم كاملاً فوراً:
+        الصباحي/الظهر/العصرية الموجود فقط، واليوم كاملاً خيار
+        صريح أخير بتأكيد ثانٍ يسمي العامل واليوم."""
+        if self._period_locked() and not self._unlock_period():
+            return
+        emp = self.data.employees[idx]
+        options = self.data.cancel_options(idx, day)
+        if not options and not emp.get("days", {}).get(str(day)):
+            messagebox.showinfo(
+                "إلغاء التحضير",
+                "لا تحضير مسجل برقم %d — %s — يوم %d، فلا شيء يُلغى."
+                % (emp_number(idx), emp["name"], day))
+            return
+        win = tk.Toplevel(self)
+        win.title("إلغاء التحضير")
+        win.geometry("470x340")
+        win.transient(self)
+        tk.Label(win, text="إلغاء تحضير رقم %d — %s — يوم %d\n"
+                 "إلغاء تحضير الصباح أم الظهر أم العصرية؟ اختر الشفت بوقته:"
+                 % (emp_number(idx), emp["name"], day),
+                 font=("Segoe UI", 12, "bold"), wraplength=430,
+                 justify="right").pack(pady=(16, 10))
+        def apply(which):
+            if which == "all":
+                detail = "، ".join(o["text"] for o in options)
+                if not messagebox.askyesno(
+                        "تأكيد أخير",
+                        "إلغاء تحضير اليوم كاملاً لرقم %d — %s — "
+                        "يوم %d؟\n%s\nسيصير اليوم فارغاً كله."
+                        % (emp_number(idx), emp["name"], day, detail),
+                        parent=win):
+                    return
+            try:
+                result = self.data.cancel_attendance_verified(
+                    idx, day, which, source="البرنامج",
+                    date=datetime.date.today())
+            except SaveError:
+                messagebox.showwarning(
+                    "إلغاء التحضير",
+                    "⚠️ لم يُحفظ الإلغاء، أعد المحاولة. لم يُلغَ شيء.",
+                    parent=win)
+                self.data.refresh_if_changed()
+                return
+            win.destroy()
+            self._draw_visible()
+            self._summary()
+            if result["ok"]:
+                messagebox.showinfo("إلغاء التحضير",
+                                    result["text"] + " ✓")
+            else:
+                messagebox.showwarning("إلغاء التحضير",
+                                       result["reason"])
+        for option in options:
+            tk.Button(win, text="إلغاء " + option["text"],
+                      font=("Segoe UI", 12, "bold"),
+                      command=lambda w=option["which"]: apply(w)
+                      ).pack(fill="x", padx=24, pady=4)
+        tk.Button(win, text="إلغاء اليوم كاملاً",
+                  font=("Segoe UI", 12, "bold"),
+                  command=lambda: apply("all")).pack(
+                      fill="x", padx=24, pady=4)
+        tk.Button(win, text="تراجع", font=("Segoe UI", 12),
+                  command=win.destroy).pack(fill="x", padx=24, pady=4)
+
+    def _absent_dialog(self, idx, day):
+        """غياب عامل الشفتين من اللوحة: الصباحي أم المسائي
+        مع الوقت، فيُسجل غياب ذلك الشفت وحده لا اليوم كاملاً."""
+        emp = self.data.employees[idx]
+        options = self.data.absent_options(idx, day)
+        win = tk.Toplevel(self)
+        win.title("غياب الشفت")
+        win.geometry("470x300")
+        win.transient(self)
+        tk.Label(win, text="غياب رقم %d — %s — يوم %d\n"
+                 "غياب الشفت الصباحي أم المسائي؟ اختر الشفت بوقته:"
+                 % (emp_number(idx), emp["name"], day),
+                 font=("Segoe UI", 12, "bold"), wraplength=430,
+                 justify="right").pack(pady=(16, 10))
+        def apply(which):
+            try:
+                result = self.data.edit_shift_absence(
+                    idx, day, which, source="البرنامج",
+                    time_text=datetime.datetime.now().strftime(
+                        "%H:%M"),
+                    date=datetime.date.today())
+            except SaveError:
+                messagebox.showwarning(
+                    "غياب الشفت",
+                    "⚠️ لم يُحفظ الغياب، أعد المحاولة. لم يُسجل شيء.",
+                    parent=win)
+                self.data.refresh_if_changed()
+                return
+            win.destroy()
+            self._draw_visible()
+            self._summary()
+            messagebox.showinfo("غياب الشفت", result["text"] + " ✓")
+        for option in options:
+            tk.Button(win, text="غياب " + option["text"],
+                      font=("Segoe UI", 12, "bold"),
+                      command=lambda w=option["which"]: apply(w)
+                      ).pack(fill="x", padx=24, pady=4)
+        tk.Button(win, text="تراجع", font=("Segoe UI", 12),
+                  command=win.destroy).pack(fill="x", padx=24, pady=4)
+
     def _set_cell(self, idx, day, status):
         if self._period_locked() and not self._unlock_period():
+            return
+        if status == "غائب" and len(self.data.effective_periods(
+                self.data.employees[idx], day)) == 2:
+            self._absent_dialog(idx, day)
             return
         try:
             self.data.set_status(
