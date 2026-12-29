@@ -47,7 +47,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "سكليف": "سكليف", "إجازة": "إجازة",
           "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.92"
+EDITION2_VERSION = "2.93"
 # ألوان مميزة لا تتكرر داخل القائمة، ولا تشبه أصفر نصف الدوام
 # ولا برتقالي التأخير حتى لا يلتبس لون المشرف بحالة العامل.
 SUPERVISOR_COLORS = ["#86EFAC", "#93C5FD", "#F9A8D4", "#C4B5FD",
@@ -405,6 +405,50 @@ def today_exception_text(emp, day, with_by=False):
     if kind == "night":
         return "🌙 " + night_exception_text(value, with_by=with_by)
     return day_schedule_text(value, with_by=with_by)
+
+
+# ---- غياب شفت واحد من الشفتين (الغياب الجماعي فقط) ----
+# نموذج البيانات المتفق عليه مع بوت التابلت: داخل سجل العامل في
+# sheet2 حقل shift_absences قاموس بمفتاح رقم اليوم نصاً وقيمته
+# {"morning": {"by": "اسم المشرف", "time": "HH:MM"},
+#  "evening": {...}} — غياب صباحي فقط لا يمنع دخول العصرية،
+# وغياب مسائي بعد حضور الصباح يبقى نصف دوام، والشفتان معاً غائب.
+def shift_absences_of(emp, day):
+    if not isinstance(emp, dict):
+        return {}
+    raw = (emp.get("shift_absences") or {}).get(str(day))
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for which in ("morning", "evening"):
+        item = raw.get(which)
+        if isinstance(item, dict):
+            out[which] = {"by": item.get("by", "") or "",
+                          "time": item.get("time", "") or ""}
+        elif item:
+            out[which] = {"by": "", "time": ""}
+    return out
+
+
+def shift_absence_text(emp, day, with_by=False):
+    absences = shift_absences_of(emp, day)
+    if not absences:
+        return ""
+    if len(absences) == 2:
+        text = "غياب الشفتين الصباحي والمسائي"
+    elif "morning" in absences:
+        text = "غياب الشفت الصباحي"
+    else:
+        text = "غياب الشفت المسائي"
+    if with_by:
+        bys = []
+        for which in ("morning", "evening"):
+            by = (absences.get(which) or {}).get("by", "").strip()
+            if by and by not in bys:
+                bys.append(by)
+        if bys:
+            text += " — بواسطة المشرف %s" % "، ".join(bys)
+    return text
 
 
 # ---- «نسيت تحضيره»: تصحيح دخول/خروج منسي بوقته الفعلي ----
@@ -977,7 +1021,7 @@ class Data:
 
     _EXTRA_KEYS = ("times", "punches", "marked_by", "night_exceptions",
                    "day_schedules", "corrections", "exit_reasons",
-                   "leaves", "leave_days")
+                   "leaves", "leave_days", "shift_absences")
 
     @classmethod
     def _extra_count(cls, sheet2):
@@ -1784,6 +1828,8 @@ class Data:
                   "night_exceptions": dict(
                       emp.get("night_exceptions", {})),
                   "day_schedules": dict(emp.get("day_schedules", {})),
+                  "shift_absences": json.loads(json.dumps(
+                      emp.get("shift_absences", {}))),
                   "corrections": dict(emp.get("corrections", {})),
                   "leaves": json.loads(json.dumps(
                       leave_records(emp)))}
@@ -1795,6 +1841,7 @@ class Data:
         emp["days"] = {str(d): "" for d in period_days(self.year, self.month)}
         emp["night_exceptions"] = {}
         emp["day_schedules"] = {}
+        emp.pop("shift_absences", None)
         emp["corrections"] = {}
         emp.pop("leaves", None)
         emp.pop("leave_days", None)
@@ -1881,6 +1928,8 @@ class Data:
                   "night_exceptions": dict(
                       emp.get("night_exceptions", {})),
                   "day_schedules": dict(emp.get("day_schedules", {})),
+                  "shift_absences": json.loads(json.dumps(
+                      emp.get("shift_absences", {}))),
                   "corrections": dict(emp.get("corrections", {})),
                   "leaves": json.loads(json.dumps(
                       leave_records(emp)))}
@@ -1894,6 +1943,7 @@ class Data:
         emp["punches"] = {}
         emp["night_exceptions"] = {}
         emp["day_schedules"] = {}
+        emp.pop("shift_absences", None)
         emp["corrections"] = {}
         emp.pop("leaves", None)
         emp.pop("leave_days", None)
@@ -1929,6 +1979,8 @@ class Data:
             emp["night_exceptions"] = dict(
                 record.get("night_exceptions", {}))
             emp["day_schedules"] = dict(record.get("day_schedules", {}))
+            emp["shift_absences"] = json.loads(json.dumps(
+                record.get("shift_absences", {})))
             emp["corrections"] = dict(record.get("corrections", {}))
             emp["leaves"] = json.loads(json.dumps(
                 record.get("leaves") or []))
@@ -1940,6 +1992,7 @@ class Data:
             emp["punches"] = {}
             emp["night_exceptions"] = {}
             emp["day_schedules"] = {}
+            emp.pop("shift_absences", None)
             emp["corrections"] = {}
             emp["leaves"] = json.loads(json.dumps(
                 record.get("leaves") or []))
@@ -1966,6 +2019,7 @@ class Data:
         emp["punches"] = {}
         emp["night_exceptions"] = {}
         emp["day_schedules"] = {}
+        emp.pop("shift_absences", None)
         emp["corrections"] = {}
         emp.pop("leaves", None)
         emp.pop("leave_days", None)
@@ -1982,6 +2036,7 @@ class Data:
             str(d): "" for d in period_days(self.year, self.month)}
         self.employees[idx]["night_exceptions"] = {}
         self.employees[idx]["day_schedules"] = {}
+        self.employees[idx].pop("shift_absences", None)
         self.employees[idx]["corrections"] = {}
         self.employees[idx].pop("leaves", None)
         self.employees[idx].pop("leave_days", None)
@@ -2483,6 +2538,8 @@ class Data:
                 fresh["late%d" % (period + 1)] = bool(late[period])
                 fresh["late%d_min" % (period + 1)] = late[period]
         emp["punches"][str(day)] = fresh
+        if shift_absences_of(emp, day):
+            complete = False  # حضر شفتاً وغاب الآخر: نصف لا كامل
         status = "حاضر" if complete else "نصف دوام"
         emp.setdefault("days", {})[str(day)] = status
         first_in = next((t for k, t, _m in events if k == "in"), "")
@@ -3048,6 +3105,23 @@ class Data:
         _slots, late, _complete, _inside, event_periods = \
             self._assign_events(events, periods)
         period = event_periods[-1] if event_periods else 0
+        cancelled_absence = ""
+        if kind == "in" and len(periods) == 2:
+            which = "morning" if period == 0 else "evening"
+            if which in shift_absences_of(emp, day):
+                # حضر فعلاً في الشفت الذي غُيّب عنه: الحضور يلغي
+                # غياب شفته وحده، وغياب الشفت الآخر يبقى كما هو.
+                # غياب صباحي لا يمنع دخول العصرية أبداً.
+                store = emp.get("shift_absences") or {}
+                entry = dict(shift_absences_of(emp, day))
+                entry.pop(which, None)
+                if entry:
+                    store[str(day)] = entry
+                else:
+                    store.pop(str(day), None)
+                if not store:
+                    emp.pop("shift_absences", None)
+                cancelled_absence = which
         self._recalc_day(idx, day, source=source)
         emp.setdefault("marked_by", {})[str(day)] = source
         if kind == "in":
@@ -3064,11 +3138,122 @@ class Data:
                 late_minutes = minutes - start
             if late_minutes:
                 label += " متأخر %d دقيقة" % late_minutes
-        self.log("%s%s رقم %d — %s — يوم %s (%d/%d) — الساعة %s"
+        self.log("%s%s رقم %d — %s — يوم %s (%d/%d) — الساعة %s%s"
                  % (label, shift_no, emp_number(idx),
                     emp.get("name", ""), day, self.month, self.year,
-                    arabic_clock(time_text)), source=source)
+                    arabic_clock(time_text),
+                    " — أُلغي غياب الشفت %s لحضوره فعلاً" % (
+                        "الصباحي" if cancelled_absence == "morning"
+                        else "المسائي") if cancelled_absence else ""),
+                 source=source)
         return label + shift_no
+
+    def absence_plan(self, idx, day):
+        """خطة الغياب الجماعي لعامل اليوم: ("full"|"two"|"reject",
+        سبب الرفض). فترتان فعليتان (شفتان/دوام اليوم شفتان) فيُسأل
+        صباحي أم مسائي، وفترة واحدة (شفت واحد/جمعة/ليلي/يدوي)
+        فيُغيَّب شفته كاملاً مباشرة."""
+        self.apply_shifts()
+        emp = self.employees[idx]
+        day = int(day)
+        status = emp.get("days", {}).get(str(day), "")
+        absences = shift_absences_of(emp, day)
+        if status == "حاضر":
+            return "reject", "حاضر كامل اليوم، فلا غياب له"
+        if status in ("سكليف", "إجازة", "إجازة أسبوعية") or \
+                leave_of(emp, day):
+            return "reject", "محضّر %s اليوم، فلا غياب له" % (
+                status or "إجازة")
+        if len(absences) == 2:
+            return "reject", "غائب الشفتين الصباحي والمسائي من قبل"
+        if self.shift_of(idx) is None and \
+                not today_exception_of(emp, day) and \
+                not self._is_friday(day):
+            # بلا شفت لا نعرف أهو واحد أم شفتان، فلا غياب كامل تخميناً
+            return "reject", "لم يُضبط شفته، حدد شفته أولاً"
+        periods = self.effective_periods(emp, day)
+        if len(periods) == 2:
+            return "two", ""
+        if status:
+            return "reject", "محضّر من قبل: %s" % status
+        return "full", ""
+
+    def shift_absence_reject(self, idx, day, which):
+        """سبب رفض غياب هذا الشفت بعينه، أو "" إن كان متاحاً."""
+        emp = self.employees[idx]
+        day = int(day)
+        absences = shift_absences_of(emp, day)
+        label = "الصباحي" if which == "morning" else "المسائي"
+        if which in absences:
+            return "غائب الشفت %s من قبل، فهذا غياب مكرر" % label
+        punches = emp.get("punches", {}).get(str(day), {})
+        if which == "morning" and punches.get("in1"):
+            return "دخل صباحاً %s، فلا غياب صباحي له" % arabic_clock(
+                punches["in1"])
+        if which == "evening" and punches.get("in2"):
+            return "دخل العصرية %s، فلا غياب مسائي له" % arabic_clock(
+                punches["in2"])
+        status = emp.get("days", {}).get(str(day), "")
+        if status == "حاضر":
+            return "حاضر كامل اليوم، فلا غياب له"
+        if status in ("سكليف", "إجازة", "إجازة أسبوعية") or \
+                leave_of(emp, day):
+            return "محضّر %s اليوم، فلا غياب له" % (status or "إجازة")
+        if status == "غائب" and not absences:
+            return "غائب اليوم كاملاً من قبل، فهذا غياب مكرر"
+        return ""
+
+    def mark_shift_absence(self, idx, day, which, source="البوت",
+                           time_text=""):
+        """تسجيل غياب شفت واحد من الشفتين وحفظه. يرجع نص النتيجة
+        أو None عند الرفض (سببه في shift_absence_reject)."""
+        if self.shift_absence_reject(idx, day, which):
+            return None
+        emp = self.employees[idx]
+        day = int(day)
+        supervisor = source.replace("البوت — ", "").strip()
+        store = emp.setdefault("shift_absences", {})
+        if not isinstance(store, dict):
+            store = emp["shift_absences"] = {}
+        entry = dict(shift_absences_of(emp, day))
+        entry[which] = {"by": supervisor, "time": time_text or ""}
+        store[str(day)] = entry
+        punches = emp.get("punches", {}).get(str(day), {})
+        if len(entry) == 2:
+            status = "غائب"
+        elif punches.get("in1") or punches.get("in2"):
+            # حضر شفتاً وغاب الآخر: نصف دوام بصدق
+            status = "نصف دوام"
+        else:
+            # غاب شفتاً ولم يدخل بعد: غائب حتى يدخل الشفت الآخر
+            status = "غائب"
+        emp.setdefault("days", {})[str(day)] = status
+        emp.setdefault("marked_by", {})[str(day)] = source
+        if time_text and not (punches.get("in1") or punches.get("in2")):
+            emp.setdefault("times", {})[str(day)] = time_text
+        self.save()
+        label = ("غياب الشفت الصباحي" if which == "morning"
+                 else "غياب الشفت المسائي")
+        self.log("%s رقم %d — %s — يوم %s (%d/%d)%s — حالته الآن %s"
+                 % (label, emp_number(idx), emp.get("name", ""), day,
+                    self.month, self.year,
+                    " — الساعة " + arabic_clock(time_text)
+                    if time_text else "", status), source=source)
+        return "%s — %s" % (label, status)
+
+    def verify_shift_absence_on_disk(self, idx, day, which, date=None):
+        fresh, _fp = self._read_fresh()
+        if date is not None:
+            year, month = self._period_of_date(date)
+        else:
+            year, month = self.year, self.month
+        period = self._sheet2(fresh).get("periods", {}).get(
+            period_key(year, month)) or {}
+        emps = period.get("employees") or []
+        if not (0 <= idx < len(emps)):
+            return False
+        return which in shift_absences_of(emps[idx], int(day))
+
 
     def set_status(self, emp, day, status, source="البرنامج", number="",
                    time_text=""):
@@ -3078,6 +3263,12 @@ class Data:
             if idx is not None:
                 self._cancel_leave_day(idx, int(day), source=source)
         emp.setdefault("days", {})[str(day)] = status
+        # حالة يدوية/كاملة جديدة تلغي غياب الشفت المسجل لذلك اليوم
+        # حتى لا يبقى note قديم يناقض الحالة الظاهرة
+        if isinstance(emp.get("shift_absences"), dict):
+            emp["shift_absences"].pop(str(day), None)
+            if not emp["shift_absences"]:
+                emp.pop("shift_absences", None)
         if status == "حاضر" and time_text:
             # التحضير اليدوي حاضراً يُحسب تأخيره أيضاً من وقت
             # الرسالة على بداية دوام اليوم الفعلي
@@ -3156,6 +3347,8 @@ def export_excel(employees, year, month, path):
         band = "DBEAFE" if (idx + 1) % 2 == 0 else "FFFFFF"
         values = [emp_number(idx), name] + [
             ((SYMBOL.get(emp.get("days", {}).get(str(d), ""), "")
+              + ("\n" + shift_absence_text(emp, d)
+                 if shift_absence_text(emp, d) else "")
               + ("\n" + leave_of(emp, d)["type"]
                  if leave_of(emp, d) else ""))
              + ("\n" + " ".join(
@@ -3771,8 +3964,13 @@ class Bot:
             if slot in ("two_pm", "day2"):
                 if punches.get("in2"):
                     continue
-                # دخل الشفت الثاني وحده أو أكمل اليوم: لا إشعار
-                if status not in ("", "نصف دوام"):
+                absences = shift_absences_of(emp, day)
+                if "evening" in absences:
+                    continue  # غائب مسائياً: لا إشعار عصرية
+                # غائب صباحياً فقط ما زال معنياً بالعصرية فيُشعر عنها،
+                # ودخل الشفت الثاني وحده أو أكمل اليوم: لا إشعار
+                if status not in ("", "نصف دوام") and \
+                        "morning" not in absences:
                     continue
                 if slot == "day2" and status == "نصف دوام" \
                         and not punches.get("in1"):
@@ -4375,9 +4573,14 @@ class Bot:
                     out.append((i, emp_number(i), emp["name"],
                                 effective_shift))
             else:  # دخول: من لم يدخل بعد أو لم يدخل فترته الثانية
-                if status in ("حاضر", "غائب", "سكليف", "إجازة",
+                absences = shift_absences_of(emp, day)
+                if status in ("حاضر", "سكليف", "إجازة",
                               "إجازة أسبوعية"):
                     continue
+                if status == "غائب" and not (
+                        "morning" in absences
+                        and "evening" not in absences):
+                    continue  # غائب صباحي فقط: دخول العصرية متاح
                 if self._inside(emp, day):
                     continue
                 if not self.data._punch_available(emp, day, "in"):
@@ -4589,6 +4792,209 @@ class Bot:
                 date=today):
             return None
         return done, skipped, missing
+
+    # ---- الغياب الجماعي: شفتان يُسأل صباحي أم مسائي واحداً واحداً ----
+    def _bulk_absent_start(self, chat_id, numbers, time_text, count=0):
+        state = {"step": "bulk_absent_pick", "queue": list(numbers),
+                 "done": [], "skipped": [], "count": count,
+                 "time_text": time_text}
+        self.states[chat_id] = state
+        self._bulk_absent_next(chat_id, state)
+
+    def _bulk_absent_finish(self, chat_id, state, cancelled=False):
+        today = self._today()
+        done, skipped = state.get("done", []), state.get("skipped", [])
+        remaining = state.get("queue", [])
+        count = state.get("count", 0) + len(done)
+        lines = []
+        if done:
+            lines.append("✓ غياب جماعي يوم %d (%d/%d) الساعة %s:\n%s"
+                         % (today.day, today.month, today.year,
+                            arabic_clock(state.get("time_text", "")),
+                            "\n".join(done)))
+        if skipped:
+            lines.append("⚠️ لم يُسجل:\n%s" % "\n".join(skipped))
+        if cancelled:
+            lines.append(
+                "أُلغي الغياب الجماعي، وتوقف الباقي دون تسجيل: %s. "
+                "ما سُجل قبل الإلغاء باقٍ كما هو أعلاه."
+                % ("، ".join(str(n) for n in remaining)
+                   if remaining else "لا باقي"))
+            self.states.pop(chat_id, None)
+            self.send(chat_id, "\n".join(lines),
+                      buttons=self.main_buttons(chat_id))
+            return
+        lines.append("المجموع %d. أرسل أرقاماً أخرى أو «✔ انتهاء»."
+                     % count)
+        self.states[chat_id] = {"step": "bulk_kind", "kind": "absent",
+                                "count": count}
+        self.send(chat_id, "\n".join(lines),
+                  buttons=[[("✔ انتهاء", "finish")]])
+
+    def _bulk_absent_next(self, chat_id, state):
+        """معالجة الأرقام بترتيبها: الشفت الواحد يُغيَّب كاملاً
+        مباشرة، والشفتان يقف عنده السؤال ثم ينتقل للتالي."""
+        supervisor = self.sup_name(chat_id)
+        source = "البوت — %s" % supervisor
+        today = self._today()
+        day = today.day
+        time_text = state.get("time_text", "")
+        # دفعة متتالية من الشفت الواحد/المرفوض تُحفظ مرة واحدة
+        # وتُتحقق من القرص، ولا تم قبل ذلك
+        batch_done = []
+        # أول رقم شفتان: السؤال مباشرة بلا فتح دفعة، فلا يحجبه
+        # علم حفظ متسخ من فشل سابق ولا يُسجل شيء قبل الاختيار
+        first = state["queue"][0] if state["queue"] else None
+        if first is not None:
+            fidx = first - NUMBER_BASE
+            femp = (self.data.employees[fidx]
+                    if 0 <= fidx < len(self.data.employees) else None)
+            if femp is not None and femp.get("name", "").strip() and \
+                    self.data.absence_plan(fidx, day)[0] == "two":
+                number = first
+                emp = femp
+                self.states[chat_id] = state
+                self.send_inline(
+                    chat_id,
+                    "%d — %s: شفتان، غياب الشفت الصباحي أم "
+                    "المسائي؟\nاختر، ثم ننتقل للعامل الذي بعده. "
+                    "الباقي في هذه الرسالة: %d."
+                    % (number, emp["name"], len(state["queue"])),
+                    [[("غياب الشفت الصباحي",
+                       "bulkabs:morning:%d" % number),
+                      ("غياب الشفت المسائي",
+                       "bulkabs:evening:%d" % number)],
+                     [("✖ إلغاء", "bulkabs:cancel")]])
+                return
+        snapshot = copy.deepcopy(self.data.employees)
+        try:
+            with self.data.batch():
+                while state["queue"]:
+                    number = state["queue"][0]
+                    idx = number - NUMBER_BASE
+                    emp = (self.data.employees[idx]
+                           if 0 <= idx < len(self.data.employees)
+                           else None)
+                    if emp is None or not emp.get("name", "").strip():
+                        state["skipped"].append(
+                            "%d (لا يوجد عامل)" % number)
+                        state["queue"].pop(0)
+                        continue
+                    plan, reason = self.data.absence_plan(idx, day)
+                    if plan == "two":
+                        break
+                    state["queue"].pop(0)
+                    if plan == "reject":
+                        state["skipped"].append(
+                            "%d %s (%s)" % (number, emp["name"], reason))
+                        self.data.log(
+                            "رفض غياب رقم %d — %s — يوم %d (%d/%d): %s"
+                            % (number, emp["name"], day, today.month,
+                               today.year, reason), source=source)
+                        continue
+                    self.data.set_status(
+                        emp, day, "غائب", source=source,
+                        number=number, time_text=time_text)
+                    batch_done.append(idx)
+                    state["done"].append(
+                        "%d %s غائب شفته كاملاً" % (number, emp["name"]))
+        except SaveError:
+            self.data.employees = snapshot
+            self.data._set_baseline()
+            # ما قبل هذه الدفعة محفوظ ومؤكد، وهذه لم تُحفظ
+            state["done"] = state["done"][:len(state["done"])
+                                          - len(batch_done)]
+            self.states[chat_id] = {"step": "bulk_kind",
+                                    "kind": "absent",
+                                    "count": state.get("count", 0)
+                                    + len(state["done"])}
+            self.send(chat_id,
+                      "⚠️ لم يُحفظ الغياب الجماعي، أعد إرسال الأرقام. "
+                      "ما سُجل قبلها باقٍ: %d عاملاً."
+                      % len(state["done"]),
+                      buttons=[[("✔ انتهاء", "finish")]])
+            return
+        if batch_done and self.data.verify_many_on_disk(
+                [(idx, day, None, None, "غائب") for idx in batch_done],
+                date=today):
+            self.states[chat_id] = {"step": "bulk_kind",
+                                    "kind": "absent",
+                                    "count": state.get("count", 0)}
+            self.send(chat_id,
+                      "⚠️ لم يُحفظ الغياب الجماعي على القرص، أعد "
+                      "الإرسال. لم يُسجل شيء من هذه الدفعة.",
+                      buttons=[[("✔ انتهاء", "finish")]])
+            return
+        if batch_done:
+            self.on_change()
+        if not state["queue"]:
+            self._bulk_absent_finish(chat_id, state)
+            return
+        number = state["queue"][0]
+        idx = number - NUMBER_BASE
+        emp = self.data.employees[idx]
+        remaining = len(state["queue"])
+        self.states[chat_id] = state
+        self.send_inline(
+            chat_id,
+            "%d — %s: شفتان، غياب الشفت الصباحي أم المسائي؟\n"
+            "اختر، ثم ننتقل للعامل الذي بعده. الباقي في هذه "
+            "الرسالة: %d." % (number, emp["name"], remaining),
+            [[("غياب الشفت الصباحي", "bulkabs:morning:%d" % number),
+              ("غياب الشفت المسائي", "bulkabs:evening:%d" % number)],
+             [("✖ إلغاء", "bulkabs:cancel")]])
+
+    def _bulk_absent_choose(self, chat_id, state, which, time_text):
+        number = state["queue"][0]
+        idx = number - NUMBER_BASE
+        emp = self.data.employees[idx]
+        today = self._today()
+        day = today.day
+        supervisor = self.sup_name(chat_id)
+        source = "البوت — %s" % supervisor
+        # وقت الاختيار هو وقت التسجيل إن تأخر المشرف في الرد
+        record_time = time_text or state.get("time_text", "")
+        reason = self.data.shift_absence_reject(idx, day, which)
+        state["queue"].pop(0)
+        if reason:
+            state["skipped"].append(
+                "%d %s (%s)" % (number, emp["name"], reason))
+            self.data.log(
+                "رفض غياب رقم %d — %s — يوم %d (%d/%d): %s"
+                % (number, emp["name"], day, today.month, today.year,
+                   reason), source=source)
+            self._bulk_absent_next(chat_id, state)
+            return
+        snapshot = copy.deepcopy(self.data.employees)
+        try:
+            label = self.data.mark_shift_absence(
+                idx, day, which, source=source, time_text=record_time)
+        except SaveError:
+            self.data.employees = snapshot
+            self.data._set_baseline()
+            self.states[chat_id] = {
+                "step": "bulk_kind", "kind": "absent",
+                "count": state.get("count", 0) + len(state["done"])}
+            self.send(chat_id,
+                      "⚠️ لم يُحفظ غياب %d — %s، أعد الإرسال. "
+                      "ما سُجل قبله باقٍ: %d عاملاً."
+                      % (number, emp["name"], len(state["done"])),
+                      buttons=[[("✔ انتهاء", "finish")]])
+            return
+        if label is None or not self.data.verify_shift_absence_on_disk(
+                idx, day, which, date=today):
+            self.states[chat_id] = {
+                "step": "bulk_kind", "kind": "absent",
+                "count": state.get("count", 0) + len(state["done"])}
+            self.send(chat_id,
+                      "⚠️ لم يُحفظ غياب %d — %s على القرص، أعد "
+                      "الإرسال." % (number, emp["name"]),
+                      buttons=[[("✔ انتهاء", "finish")]])
+            return
+        state["done"].append("%d %s %s" % (number, emp["name"], label))
+        self.on_change()
+        self._bulk_absent_next(chat_id, state)
+
 
     def finish_names(self, chat_id, state, message_id, time_text):
         kind = state["kind"]
@@ -5862,14 +6268,16 @@ class Bot:
                 self._apply_forgot(chat_id, state, text.strip(),
                                    time_text)
                 return
-        if text == "الرئيسية":
+        if text == "الرئيسية" and not (
+                state and state.get("step") == "bulk_absent_pick"):
             self.states.pop(chat_id, None)
             self.send(chat_id, "القائمة الرئيسية:",
                       buttons=self.main_buttons(chat_id))
             return
         if text == "انتهاء" and not (
                 state and state.get("step") in
-                ("punch", "bulk_exit", "bulk_numbers", "bulk_kind")):
+                ("punch", "bulk_exit", "bulk_numbers", "bulk_kind",
+                 "bulk_absent_pick")):
             count = state.get("count", 0) if state else 0
             self.states.pop(chat_id, None)
             self.send(chat_id,
@@ -6567,9 +6975,40 @@ class Bot:
                                     "count": 0}
             self.send(chat_id,
                       "%s لليوم: أرسل أرقام العمال، رقماً أو أرقاماً "
-                      "كثيرة في رسالة واحدة، ثم «✔ انتهاء»."
-                      % ("دخول جماعي" if kind == "in" else "غياب جماعي"),
+                      "كثيرة في رسالة واحدة، ثم «✔ انتهاء».%s"
+                      % ("دخول جماعي" if kind == "in" else "غياب جماعي",
+                         "" if kind == "in" else
+                         " عامل الشفتين سيظهر له سؤال: غياب الشفت "
+                         "الصباحي أم المسائي، واحداً واحداً، وعامل "
+                         "الشفت الواحد يُغيَّب شفته كاملاً مباشرة."),
                       buttons=[[("✔ انتهاء", "finish")]])
+            return
+        if state and state.get("step") == "bulk_absent_pick":
+            if text in ("إلغاء", "انتهاء", "الرئيسية"):
+                self._bulk_absent_finish(chat_id, state,
+                                         cancelled=True)
+                return
+            if text in ("غياب الشفت الصباحي", "الصباحي", "صباحي"):
+                self._bulk_absent_choose(chat_id, state, "morning",
+                                         time_text)
+                return
+            if text in ("غياب الشفت المسائي", "المسائي", "مسائي"):
+                self._bulk_absent_choose(chat_id, state, "evening",
+                                         time_text)
+                return
+            number = state["queue"][0] if state.get("queue") else 0
+            idx = number - NUMBER_BASE
+            emp = (self.data.employees[idx]
+                   if 0 <= idx < len(self.data.employees) else None)
+            self.send_inline(
+                chat_id,
+                "%d — %s: شفتان، غياب الشفت الصباحي أم المسائي؟"
+                % (number, emp["name"] if emp else ""),
+                [[("غياب الشفت الصباحي",
+                   "bulkabs:morning:%d" % number),
+                  ("غياب الشفت المسائي",
+                   "bulkabs:evening:%d" % number)],
+                 [("✖ إلغاء", "bulkabs:cancel")]])
             return
         if state and state.get("step") == "bulk_kind":
             if text == "انتهاء":
@@ -6595,18 +7034,10 @@ class Bot:
                         return
                     done, skipped, _early = outcome
                 else:
-                    outcome = self._bulk_status(
-                        numbers, day, "غائب", time_text, supervisor)
-                    if outcome is None:
-                        self.send(chat_id,
-                                  "⚠️ لم يُحفظ الغياب الجماعي، أعد "
-                                  "الإرسال. لم يُسجل شيء.",
-                                  buttons=[[("✔ انتهاء", "finish")]])
-                        return
-                    done, skipped, missing = outcome
-                    skipped += ["%s (لا يوجد عامل)" % n
-                                for n in missing]
-                    done = [d + " غائب" for d in done]
+                    self._bulk_absent_start(
+                        chat_id, numbers, time_text,
+                        count=state.get("count", 0))
+                    return
                 state["count"] = state.get("count", 0) + len(done)
                 self.on_change()
                 lines = []
@@ -6767,7 +7198,9 @@ class Bot:
             self.send(chat_id, "\n".join(lines),
                       buttons=self.main_buttons(chat_id))
             return
-        # التحضير برقم العامل فقط، لا بالاسم
+        # الرقم وحده: دخول مباشر لليوم (نصف دوام حتى الخروج ثم
+        # حاضر كامل) بلا صلاحية تحضير كامل — إلا في «تحضير يوم
+        # معين» فيبقى يطلب الحالة ثم اليوم كما هو
         if text.isdigit():
             number = int(text)
             named = [(i, e) for i, e in enumerate(self.data.employees)
@@ -6775,6 +7208,13 @@ class Bot:
             for i, emp in named:
                 if emp_number(i) == number:
                     mode = (state or {}).get("mode", "")
+                    if mode != "day":
+                        punch_state = {"step": "punch", "kind": "in",
+                                       "count": 0}
+                        self.states[chat_id] = punch_state
+                        self._punch_number(chat_id, punch_state, number,
+                                           time_text)
+                        return
                     if self.data.shift_of(i) is None:
                         self.states[chat_id] = {
                             "step": "choose_shift", "idx": i,
@@ -7196,6 +7636,47 @@ class Bot:
                     % (number, name,
                        "شفتان" if value == 2 else "شفت واحد"), [])
             return
+        if str(data).startswith("bulkabs:"):
+            # اختيار غياب شفت من الشفتين في الغياب الجماعي
+            alert = ""
+            if chat_id not in self.settings.get("supervisors", []) \
+                    and not self.is_manager(chat_id):
+                alert = "هذا بوت المشرفين فقط."
+            self.answer_callback(callback_id, alert)
+            if alert:
+                return
+            state = self.states.get(chat_id)
+            if data == "bulkabs:cancel":
+                if state and state.get("step") == "bulk_absent_pick":
+                    self._bulk_absent_finish(chat_id, state,
+                                             cancelled=True)
+                else:
+                    self.edit_inline(
+                        chat_id, message_id,
+                        "أُلغي الغياب الجماعي، لم يُسجل شيء من "
+                        "هذه الرسالة.", [])
+                return
+            if not state or state.get("step") != "bulk_absent_pick" \
+                    or not state.get("queue"):
+                self.edit_inline(
+                    chat_id, message_id,
+                    "انتهت هذه الرسالة، لم يُسجل شيء. افتح "
+                    "«غياب جماعي» من جديد.", [])
+                return
+            try:
+                _tag, which, number_text = str(data).split(":")
+                number = int(number_text)
+            except Exception:
+                which, number = "", 0
+            if which not in ("morning", "evening") or \
+                    number != state["queue"][0]:
+                self.edit_inline(
+                    chat_id, message_id,
+                    "انتهت هذه الرسالة، لم يُسجل شيء. افتح "
+                    "«غياب جماعي» من جديد.", [])
+                return
+            self._bulk_absent_choose(chat_id, state, which, time_text)
+            return
         if str(data).startswith("absent:"):
             self.handle_absent_callback(chat_id, data, callback_id,
                                         message_id, time_text)
@@ -7342,14 +7823,23 @@ class Bot:
             status = emp.get("days", {}).get(str(day), "")
             punches = emp.get("punches", {}).get(str(day), {})
             entered = punches.get("in2") or punches.get("in1")
+            absences = shift_absences_of(emp, day)
             if status == "حاضر":
                 continue
-            if entered or status == "نصف دوام":
+            if entered or status == "نصف دوام" or (
+                    "morning" in absences and "evening" not in absences
+                    and not entered):
                 line = "%d %s — %s" % (emp_number(i),
                                         self._esc(emp["name"]),
                                         self.data.day_shift_label(i, day))
                 if entered:
                     line += "، دخل %s" % self._time_ar(entered)
+                absence_note = shift_absence_text(emp, day)
+                if absence_note:
+                    line += "، " + absence_note
+                    if "morning" in absences and \
+                            "evening" not in absences and not entered:
+                        line += "، بانتظار دخول العصرية"
                 incomplete.append(line)
             elif not status:
                 if today_exception_of(emp, day) and now_min < \
@@ -7424,12 +7914,18 @@ class Bot:
             return "اليوم خارج فترة الكشف المفتوحة (%d/%d)." % (
                 self.data.month, self.data.year)
         counts = {"حاضر": 0, "نصف دوام": 0, "غائب": 0, "إجازة": 0}
+        shift_absent = {"morning": 0, "evening": 0}
         missing, late_list, no_exit = [], [], []
         for i, emp in enumerate(self.data.employees):
             if not emp.get("name", "").strip():
                 continue
             status = emp.get("days", {}).get(str(day), "")
-            if status in counts:
+            absences = shift_absences_of(emp, day)
+            for which in absences:
+                shift_absent[which] += 1
+            if status == "غائب" and len(absences) == 1:
+                pass  # غياب شفت واحد لا يُحسب غياباً كاملاً
+            elif status in counts:
                 counts[status] += 1
             elif not status:
                 now = self._now()
@@ -7457,6 +7953,10 @@ class Bot:
                      counts["غائب"], len(missing),
                      " • إجازة %d" % counts["إجازة"]
                      if counts["إجازة"] else "")]
+        if shift_absent["morning"] or shift_absent["evening"]:
+            lines.append("غياب شفت: صباحي %d • مسائي %d"
+                         % (shift_absent["morning"],
+                            shift_absent["evening"]))
         if late_list:
             lines.append("متأخرون %d، مجموع التأخير %d دقيقة" % (
                 len(late_list), sum(m for _, _, m in late_list)))
@@ -8296,10 +8796,18 @@ class App(tk.Tk):
                     late_min = (punches.get("late1_min", 0)
                                 + punches.get("late2_min", 0))
                     label = SYMBOL.get(status, "")
+                    absence_note = shift_absence_text(emp, day)
+                    if absence_note and not self.official:
+                        label += " — " + absence_note.replace(
+                            "غياب الشفت ", "غائب ")
                     if today_exc and not self.official:
                         label = ("🌙 " if night_exc else "◷ ") + label
                     if self.official:
                         label = label.split(" ")[0]
+                        absences = shift_absences_of(emp, day)
+                        if len(absences) == 1:
+                            label += (" ص" if "morning" in absences
+                                      else " م")
                         if today_exc:
                             label += "🌙" if night_exc else "◷"
                     canvas.create_text(
@@ -9243,6 +9751,9 @@ class App(tk.Tk):
                 result = ("✓ حاضر كامل" if status == "حاضر" else
                           "½ نصف دوام" if status == "نصف دوام" else
                           status or "—")
+                absence_note = shift_absence_text(emp, int(day))
+                if absence_note:
+                    result += " — " + absence_note
                 if exc:
                     result = "🌙 " + result
                 elif sched:
@@ -9274,6 +9785,8 @@ class App(tk.Tk):
                         if leave_of(emp, int(day)) else "",
                         today_exception_text(emp, int(day),
                                              with_by=True),
+                        shift_absence_text(emp, int(day),
+                                           with_by=True),
                         " | ".join(correction_text(
                             emp_number(i), name, item)
                             for item in corrections_of(emp, day)))
@@ -9330,6 +9843,7 @@ class App(tk.Tk):
             emp["corrections"] = {}
             emp["night_exceptions"] = {}
             emp["day_schedules"] = {}
+            emp.pop("shift_absences", None)
             emp.pop("leaves", None)
             emp.pop("leave_days", None)
             emp["exit_reasons"] = {}
