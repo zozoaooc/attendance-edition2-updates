@@ -47,7 +47,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "سكليف": "سكليف", "إجازة": "إجازة",
           "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.91"
+EDITION2_VERSION = "2.92"
 # ألوان مميزة لا تتكرر داخل القائمة، ولا تشبه أصفر نصف الدوام
 # ولا برتقالي التأخير حتى لا يلتبس لون المشرف بحالة العامل.
 SUPERVISOR_COLORS = ["#86EFAC", "#93C5FD", "#F9A8D4", "#C4B5FD",
@@ -9208,6 +9208,8 @@ class App(tk.Tk):
         totals = tk.Label(win, text="", font=("Segoe UI", 12, "bold"),
                           fg="#B45309")
         totals.pack(pady=6)
+        tree.tag_configure("group", background="#DBEAFE",
+                           font=("Segoe UI", 11, "bold"))
         tree.tag_configure("late", background="#FED7AA")
         tree.tag_configure("leave", background=LEAVE_BG)
         tree.tag_configure("half", background="#FEF3C7")
@@ -9224,6 +9226,7 @@ class App(tk.Tk):
             late_minutes = 0
             for row in tree.get_children():
                 tree.delete(row)
+            entries = []
             for i, emp in enumerate(self.data.employees):
                 name = emp.get("name", "").strip()
                 if not name:
@@ -9253,7 +9256,7 @@ class App(tk.Tk):
                        else "sup_" + sup_color.lstrip("#") if sup_color
                        else "full" if status == "حاضر"
                        else "half" if status == "نصف دوام" else "")
-                tree.insert("", "end", tags=(tag,), values=(
+                entries.append((self.data.shift_of(i), tag, (
                     emp_number(i), name,
                     arabic_clock(punches["in1"])
                     if punches.get("in1") else "—",
@@ -9275,7 +9278,20 @@ class App(tk.Tk):
                             emp_number(i), name, item)
                             for item in corrections_of(emp, day)))
                         if part) or "—"),
-                    supervisor or "—"))
+                    supervisor or "—")))
+            # الترتيب وحده: شفت واحد لحاله وشفتان لحاله، والأرقام
+            # تصاعدياً داخل كل مجموعة كما هي، والقيم لا تتغير.
+            for shift, title in ((1, "شفت واحد"), (2, "شفتان"),
+                                 (None, "لم يُحدد شفته")):
+                group = [entry for entry in entries
+                         if entry[0] == shift]
+                if not group:
+                    continue
+                tree.insert("", "end", tags=("group",), values=(
+                    "", "%s (%d)" % (title, len(group)),
+                    "", "", "", "", "", "", "", ""))
+                for _shift, tag, values in group:
+                    tree.insert("", "end", tags=(tag,), values=values)
             totals.config(
                 text="إجمالي التأخيرات يوم %s: %d عاملاً — "
                      "مجموعها %d دقيقة" % (day, late_count, late_minutes))
