@@ -47,7 +47,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "سكليف": "سكليف", "إجازة": "إجازة",
           "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.96"
+EDITION2_VERSION = "2.97"
 # ألوان مميزة لا تتكرر داخل القائمة، ولا تشبه أصفر نصف الدوام
 # ولا برتقالي التأخير حتى لا يلتبس لون المشرف بحالة العامل.
 SUPERVISOR_COLORS = ["#86EFAC", "#93C5FD", "#F9A8D4", "#C4B5FD",
@@ -513,6 +513,85 @@ def correction_text(number, name, item):
                number, name, arabic_clock(item.get("actual", "")),
                arabic_clock(item.get("corrected_at", "")), who,
                item.get("reason", "") or "—"))
+
+
+# ---- المخالفات والإنذارات والخصميات ----
+# نموذج البيانات المتفق عليه مع التابلت: داخل سجل العامل في sheet2
+# حقل violations قائمة سجلات {"id","date","day","kind","amount",
+# "note","by","time"} وkind: violation|warning|deduction.
+# الملاحظة إلزامية لكل خيار، والمبلغ للخصم فقط. تدخل مزامنة
+# السحابة مع بيانات العامل، وتوكن البوت لا يدخلها أبداً.
+VIOLATION_KINDS = {"violation": "مخالفة", "warning": "إنذار",
+                   "deduction": "خصم"}
+VIOLATION_BUTTONS = {"⚠️ مخالفة": "violation",
+                     "📄 إنذار": "warning",
+                     "💸 خصم بمبلغ": "deduction"}
+
+
+def parse_amount(text):
+    """مبلغ خصم: «150» أو «١٥٠» أو «150.5» يرجع عدداً أو None."""
+    text = str(text or "").strip().translate(str.maketrans(
+        "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"))
+    text = text.replace("ريال", "").replace(",", "").strip()
+    if not re.fullmatch(r"\d+(\.\d{1,2})?", text):
+        return None
+    value = float(text)
+    if value <= 0 or value > 1000000:
+        return None
+    return int(value) if value == int(value) else value
+
+
+def amount_text(value):
+    value = float(value or 0)
+    return ("%d" % value) if value == int(value) else ("%.2f" % value)
+
+
+def violations_of(emp, day=None):
+    """سجلات مخالفات العامل السليمة، أو ليوم بعينه إن حُدد."""
+    if not isinstance(emp, dict):
+        return []
+    items = emp.get("violations")
+    if not isinstance(items, list):
+        return []
+    out = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if item.get("kind") not in VIOLATION_KINDS:
+            continue
+        if not str(item.get("note", "") or "").strip():
+            continue
+        if day is not None and int(item.get("day") or 0) != int(day):
+            continue
+        out.append(item)
+    return out
+
+
+def violation_count(emp):
+    return sum(1 for v in violations_of(emp)
+               if v.get("kind") in ("violation", "warning"))
+
+
+def deduction_total(emp):
+    return sum(float(v.get("amount") or 0)
+               for v in violations_of(emp)
+               if v.get("kind") == "deduction")
+
+
+def violation_text(number, name, item):
+    """«1024 محمد — مخالفة: تأخير متكرر — 29/12/2026 — المشرف بديع»."""
+    kind = VIOLATION_KINDS.get(item.get("kind"), "مخالفة")
+    date = parse_leave_date(item.get("date", ""))
+    when = ("%d/%d/%d" % (date.day, date.month, date.year)
+            if date else str(item.get("date", "")))
+    head = "%s %s — %s" % (number, name, kind)
+    if item.get("kind") == "deduction":
+        head += " %s ريال" % amount_text(item.get("amount"))
+    by = str(item.get("by", "") or "").strip()
+    who = ("البرنامج" if by in ("", "البرنامج")
+           else "المشرف %s" % by)
+    return "%s: %s — %s — %s" % (
+        head, str(item.get("note", "")).strip(), when, who)
 
 
 # ---- «إجازة»: تضغط على العامل وتختار إجازة من لوحة التحكم ----
@@ -1021,7 +1100,7 @@ class Data:
 
     _EXTRA_KEYS = ("times", "punches", "marked_by", "night_exceptions",
                    "day_schedules", "corrections", "exit_reasons",
-                   "leaves", "leave_days", "shift_absences")
+                   "leaves", "leave_days", "shift_absences", "violations")
 
     @classmethod
     def _extra_count(cls, sheet2):
@@ -1911,6 +1990,85 @@ class Data:
             return
         self._write_log()
 
+
+    def add_violation(self, idx, day, kind, note, amount=None,
+                      by="", source="البرنامج", date=None,
+                      time_text=""):
+        """تسجيل مخالفة/إنذار/خصم بملاحظة إلزامية وحفظ متحقق.
+        يرجع السجل أو None إن رُفض (بلا ملاحظة أو مبلغ خاطئ)."""
+        emp = self.employees[idx]
+        note = str(note or "").strip()
+        if kind not in VIOLATION_KINDS or not note:
+            return None
+        if kind == "deduction":
+            amount = parse_amount(amount)
+            if amount is None:
+                return None
+        else:
+            amount = None
+        when = date or period_date(self.year, self.month, int(day))
+        record = {"id": "%s-%d-%d" % (
+                      when.isoformat(), emp_number(idx),
+                      int(time.time() * 1000) % 100000000),
+                  "date": when.isoformat(), "day": int(day),
+                  "kind": kind, "amount": amount, "note": note,
+                  "by": by or "", "time": time_text or ""}
+        emp.setdefault("violations", []).append(record)
+        try:
+            self.save()
+            fresh, _fp = self._read_fresh()
+            sheet2 = self._sheet2(fresh)
+            period = sheet2.get("periods", {}).get(
+                period_key(self.year, self.month), {})
+            saved = period.get("employees", [])[idx]
+            if record["id"] not in [v.get("id") for v in
+                                    violations_of(saved)]:
+                raise SaveError("قراءة التحقق لا تجد المخالفة")
+        except Exception:
+            emp["violations"] = [v for v in emp.get("violations", [])
+                                 if v.get("id") != record["id"]]
+            raise
+        self.log("تسجيل %s" % violation_text(
+            emp_number(idx), emp.get("name", ""), record),
+            source=source)
+        return record
+
+    def cancel_violation(self, idx, record_id, by="",
+                         source="البرنامج"):
+        """إلغاء مخالفة/إنذار/خصم مسجل، ويُسجل في السجل."""
+        emp = self.employees[idx]
+        found = [v for v in violations_of(emp)
+                 if v.get("id") == record_id]
+        if not found:
+            return None
+        record = found[0]
+        emp["violations"] = [v for v in emp.get("violations", [])
+                             if v.get("id") != record_id]
+        if not emp["violations"]:
+            emp.pop("violations", None)
+        self.save()
+        self.log("إلغاء %s — بواسطة %s" % (
+            violation_text(emp_number(idx), emp.get("name", ""),
+                           record), by or "البرنامج"),
+            source=source)
+        return record
+
+    def violations_report(self, day=None):
+        """أسطر تقرير المخالفات: اليوم أو الشهر، ومجموع الخصم."""
+        lines, total = [], 0.0
+        for i, emp in enumerate(self.data_employees()):
+            name = emp.get("name", "").strip()
+            if not name:
+                continue
+            for item in violations_of(emp, day):
+                lines.append(violation_text(emp_number(i), name, item))
+                if item.get("kind") == "deduction":
+                    total += float(item.get("amount") or 0)
+        return lines, total
+
+    def data_employees(self):
+        return self.employees
+
     def settled_list(self):
         if os.path.exists(SETTLED_FILE):
             try:
@@ -1936,6 +2094,8 @@ class Data:
                   "day_schedules": dict(emp.get("day_schedules", {})),
                   "shift_absences": json.loads(json.dumps(
                       emp.get("shift_absences", {}))),
+                  "violations": json.loads(json.dumps(
+                      violations_of(emp))),
                   "corrections": dict(emp.get("corrections", {})),
                   "leaves": json.loads(json.dumps(
                       leave_records(emp)))}
@@ -1948,6 +2108,7 @@ class Data:
         emp["night_exceptions"] = {}
         emp["day_schedules"] = {}
         emp.pop("shift_absences", None)
+        emp.pop("violations", None)
         emp["corrections"] = {}
         emp.pop("leaves", None)
         emp.pop("leave_days", None)
@@ -2036,6 +2197,8 @@ class Data:
                   "day_schedules": dict(emp.get("day_schedules", {})),
                   "shift_absences": json.loads(json.dumps(
                       emp.get("shift_absences", {}))),
+                  "violations": json.loads(json.dumps(
+                      violations_of(emp))),
                   "corrections": dict(emp.get("corrections", {})),
                   "leaves": json.loads(json.dumps(
                       leave_records(emp)))}
@@ -2050,6 +2213,7 @@ class Data:
         emp["night_exceptions"] = {}
         emp["day_schedules"] = {}
         emp.pop("shift_absences", None)
+        emp.pop("violations", None)
         emp["corrections"] = {}
         emp.pop("leaves", None)
         emp.pop("leave_days", None)
@@ -2087,6 +2251,8 @@ class Data:
             emp["day_schedules"] = dict(record.get("day_schedules", {}))
             emp["shift_absences"] = json.loads(json.dumps(
                 record.get("shift_absences", {})))
+            emp["violations"] = json.loads(json.dumps(
+                record.get("violations") or []))
             emp["corrections"] = dict(record.get("corrections", {}))
             emp["leaves"] = json.loads(json.dumps(
                 record.get("leaves") or []))
@@ -2099,6 +2265,7 @@ class Data:
             emp["night_exceptions"] = {}
             emp["day_schedules"] = {}
             emp.pop("shift_absences", None)
+            emp.pop("violations", None)
             emp["corrections"] = {}
             emp["leaves"] = json.loads(json.dumps(
                 record.get("leaves") or []))
@@ -2126,6 +2293,7 @@ class Data:
         emp["night_exceptions"] = {}
         emp["day_schedules"] = {}
         emp.pop("shift_absences", None)
+        emp.pop("violations", None)
         emp["corrections"] = {}
         emp.pop("leaves", None)
         emp.pop("leave_days", None)
@@ -2143,6 +2311,7 @@ class Data:
         self.employees[idx]["night_exceptions"] = {}
         self.employees[idx]["day_schedules"] = {}
         self.employees[idx].pop("shift_absences", None)
+        self.employees[idx].pop("violations", None)
         self.employees[idx]["corrections"] = {}
         self.employees[idx].pop("leaves", None)
         self.employees[idx].pop("leave_days", None)
@@ -3650,7 +3819,7 @@ def export_excel(employees, year, month, path):
     ws.sheet_view.rightToLeft = True
     thin = Side(style="thin", color="B0B0B0")
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
-    last_col = 2 + len(days)
+    last_col = 4 + len(days)
     ws.merge_cells(start_row=1, start_column=1, end_row=1,
                    end_column=last_col)
     title = ws.cell(row=1, column=1,
@@ -3659,7 +3828,7 @@ def export_excel(employees, year, month, path):
     title.font = Font(name="Arial", size=16, bold=True)
     title.alignment = Alignment(horizontal="center", vertical="center")
     ws.row_dimensions[1].height = 30
-    headers = ["الرقم", "الاسم"] + [str(d) for d in days]
+    headers = ["الرقم", "الاسم", "مخالفات", "خصم الشهر"] + [str(d) for d in days]
     for col, text in enumerate(headers, start=1):
         cell = ws.cell(row=2, column=col, value=text)
         cell.font = Font(name="Arial", size=12, bold=True, color="FFFFFF")
@@ -3668,7 +3837,9 @@ def export_excel(employees, year, month, path):
         cell.border = border
     ws.column_dimensions["A"].width = 10
     ws.column_dimensions["B"].width = 36
-    for col in range(3, last_col + 1):
+    ws.column_dimensions["C"].width = 12
+    ws.column_dimensions["D"].width = 14
+    for col in range(5, last_col + 1):
         ws.column_dimensions[get_column_letter(col)].width = 11
     row = 3
     for idx, emp in enumerate(employees):
@@ -3676,7 +3847,11 @@ def export_excel(employees, year, month, path):
         if not name:
             continue
         band = "DBEAFE" if (idx + 1) % 2 == 0 else "FFFFFF"
-        values = [emp_number(idx), name] + [
+        values = [emp_number(idx),
+                  ("⚠️ " + name if violation_count(emp) else name),
+                  violation_count(emp) or "—",
+                  ("%s ريال" % amount_text(deduction_total(emp)))
+                  if deduction_total(emp) else "—"] + [
             ((SYMBOL.get(emp.get("days", {}).get(str(d), ""), "")
               + ("\n" + shift_absence_text(emp, d)
                  if shift_absence_text(emp, d) else "")
@@ -3695,8 +3870,8 @@ def export_excel(employees, year, month, path):
             cell.font = Font(name="Arial", size=12,
                              bold=(col == 1))
             cell.fill = PatternFill("solid", fgColor=band)
-            if col > 2:
-                day_x = days[col - 3]
+            if col > 4:
+                day_x = days[col - 5]
                 punches_x = emp.get("punches", {}).get(str(day_x), {})
                 sup_x = supervisor_color_of(emp, day_x)
                 if punches_x.get("late1") or punches_x.get("late2"):
@@ -3719,6 +3894,32 @@ def export_excel(employees, year, month, path):
     ws.page_setup.fitToHeight = 0
     ws.sheet_properties.pageSetUpPr.fitToPage = True
     ws.print_title_rows = "1:2"
+    rep_ws = wb.create_sheet("تقارير المخالفات")
+    rep_ws.sheet_view.rightToLeft = True
+    rep_ws.column_dimensions["A"].width = 90
+    rep_ws.cell(row=1, column=1,
+                value="تقارير المخالفات والإنذارات والخصميات — شهر ((%d))"
+                % end_month).font = Font(name="Arial", size=14,
+                                         bold=True)
+    rrow, rtotal = 2, 0.0
+    for idx, emp in enumerate(employees):
+        name = emp.get("name", "").strip()
+        if not name:
+            continue
+        for item in violations_of(emp):
+            rep_ws.cell(row=rrow, column=1,
+                        value=violation_text(emp_number(idx), name,
+                                             item))
+            rrow += 1
+            if item.get("kind") == "deduction":
+                rtotal += float(item.get("amount") or 0)
+    if rrow == 2:
+        rep_ws.cell(row=2, column=1, value="لا مخالفات هذا الشهر")
+        rrow = 3
+    rep_ws.cell(row=rrow, column=1,
+                value="مجموع خصميات الشهر: %s ريال"
+                % amount_text(rtotal)).font = Font(
+                    name="Arial", size=12, bold=True)
     wb.save(path)
     return path
 
@@ -5856,6 +6057,7 @@ class Bot:
             rows.append([("📅 تحضير يوم معين", "mode:day")])
         rows.append([("➕ إضافة عامل", "add_worker"),
                      ("🔁 تغيير شفت عامل", "change_shift")])
+        rows.append([("📋 تقارير المخالفات", "violations_report")])
         if self.is_manager(chat_id):
             pending = len(self.settings.get("pending_supervisors", []))
             rows.append([("👑 المشرفون", "admin_supervisors"),
@@ -6161,6 +6363,12 @@ class Bot:
         rows.append([("🕐 نسيت تحضيره", "forgot")])
         if edit:
             rows.append([("دوام اليوم", "today_schedule")])
+            rows.append([("⚠️ مخالفة", "violation"),
+                         ("📄 إنذار", "warning")])
+            rows.append([("💸 خصم بمبلغ", "deduction")])
+            if emp is not None and violations_of(emp):
+                rows.append([("إلغاء مخالفة/خصم مسجل",
+                              "violation_cancel")])
             rows.append([("🗑 إلغاء التحضير", "cancel_attendance")])
         rows.append([("🏠 القائمة الرئيسية", "home")])
         return rows
@@ -6610,7 +6818,7 @@ class Bot:
         if text.replace("✔", "").replace("✓", "").strip() == "انتهاء":
             text = "انتهاء"
         text = {"/list": "قائمة", "/summary": "ملخص",
-                "📋 قائمة العمال": "قائمة", "📊 ملخص اليوم": "ملخص",
+                "📋 قائمة العمال": "قائمة", "📊 ملخص اليوم": "ملخص", "📋 تقارير المخالفات": "تقارير المخالفات",
                 "🏠 القائمة الرئيسية": "الرئيسية",
                 "🔄 تحديث": "تحديث",
                 "📝 تحضير جماعي ليوم": "جماعي",
@@ -7698,6 +7906,47 @@ class Bot:
                       buttons=self.main_buttons(chat_id))
             return
         if state and state.get("step") == "edit_status":
+
+            if text in VIOLATION_BUTTONS:
+                kind = VIOLATION_BUTTONS[text]
+                self.states[chat_id] = {
+                    "step": "violation_note", "kind": kind,
+                    "idx": state["idx"], "number": state["number"],
+                    "name": state["emp"]["name"], "day": state["day"],
+                    "amount": None}
+                self.send(chat_id,
+                          "%s رقم %d — %s — يوم %d:\nاكتب ملاحظة "
+                          "%s (السبب) — إلزامية:"
+                          % (text, state["number"],
+                             state["emp"]["name"], state["day"],
+                             VIOLATION_KINDS[kind]),
+                          buttons=[[("✖ إلغاء", "cancel")]])
+                return
+            if text == "إلغاء مخالفة/خصم مسجل":
+                emp = self.data.employees[state["idx"]]
+                items = violations_of(emp)
+                if not items:
+                    self.send(chat_id, "لا مخالفة مسجلة لهذا العامل.",
+                              buttons=self.status_buttons(
+                                  edit=True, emp=emp,
+                                  day=state["day"]))
+                    return
+                labels, rows = {}, []
+                for item in items:
+                    label = violation_text(state["number"],
+                                           emp["name"], item)
+                    labels[label] = item.get("id")
+                    rows.append([(label, "vcancel")])
+                rows.append([("تراجع", "vback")])
+                self.states[chat_id] = {
+                    "step": "violation_cancel_pick",
+                    "idx": state["idx"], "number": state["number"],
+                    "labels": labels}
+                self.send(chat_id,
+                          "اختر ما تريد إلغاءه من مخالفات %d — %s:"
+                          % (state["number"], emp["name"]),
+                          buttons=rows)
+                return
             if text == "🕐 نسيت تحضيره":
                 self._start_forgot(chat_id, state["idx"],
                                    state["number"], state["day"])
@@ -7908,6 +8157,86 @@ class Bot:
             self.on_change()
             self.send(chat_id, "تم التحديث ✓ حُدّث الأشخاص والأزرار.",
                       buttons=self.main_buttons(chat_id))
+            return
+
+        if text == "تقارير المخالفات":
+            self.states.pop(chat_id, None)
+            self.send(chat_id, self.violations_text(),
+                      buttons=self.more_buttons(chat_id))
+            return
+        if state and state.get("step") == "violation_note":
+            if text in ("الرئيسية", "إلغاء", "انتهاء"):
+                self.states.pop(chat_id, None)
+                self.send(chat_id, "أُلغي، لم يُسجل شيء.",
+                          buttons=self.main_buttons(chat_id))
+                return
+            note = text.strip()
+            if len(note) < 2:
+                self.send(chat_id,
+                          "⚠️ الملاحظة إلزامية: اكتب سبب %s."
+                          % VIOLATION_KINDS[state["kind"]])
+                return
+            if state["kind"] == "deduction" and \
+                    state.get("amount") is None:
+                self.states[chat_id] = dict(
+                    state, step="violation_amount", note=note)
+                self.send(chat_id,
+                          "اكتب مبلغ الخصم بالريال، مثل 150:")
+                return
+            self._apply_violation(chat_id, state, note, time_text)
+            return
+        if state and state.get("step") == "violation_amount":
+            if text in ("الرئيسية", "إلغاء", "انتهاء"):
+                self.states.pop(chat_id, None)
+                self.send(chat_id, "أُلغي، لم يُسجل شيء.",
+                          buttons=self.main_buttons(chat_id))
+                return
+            amount = parse_amount(text)
+            if amount is None:
+                self.send(chat_id,
+                          "⚠️ المبلغ غير صحيح. اكتب مبلغ الخصم "
+                          "بالريال، مثل 150:")
+                return
+            self._apply_violation(chat_id, dict(state, amount=amount),
+                                  state["note"], time_text)
+            return
+        if state and state.get("step") == "violation_cancel_pick":
+            labels = state.get("labels", {})
+            if text in ("تراجع", "الرئيسية", "إلغاء"):
+                self.states.pop(chat_id, None)
+                self.send(chat_id, "تراجعت، لم يُلغَ شيء.",
+                          buttons=self.main_buttons(chat_id))
+                return
+            if text in labels:
+                self.states[chat_id] = dict(
+                    state, step="violation_cancel_confirm",
+                    record_id=labels[text], label=text)
+                self.send(chat_id,
+                          "تأكيد إلغاء: %s؟" % text,
+                          buttons=[[("✔ تأكيد الإلغاء", "vconfirm")],
+                                   [("تراجع", "vback")]])
+                return
+            self.send(chat_id, "اختر من الأزرار ما تريد إلغاءه:")
+            return
+        if state and state.get("step") == "violation_cancel_confirm":
+            if text in ("تراجع", "الرئيسية", "إلغاء"):
+                self.states.pop(chat_id, None)
+                self.send(chat_id, "تراجعت، لم يُلغَ شيء.",
+                          buttons=self.main_buttons(chat_id))
+                return
+            if text == "✔ تأكيد الإلغاء":
+                supervisor = self.sup_name(chat_id)
+                record = self.data.cancel_violation(
+                    state["idx"], state["record_id"], by=supervisor,
+                    source="البوت — %s" % supervisor)
+                self.states.pop(chat_id, None)
+                self.on_change()
+                self.send(chat_id,
+                          ("أُلغي: %s ✓" % state["label"]) if record
+                          else "لم يعد موجوداً، لم يتغير شيء.",
+                          buttons=self.main_buttons(chat_id))
+                return
+            self.send(chat_id, "اضغط «✔ تأكيد الإلغاء» أو «تراجع».")
             return
         if text == "لم يحضروا":
             self.states.pop(chat_id, None)
@@ -8794,6 +9123,50 @@ class Bot:
         return "%s %d/%d" % (weekdays[today.weekday()], today.day,
                              today.month)
 
+
+    def _apply_violation(self, chat_id, state, note, time_text):
+        supervisor = self.sup_name(chat_id)
+        try:
+            record = self.data.add_violation(
+                state["idx"], state["day"], state["kind"], note,
+                amount=state.get("amount"), by=supervisor,
+                source="البوت — %s" % supervisor,
+                date=period_date(self.data.year, self.data.month,
+                                 state["day"]),
+                time_text=time_text)
+        except SaveError:
+            self.states.pop(chat_id, None)
+            self.send(chat_id,
+                      "⚠️ لم يُحفظ، أعد الإرسال. لم يُسجل شيء.",
+                      buttons=self.main_buttons(chat_id))
+            return
+        self.states.pop(chat_id, None)
+        if record is None:
+            self.send(chat_id,
+                      "⚠️ لم يُسجل: الملاحظة إلزامية والمبلغ "
+                      "للخصم يجب أن يكون صحيحاً.",
+                      buttons=self.main_buttons(chat_id))
+            return
+        self.on_change()
+        self.send(chat_id,
+                  "سُجّل: %s ✓" % violation_text(
+                      state["number"], state["name"], record),
+                  buttons=self.main_buttons(chat_id))
+
+    def violations_text(self):
+        today = self._today()
+        today_lines, _t = self.data.violations_report(day=today.day)
+        month_lines, total = self.data.violations_report()
+        lines = ["📋 تقارير المخالفات — %s" % self._today_label(),
+                 "اليوم: %d" % len(today_lines)]
+        lines += today_lines or ["لا مخالفات اليوم"]
+        lines.append("━━━━━━━━━━━━")
+        lines.append("الشهر كاملاً: %d" % len(month_lines))
+        lines += month_lines or ["لا مخالفات هذا الشهر"]
+        lines.append("مجموع خصميات الشهر: %s ريال"
+                     % amount_text(total))
+        return "\n".join(lines)
+
     def missing_text(self):
         """الشكل د: اقتباس لكل قسم، لم يدخلوا بعد / دخلوا ولم يكتمل."""
         day = self._today().day
@@ -9593,9 +9966,12 @@ class App(tk.Tk):
     NUM_W = 74
     NAME_W = 300
     DAY_W = 66
+    VIOL_W = 84
+    DED_W = 104
 
     def _grid_width(self):
-        return self.NUM_W + self.NAME_W + 31 * self.DAY_W
+        return (self.NUM_W + self.NAME_W + self.VIOL_W
+                + self.DED_W + 31 * self.DAY_W)
 
     def _visible_rows(self):
         query = normalize(self.search_var.get())
@@ -9639,9 +10015,16 @@ class App(tk.Tk):
         # العنوان
         headers = [(width - self.NUM_W, width, "الرقم"),
                    (width - self.NUM_W - self.NAME_W,
-                    width - self.NUM_W, "الاسم")]
+                    width - self.NUM_W, "الاسم"),
+                   (width - self.NUM_W - self.NAME_W - self.VIOL_W,
+                    width - self.NUM_W - self.NAME_W, "مخالفات"),
+                   (width - self.NUM_W - self.NAME_W - self.VIOL_W
+                    - self.DED_W,
+                    width - self.NUM_W - self.NAME_W - self.VIOL_W,
+                    "خصم الشهر")]
         for pos, day in enumerate(days):
-            x2 = width - self.NUM_W - self.NAME_W - pos * self.DAY_W
+            x2 = (width - self.NUM_W - self.NAME_W - self.VIOL_W
+                  - self.DED_W - pos * self.DAY_W)
             headers.append((x2 - self.DAY_W, x2, str(day)))
         for x1, x2, text in headers:
             canvas.create_rectangle(x1, 0, x2, self.ROW_H,
@@ -9665,17 +10048,52 @@ class App(tk.Tk):
             nx1 = nx2 - self.NAME_W
             canvas.create_rectangle(nx1, y1, nx2, y2, fill=band,
                                     outline="#D1D5DB")
-            canvas.create_text(nx2 - 8, (y1 + y2) / 2, anchor="e",
-                               text=((name + " ⏭ " +
-                                      self.data.pending_shift_note(idx))
-                                     if name and
-                                     self.data.pending_shift_note(idx)
-                                     else name if name
-                                     else "— فارغ — اضغط للإضافة"),
-                               fill="black" if name else "#9CA3AF",
-                               font=("Segoe UI", 11))
+            viol_items = violations_of(emp)
+            viol_note = ""
+            if viol_items:
+                last_v = viol_items[-1]
+                viol_note = ("⚠️ %s: %s" % (
+                    VIOLATION_KINDS[last_v["kind"]],
+                    last_v.get("note", "")))
+            name_text = name
+            if name and violation_count(emp):
+                name_text = "⚠️ " + name
+            if name and self.data.pending_shift_note(idx):
+                name_text += " ⏭ " + self.data.pending_shift_note(idx)
+            canvas.create_text(
+                nx2 - 8, (y1 + y2) / 2 - (8 if viol_note else 0),
+                anchor="e",
+                text=name_text if name
+                else "— فارغ — اضغط للإضافة",
+                fill="black" if name else "#9CA3AF",
+                font=("Segoe UI", 11))
+            if viol_note:
+                canvas.create_text(
+                    nx2 - 8, (y1 + y2) / 2 + 11, anchor="e",
+                    text=viol_note[:52], fill="#B45309",
+                    font=("Segoe UI", 8, "bold"))
+            vx2 = nx1
+            vx1 = vx2 - self.VIOL_W
+            canvas.create_rectangle(vx1, y1, vx2, y2, fill=band,
+                                    outline="#D1D5DB")
+            canvas.create_text(
+                (vx1 + vx2) / 2, (y1 + y2) / 2,
+                text=str(violation_count(emp))
+                if violation_count(emp) else "—",
+                fill="#B45309" if violation_count(emp) else "#9CA3AF",
+                font=("Segoe UI", 11, "bold"))
+            dx2 = vx1
+            dx1 = dx2 - self.DED_W
+            canvas.create_rectangle(dx1, y1, dx2, y2, fill=band,
+                                    outline="#D1D5DB")
+            canvas.create_text(
+                (dx1 + dx2) / 2, (y1 + y2) / 2,
+                text=("%s ريال" % amount_text(deduction_total(emp)))
+                if deduction_total(emp) else "—",
+                fill="#DC2626" if deduction_total(emp) else "#9CA3AF",
+                font=("Segoe UI", 11, "bold"))
             for pos, day in enumerate(days):
-                x2 = nx1 - pos * self.DAY_W
+                x2 = dx1 - pos * self.DAY_W
                 x1 = x2 - self.DAY_W
                 status = emp.get("days", {}).get(str(day), "")
                 punches_cell = emp.get("punches", {}).get(str(day), {})
@@ -9832,9 +10250,17 @@ class App(tk.Tk):
             else:
                 self._assign_dialog(idx)
             return
-        if x >= name_x1:
+        days_x1 = name_x1 - self.VIOL_W - self.DED_W
+        if x >= days_x1:
+            # عمودا المخالفات والخصم: الضغط يفتح حوار المخالفات
+            if self.data.employees[idx].get("name", "").strip():
+                today = datetime.date.today()
+                days_now = period_days(self.data.year, self.data.month)
+                self._violation_dialog(
+                    idx, today.day if today.day in days_now
+                    else days_now[-1])
             return
-        pos = int((name_x1 - x) // self.DAY_W)
+        pos = int((days_x1 - x) // self.DAY_W)
         days = period_days(self.data.year, self.data.month)
         if pos < 0 or pos >= len(days):
             return
@@ -9865,6 +10291,16 @@ class App(tk.Tk):
                          command=lambda: self._forgot_dialog(idx, day))
         menu.add_command(label="دوام اليوم",
                          command=lambda: self._today_dialog(idx, day))
+        menu.add_separator()
+        for label in ("⚠️ مخالفة", "📄 إنذار", "💸 خصم بمبلغ"):
+            menu.add_command(
+                label=label,
+                command=lambda lb=label: self._violation_dialog(
+                    idx, day, VIOLATION_BUTTONS[lb]))
+        if violations_of(emp):
+            menu.add_command(
+                label="إلغاء مخالفة/خصم مسجل",
+                command=lambda: self._violation_dialog(idx, day))
         menu.add_separator()
         menu.add_command(label="🗑 إلغاء التحضير",
                          command=lambda: self._cancel_dialog(idx, day))
@@ -10775,6 +11211,121 @@ class App(tk.Tk):
                        % (record.get("name", ""), record.get("number", ""),
                           record.get("date", "")))
 
+
+    def _violation_dialog(self, idx, day, kind=None):
+        """مخالفة/إنذار/خصم من اللوحة بملاحظة إلزامية، وإلغاء
+        مسجل بتأكيد. kind محدد من قائمة الخلية أو يُختار هنا."""
+        if self._period_locked() and not self._unlock_period():
+            return
+        emp = self.data.employees[idx]
+        win = tk.Toplevel(self)
+        win.title("المخالفات والإنذارات والخصميات")
+        win.geometry("520x560")
+        win.transient(self)
+        tk.Label(win, text="%d — %s — يوم %d"
+                 % (emp_number(idx), emp["name"], day),
+                 font=("Segoe UI", 13, "bold")).pack(pady=(12, 4))
+        kind_var = tk.StringVar(value=kind or "violation")
+        row = tk.Frame(win)
+        row.pack(pady=4)
+        for label, value in (("⚠️ مخالفة", "violation"),
+                             ("📄 إنذار", "warning"),
+                             ("💸 خصم بمبلغ", "deduction")):
+            tk.Radiobutton(row, text=label, value=value,
+                           variable=kind_var,
+                           font=("Segoe UI", 12, "bold")).pack(
+                               side="right", padx=6)
+        tk.Label(win, text="الملاحظة (السبب) — إلزامية:",
+                 font=("Segoe UI", 11, "bold")).pack(pady=(10, 2))
+        note_entry = tk.Entry(win, font=("Segoe UI", 13), width=44,
+                              justify="right")
+        note_entry.pack(padx=12)
+        tk.Label(win, text="مبلغ الخصم بالريال (للخصم فقط):",
+                 font=("Segoe UI", 11, "bold")).pack(pady=(10, 2))
+        amount_entry = tk.Entry(win, font=("Segoe UI", 13), width=18,
+                                justify="center")
+        amount_entry.pack()
+
+        def save():
+            note = note_entry.get().strip()
+            if len(note) < 2:
+                messagebox.showwarning(
+                    "المخالفات", "الملاحظة إلزامية: اكتب السبب.",
+                    parent=win)
+                return
+            amount = None
+            if kind_var.get() == "deduction":
+                amount = parse_amount(amount_entry.get())
+                if amount is None:
+                    messagebox.showwarning(
+                        "المخالفات",
+                        "المبلغ غير صحيح. اكتب مبلغ الخصم "
+                        "بالريال، مثل 150.", parent=win)
+                    return
+            try:
+                record = self.data.add_violation(
+                    idx, day, kind_var.get(), note, amount=amount,
+                    by="البرنامج", source="البرنامج",
+                    date=period_date(self.data.year, self.data.month,
+                                     day),
+                    time_text=datetime.datetime.now().strftime(
+                        "%H:%M"))
+            except SaveError:
+                messagebox.showwarning(
+                    "المخالفات", "⚠️ لم يُحفظ، أعد المحاولة.",
+                    parent=win)
+                return
+            if record is None:
+                messagebox.showwarning(
+                    "المخالفات", "لم يُسجل: تحقق من الملاحظة "
+                    "والمبلغ.", parent=win)
+                return
+            win.destroy()
+            self.refresh_grid()
+            messagebox.showinfo(
+                "المخالفات", "سُجّل: %s ✓" % violation_text(
+                    emp_number(idx), emp["name"], record))
+
+        tk.Button(win, text="تسجيل", font=("Segoe UI", 13, "bold"),
+                  command=save).pack(pady=12)
+        items = violations_of(emp)
+        if items:
+            tk.Label(win, text="المسجل هذا الشهر — اختر للإلغاء:",
+                     font=("Segoe UI", 11, "bold")).pack(pady=(6, 2))
+            box = tk.Listbox(win, font=("Segoe UI", 11), width=62,
+                             height=6)
+            box.pack(padx=12, fill="x")
+            for item in items:
+                box.insert("end", violation_text(
+                    emp_number(idx), emp["name"], item))
+
+            def cancel():
+                sel = box.curselection()
+                if not sel:
+                    messagebox.showwarning(
+                        "المخالفات", "اختر المسجل المراد إلغاؤه.",
+                        parent=win)
+                    return
+                item = items[sel[0]]
+                label = violation_text(emp_number(idx), emp["name"],
+                                       item)
+                if not messagebox.askyesno(
+                        "تأكيد الإلغاء", "تأكيد إلغاء: %s؟" % label,
+                        parent=win):
+                    return
+                self.data.cancel_violation(
+                    idx, item.get("id"), by="البرنامج",
+                    source="البرنامج")
+                win.destroy()
+                self.refresh_grid()
+                messagebox.showinfo("المخالفات",
+                                    "أُلغي: %s ✓" % label)
+
+            tk.Button(win, text="إلغاء المختار",
+                      font=("Segoe UI", 12, "bold"),
+                      command=cancel).pack(pady=8)
+        tk.Button(win, text="إغلاق", command=win.destroy).pack(pady=4)
+
     def _details_window(self):
         """تفاصيل التحضير بشكل احترافي مبسط: جدول يوم واحد،
         لكل عامل دخول وخروج كل شفت والنتيجة والتأخير والمشرف."""
@@ -10866,7 +11417,8 @@ class App(tk.Tk):
                        else "full" if status == "حاضر"
                        else "half" if status == "نصف دوام" else "")
                 entries.append((self.data.shift_of(i), tag, (
-                    emp_number(i), name,
+                    emp_number(i),
+                    ("⚠️ " + name if violation_count(emp) else name),
                     arabic_clock(punches["in1"])
                     if punches.get("in1") else "—",
                     arabic_clock(punches["out1"])
@@ -10886,6 +11438,10 @@ class App(tk.Tk):
                         shift_absence_text(emp, int(day),
                                            with_by=True),
                         self.data.pending_shift_note(i),
+                        " | ".join(violation_text(
+                            emp_number(i), name, item)
+                            for item in violations_of(
+                                emp, int(day))),
                         " | ".join(correction_text(
                             emp_number(i), name, item)
                             for item in corrections_of(emp, day)))
@@ -10904,9 +11460,13 @@ class App(tk.Tk):
                     "", "", "", "", "", "", "", ""))
                 for _shift, tag, values in group:
                     tree.insert("", "end", tags=(tag,), values=values)
+            _vlines, _vtotal = self.data.violations_report()
             totals.config(
                 text="إجمالي التأخيرات يوم %s: %d عاملاً — "
-                     "مجموعها %d دقيقة" % (day, late_count, late_minutes))
+                     "مجموعها %d دقيقة | مخالفات الشهر %d — "
+                     "مجموع خصميات الشهر %s ريال"
+                     % (day, late_count, late_minutes,
+                        len(_vlines), amount_text(_vtotal)))
 
         fill()
 
@@ -10943,6 +11503,7 @@ class App(tk.Tk):
             emp["night_exceptions"] = {}
             emp["day_schedules"] = {}
             emp.pop("shift_absences", None)
+            emp.pop("violations", None)
             emp.pop("leaves", None)
             emp.pop("leave_days", None)
             emp["exit_reasons"] = {}
