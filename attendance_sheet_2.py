@@ -47,7 +47,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "سكليف": "سكليف", "إجازة": "إجازة",
           "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.97"
+EDITION2_VERSION = "2.98"
 # ألوان مميزة لا تتكرر داخل القائمة، ولا تشبه أصفر نصف الدوام
 # ولا برتقالي التأخير حتى لا يلتبس لون المشرف بحالة العامل.
 SUPERVISOR_COLORS = ["#86EFAC", "#93C5FD", "#F9A8D4", "#C4B5FD",
@@ -6057,7 +6057,7 @@ class Bot:
             rows.append([("📅 تحضير يوم معين", "mode:day")])
         rows.append([("➕ إضافة عامل", "add_worker"),
                      ("🔁 تغيير شفت عامل", "change_shift")])
-        rows.append([("📋 تقارير المخالفات", "violations_report")])
+        rows.append([("مخالفات", "violations_menu")])
         if self.is_manager(chat_id):
             pending = len(self.settings.get("pending_supervisors", []))
             rows.append([("👑 المشرفون", "admin_supervisors"),
@@ -6072,6 +6072,13 @@ class Bot:
         return [[("تحضير بالأسماء", "names_in"),
                  ("خروج بالأسماء", "names_out")],
                 [("غياب بالأسماء", "names_absent")]]
+
+    def violations_buttons(self):
+        """قائمة «مخالفات»: إنذار، مخالفة، خصم، تقرير المخالفات."""
+        return [[("إنذار", "violations_warning"),
+                 ("مخالفة", "violations_violation")],
+                [("خصم", "violations_deduction"),
+                 ("تقرير المخالفات", "violations_report")]]
 
     def push_buttons_silent(self, exclude=None):
         """تحديث أزرار كل مشرف مرتبط برسالة صامتة بلا إشعار."""
@@ -6818,7 +6825,7 @@ class Bot:
         if text.replace("✔", "").replace("✓", "").strip() == "انتهاء":
             text = "انتهاء"
         text = {"/list": "قائمة", "/summary": "ملخص",
-                "📋 قائمة العمال": "قائمة", "📊 ملخص اليوم": "ملخص", "📋 تقارير المخالفات": "تقارير المخالفات",
+                "📋 قائمة العمال": "قائمة", "📊 ملخص اليوم": "ملخص", "📋 تقارير المخالفات": "مخالفات", "📋 مخالفات": "مخالفات",
                 "🏠 القائمة الرئيسية": "الرئيسية",
                 "🔄 تحديث": "تحديث",
                 "📝 تحضير جماعي ليوم": "جماعي",
@@ -8159,10 +8166,95 @@ class Bot:
                       buttons=self.main_buttons(chat_id))
             return
 
-        if text == "تقارير المخالفات":
-            self.states.pop(chat_id, None)
-            self.send(chat_id, self.violations_text(),
-                      buttons=self.more_buttons(chat_id))
+        if text == "مخالفات":
+            self.states[chat_id] = {"step": "violations_menu"}
+            self.send(chat_id, "مخالفات: اختر:",
+                      buttons=self.violations_buttons())
+            return
+        if state and state.get("step") == "violations_menu":
+            kinds = {"إنذار": "warning", "مخالفة": "violation",
+                     "خصم": "deduction"}
+            if text in kinds:
+                kind = kinds[text]
+                self.states[chat_id] = {
+                    "step": "violation_number", "kind": kind}
+                self.send(chat_id,
+                          "%s: أرسل رقم العامل."
+                          % VIOLATION_KINDS[kind],
+                          buttons=[[("✖ إلغاء", "cancel")]])
+                return
+            if text == "تقرير المخالفات":
+                self.send(chat_id, self.violations_text(),
+                          buttons=self.violations_buttons())
+                return
+            if text == "إلغاء":
+                self.states.pop(chat_id, None)
+                self.send(chat_id, "أُلغي، لم يُسجل شيء.",
+                          buttons=self.main_buttons(chat_id))
+                return
+            self.send(chat_id, "مخالفات: اختر:",
+                      buttons=self.violations_buttons())
+            return
+        if state and state.get("step") == "violation_number":
+            if text == "إلغاء":
+                self.states.pop(chat_id, None)
+                self.send(chat_id, "أُلغي، لم يُسجل شيء.",
+                          buttons=self.main_buttons(chat_id))
+                return
+            number = int(text) if text.isdigit() else 0
+            idx = number - NUMBER_BASE
+            emp = (self.data.employees[idx]
+                   if 0 <= idx < len(self.data.employees) else None)
+            if emp is None or not emp.get("name", "").strip():
+                self.send(chat_id,
+                          "لا يوجد عامل بهذا الرقم. أرسل رقم "
+                          "العامل الصحيح:",
+                          buttons=[[("✖ إلغاء", "cancel")]])
+                return
+            base = {"kind": state["kind"], "idx": idx,
+                    "number": number, "name": emp["name"],
+                    "day": self._today().day, "amount": None}
+            if state["kind"] == "deduction":
+                # من قائمة مخالفات: المبلغ أولاً ثم الملاحظة
+                self.states[chat_id] = dict(
+                    base, step="violation_amount_first")
+                self.send(chat_id,
+                          "خصم رقم %d — %s:\nاكتب مبلغ الخصم "
+                          "بالريال، مثل 150:"
+                          % (number, emp["name"]),
+                          buttons=[[("✖ إلغاء", "cancel")]])
+            else:
+                self.states[chat_id] = dict(
+                    base, step="violation_note")
+                self.send(chat_id,
+                          "%s رقم %d — %s — يوم %d:\nاكتب ملاحظة "
+                          "%s (السبب) — إلزامية:"
+                          % (VIOLATION_KINDS[state["kind"]], number,
+                             emp["name"], base["day"],
+                             VIOLATION_KINDS[state["kind"]]),
+                          buttons=[[("✖ إلغاء", "cancel")]])
+            return
+        if state and state.get("step") == "violation_amount_first":
+            if text == "إلغاء":
+                self.states.pop(chat_id, None)
+                self.send(chat_id, "أُلغي، لم يُسجل شيء.",
+                          buttons=self.main_buttons(chat_id))
+                return
+            amount = parse_amount(text)
+            if amount is None:
+                self.send(chat_id,
+                          "⚠️ المبلغ غير صحيح. اكتب مبلغ الخصم "
+                          "بالريال، مثل 150:",
+                          buttons=[[("✖ إلغاء", "cancel")]])
+                return
+            self.states[chat_id] = dict(
+                state, step="violation_note", amount=amount)
+            self.send(chat_id,
+                      "خصم رقم %d — %s — %s ريال:\nاكتب ملاحظة "
+                      "الخصم (السبب) — إلزامية:"
+                      % (state["number"], state["name"],
+                         amount_text(amount)),
+                      buttons=[[("✖ إلغاء", "cancel")]])
             return
         if state and state.get("step") == "violation_note":
             if text in ("الرئيسية", "إلغاء", "انتهاء"):
