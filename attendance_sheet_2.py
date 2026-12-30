@@ -24,6 +24,7 @@ import json
 import os
 import queue
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -47,7 +48,12 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "سكليف": "سكليف", "إجازة": "إجازة",
           "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "3.02"
+EDITION2_VERSION = "3.03"
+# صفحة حضور موظفين 2 داخل تلقرام (خدمة Cloudflare مجانية):
+# تتحقق من توقيع initData وصلاحية المشرف، والتسجيل يمر
+# بمنطق هذا البرنامج نفسه وحفظه المتحقق. لا توكن في الصفحة.
+WEBAPP_URL = ("https://uobwbzunqwssjsgrojyb.supabase.co"
+              "/functions/v1/mwzfeen2-attendance/")
 # ألوان مميزة لا تتكرر داخل القائمة، ولا تشبه أصفر نصف الدوام
 # ولا برتقالي التأخير حتى لا يلتبس لون المشرف بحالة العامل.
 SUPERVISOR_COLORS = ["#86EFAC", "#93C5FD", "#F9A8D4", "#C4B5FD",
@@ -4064,6 +4070,9 @@ class Bot:
         self._instance_lock_fh = None
         self._lock_retry_thread = None
         self.bot_blocked = False
+        self._webapp_results = []
+        self._webapp_lock = threading.Lock()
+        self._webapp_thread = None
 
     def _now(self):
         return (self._now_override
@@ -4242,7 +4251,11 @@ class Bot:
                 buttons.append(list(self.FIXED_ROW))
             # أزرار في كيبورد تلقرام نفسه، لا داخل الرسالة
             payload["reply_markup"] = {
-                "keyboard": [[{"text": label} for label, _ in row]
+                "keyboard": [[({"text": label,
+                                "web_app": {"url": WEBAPP_URL}}
+                               if action == "webapp"
+                               else {"text": label})
+                              for label, action in row]
                              for row in buttons],
                 "resize_keyboard": True, "is_persistent": True}
         on_sent = payload.pop("_on_sent", None)
@@ -4265,6 +4278,12 @@ class Bot:
         """صلاحية التحضير بالأسماء: مستقلة، يمنحها المدير وحده."""
         return (self.is_manager(chat_id)
                 or chat_id in self.settings.get("names_permission", []))
+
+    def has_webapp(self, chat_id):
+        """صلاحية صفحة الحضور داخل تلقرام: مستقلة يمنحها المدير
+        وحده، والمدير له أول وصول وحده حتى يمنح غيره."""
+        return (self.is_manager(chat_id)
+                or chat_id in self.settings.get("webapp_permission", []))
 
     def send_inline(self, chat_id, text, rows, on_sent=None):
         """رسالة بأزرار داخلها، تُرسل في الخلفية؛ on_sent(message_id)
@@ -6051,6 +6070,8 @@ class Bot:
                  ("المزيد ⬇", "more")]]
         if self.has_names(chat_id):
             rows.append([("تحضير+خروج بالأسماء", "names_menu")])
+        if self.has_webapp(chat_id):
+            rows.append([("📱 صفحة الحضور", "webapp")])
         return rows
 
     def more_buttons(self, chat_id=None):
@@ -6127,6 +6148,8 @@ class Bot:
                 "✓ تحضير كامل" if granted else "عادي",
                 " + ✓ بالأسماء" if self.has_names(target)
                 and not self.is_manager(target) else "")
+            if self.has_webapp(target) and not self.is_manager(target):
+                label += " + ✓ صفحة الحضور"
             lines.append(label)
             rows.append([(label, "admin_sup:%d" % i)])
         if not supervisors:
@@ -6144,25 +6167,33 @@ class Bot:
         granted = target in self.settings.get("bulk_permission", [])
         names_granted = target in self.settings.get(
             "names_permission", [])
+        webapp_granted = target in self.settings.get(
+            "webapp_permission", [])
         lines = []
         if note:
             lines.append(note)
         lines.append("👑 %s — %s" % (self.sup_name(target), target))
         if self.is_manager(target):
             lines.append("هذا أنت، المدير: صلاحية التحضير الكامل "
-                         "والتحضير بالأسماء دائماً، ولا يُلغى ربطك من هنا.")
+                         "والتحضير بالأسماء وصفحة الحضور دائماً، "
+                         "ولا يُلغى ربطك من هنا.")
             rows = [[("↩ رجوع للمشرفين", "admin_back_sup")]]
         else:
             lines.append("صلاحية التحضير الكامل: %s"
                          % ("✓ ممنوحة" if granted else "غير ممنوحة"))
             lines.append("صلاحية التحضير بالأسماء: %s"
                          % ("✓ ممنوحة" if names_granted else "غير ممنوحة"))
+            lines.append("صلاحية صفحة الحضور: %s"
+                         % ("✓ ممنوحة" if webapp_granted else "غير ممنوحة"))
             rows = [[(("🚫 سحب صلاحية التحضير الكامل" if granted
                        else "✅ منح صلاحية التحضير الكامل"),
                       "admin_toggle_bulk")],
                     [(("🚫 سحب صلاحية التحضير بالأسماء" if names_granted
                        else "✅ منح صلاحية التحضير بالأسماء"),
                       "admin_toggle_names")],
+                    [((("🚫 سحب صلاحية صفحة الحضور" if webapp_granted
+                        else "✅ منح صلاحية صفحة الحضور")),
+                      "admin_toggle_webapp")],
                     [("🔌 إلغاء الربط", "admin_unlink")],
                     [("↩ رجوع للمشرفين", "admin_back_sup")]]
         self.send(chat_id, "\n".join(lines), buttons=rows)
@@ -6252,6 +6283,24 @@ class Bot:
                     "%s صلاحية التحضير بالأسماء ✓ وحُدّثت أزراره صامتاً."
                     % action)
                 return True
+            if "صلاحية صفحة الحضور" in text and \
+                    not self.is_manager(target):
+                granted = self.settings.setdefault("webapp_permission", [])
+                if target in granted:
+                    granted.remove(target)
+                    action = "سحب"
+                else:
+                    granted.append(target)
+                    action = "منح"
+                self.save_settings()
+                self._admin_log("%s صلاحية صفحة الحضور للمشرف %s"
+                                % (action, self.sup_name(target)))
+                self._push_one_silent(target)
+                self.admin_sup_detail(
+                    chat_id, target,
+                    "%s صلاحية صفحة الحضور ✓ وحُدّثت أزراره صامتاً."
+                    % action)
+                return True
             if "صلاحية التحضير الكامل" in text and \
                     not self.is_manager(target):
                 granted = self.settings.setdefault("bulk_permission", [])
@@ -6295,6 +6344,9 @@ class Bot:
                     if c != target]
                 self.settings["names_permission"] = [
                     c for c in self.settings.get("names_permission", [])
+                    if c != target]
+                self.settings["webapp_permission"] = [
+                    c for c in self.settings.get("webapp_permission", [])
                     if c != target]
                 self.settings.get("names", {}).pop(str(target), None)
                 self.save_settings()
@@ -6678,6 +6730,539 @@ class Bot:
         rows.append([("🏠 القائمة الرئيسية", "home")])
         return rows
 
+    # ---- صفحة حضور موظفين 2 داخل تلقرام ----
+    # الخدمة تتحقق من توقيع initData وصلاحية المشرف وتستقبل
+    # العملية، والتسجيل هنا بمنطق الكشف الحالي نفسه وحفظه
+    # المتحقق بقراءة القرص: لا «تم» في الصفحة قبل تأكيدنا.
+    def webapp_config(self):
+        token = self.settings.get("token", "") or ""
+        bot_id = token.split(":", 1)[0]
+        return {
+            "bot_id": int(bot_id) if bot_id.isdigit() else 0,
+            "manager_id": self.settings.get("manager_id") or "",
+            "manager_name": self.sup_name(
+                self.settings.get("manager_id")) if self.settings.get(
+                "manager_id") else "المدير",
+            "supervisors": [{
+                "id": chat_id,
+                "name": self.sup_name(chat_id),
+                "webapp": bool(self.has_webapp(chat_id)),
+            } for chat_id in self.settings.get("supervisors", [])],
+        }
+
+    def webapp_snapshot(self, now=None):
+        """حالة اليوم لصفحة الحضور: كل عامل في صفحة واحدة
+        دخول/خروج/انتهى، من بيانات اليوم الفعلية لا المعروضة."""
+        now = now or self._now()
+        today = now.date()
+        self.data.apply_pending_shifts(now=now)
+        with self.data.period_context(today):
+            day = today.day
+            workers = []
+            for idx, emp in enumerate(self.data.employees):
+                name = emp.get("name", "").strip()
+                if not name:
+                    continue
+                shift = self.data.shift_of(idx) or 0
+                periods = self.data.effective_periods(emp, day)
+                eff_shift = 2 if len(periods) == 2 else 1
+                if today_exception_of(emp, day):
+                    shift = eff_shift
+                status = emp.get("days", {}).get(str(day), "")
+                punches = emp.get("punches", {}).get(str(day), {})
+                absences = shift_absences_of(emp, day)
+                events = Data._punch_events(punches)
+                inside = bool(events and events[-1][0] == "in")
+                entered = any(k == "in" for k, _t, _m in events)
+                late = bool(punches.get("late1") or punches.get("late2"))
+                period = 1
+                if len(periods) == 2 and (
+                        punches.get("in2") or punches.get("out1")
+                        or "morning" in absences):
+                    period = 2
+                # داخل من أمس بعد منتصف الليل: صفحة الخروج ليوم أمس
+                yesterday_inside = False
+                if not inside and now.hour < 6:
+                    days = period_days(self.data.year, self.data.month)
+                    if day in days and days.index(day) > 0:
+                        prev = days[days.index(day) - 1]
+                        yesterday_inside = self._inside(emp, prev)
+                if inside or yesterday_inside:
+                    page = "exit"
+                elif status in ("حاضر", "سكليف", "إجازة",
+                                "إجازة أسبوعية") or leave_of(emp, day):
+                    page = "done"
+                elif status == "غائب" and not (
+                        "morning" in absences
+                        and "evening" not in absences
+                        and not entered):
+                    page = "done"
+                elif entered and not self.data._punch_available(
+                        emp, day, "in"):
+                    page = "done"
+                else:
+                    page = "entry"
+                absent = bool(status == "غائب" and page == "done")
+                if page == "done":
+                    if absent:
+                        status_text = shift_absence_text(emp, day) \
+                            or "غائب اليوم"
+                        chip = "غائب"
+                    elif status:
+                        status_text = status
+                        chip = status
+                    else:
+                        status_text = "خرج"
+                        chip = "خرج"
+                elif page == "entry" and "morning" in absences:
+                    status_text = "غائب الشفت الصباحي"
+                    chip = ""
+                elif page == "entry" and today_exception_of(emp, day):
+                    status_text = today_exception_text(emp, day)
+                    chip = ""
+                else:
+                    status_text = ""
+                    chip = ""
+                in_at = punches.get("in2") or punches.get("in1") or ""
+                out_at = punches.get("out2") or punches.get("out1") or ""
+                if yesterday_inside:
+                    days = period_days(self.data.year, self.data.month)
+                    prev = days[days.index(day) - 1]
+                    prev_p = emp.get("punches", {}).get(str(prev), {})
+                    in_at = prev_p.get("in2") or prev_p.get("in1") or ""
+                workers.append({
+                    "id": emp_number(idx), "name": name,
+                    "shift": shift, "page": page, "period": period,
+                    "entered": bool(entered or yesterday_inside),
+                    "in_at": in_at, "out_at": out_at, "late": late,
+                    "absent": absent,
+                    "absent_scope": ("morning" if "morning" in absences
+                                     and "evening" not in absences
+                                     else ""),
+                    "status_text": status_text, "chip_text": chip,
+                    "day_label": "دوام أمس" if yesterday_inside else "",
+                    "early_exit": bool(
+                        page == "exit" and not yesterday_inside
+                        and self.data.early_exit(
+                            idx, day, now.strftime("%H:%M"))),
+                })
+            weekday = ["الاثنين", "الثلاثاء", "الأربعاء", "الخميس",
+                       "الجمعة", "السبت", "الأحد"][today.weekday()]
+            return {
+                "date": today.isoformat(),
+                "date_label": "%s، %d/%d/%d — كشف تحضير الأجانب"
+                              % (weekday, today.day, today.month,
+                                 today.year),
+                "workers": workers,
+                "summary": {
+                    "present": sum(1 for w in workers if w["entered"]),
+                    "late": sum(1 for w in workers if w["late"]),
+                    "missing": sum(1 for w in workers
+                                   if not w["entered"]),
+                },
+            }
+
+    def _webapp_done_store(self):
+        store = self.settings.get("webapp_done")
+        if not isinstance(store, dict):
+            store = {}
+            self.settings["webapp_done"] = store
+        return store
+
+    def apply_webapp_op(self, op, now=None):
+        """تنفيذ عملية صفحة الحضور في الخيط الرئيسي بمنطق الكشف
+        نفسه. يرجع {request_id, ok, message, undoable} ولا «تم»
+        إلا بعد حفظ متحقق بقراءة القرص."""
+        now = now or datetime.datetime.now()
+        request_id = str(op.get("request_id", ""))
+        store = self._webapp_done_store()
+        if request_id in store:
+            saved = store[request_id]
+            return {"request_id": request_id, "ok": bool(saved.get("ok")),
+                    "message": saved.get("message", ""),
+                    "undoable": bool(saved.get("undoable"))}
+        result = self._apply_webapp_op_inner(op, now)
+        record = dict(result)
+        record.update({
+            "action": op.get("action", ""),
+            "worker_id": op.get("worker_id"),
+            "supervisor_id": op.get("supervisor_id"),
+            "absent_scope": op.get("absent_scope", ""),
+            "undo_of": op.get("undo_of", ""),
+            "at_ms": int(now.timestamp() * 1000),
+        })
+        store[request_id] = record
+        while len(store) > 500:
+            store.pop(next(iter(store)), None)
+        try:
+            self.save_settings()
+        except Exception:
+            pass
+        if result.get("ok"):
+            self.on_change()
+        return {"request_id": request_id, "ok": bool(result.get("ok")),
+                "message": result.get("message", ""),
+                "undoable": bool(result.get("undoable"))}
+
+    def _apply_webapp_op_inner(self, op, now):
+        chat_id = op.get("supervisor_id")
+        if not (chat_id in self.settings.get("supervisors", [])
+                or self.is_manager(chat_id)) \
+                or not self.has_webapp(chat_id):
+            return {"ok": False,
+                    "message": "هذه الصفحة للمشرفين المصرح لهم فقط."}
+        created_ms = int(op.get("created_at_ms") or 0)
+        if created_ms and now.timestamp() * 1000 - created_ms > 10 * 60 * 1000:
+            return {"ok": False,
+                    "message": "انتهت هذه العملية قبل وصولها للبرنامج، "
+                               "فلم يُسجل شيء. أعدها من الصفحة."}
+        op_dt = (datetime.datetime.fromtimestamp(created_ms / 1000)
+                 if created_ms else now)
+        number = int(op.get("worker_id") or 0)
+        idx = number - NUMBER_BASE
+        supervisor = self.sup_name(chat_id)
+        source = "البوت — %s" % supervisor
+        action = op.get("action", "")
+        with self.data.period_context(op_dt.date()):
+            if not (0 <= idx < len(self.data.employees)) or not \
+                    self.data.employees[idx].get("name", "").strip():
+                return {"ok": False,
+                        "message": "رقم العامل %d غير موجود في الكشف."
+                                   % number}
+            emp = self.data.employees[idx]
+            name = emp["name"]
+            day = op_dt.day
+            time_text = op_dt.strftime("%H:%M")
+            try:
+                if action in ("entry", "exit"):
+                    if action == "entry" and \
+                            self.data.shift_of(idx) is None and \
+                            op.get("set_shift") in (1, 2):
+                        self.data.set_shifts(
+                            idx, int(op["set_shift"]), by=supervisor)
+                        self.data.log(
+                            "اعتماد شفت رقم %d — %s: %s من صفحة الحضور"
+                            % (number, name,
+                               "شفتان" if op["set_shift"] == 2
+                               else "شفت واحد"), source=source)
+                    kind = "in" if action == "entry" else "out"
+                    res = self.data.punch_verified(
+                        idx, kind, day, time_text, source=source,
+                        date=op_dt.date())
+                    if not res.get("ok"):
+                        return {"ok": False,
+                                "message": "لم يُسجل %s %s (%d): %s"
+                                           % ("دخول" if kind == "in"
+                                              else "خروج",
+                                              name, number,
+                                              res.get("reason", ""))}
+                    if action == "exit" and op.get("reason") and \
+                            self.data.early_exit(
+                                idx, res.get("day", day), time_text):
+                        self.data.save_exit_reason(
+                            idx, res.get("day", day),
+                            str(op["reason"])[:200], supervisor)
+                    verb = "دخول" if action == "entry" else "خروج"
+                    return {"ok": True, "undoable": True,
+                            "day": res.get("day", day),
+                            "time_text": time_text,
+                            "message": "تم تسجيل %s %s (%d) الساعة %s."
+                                       % (verb, name, number,
+                                          arabic_clock(time_text))}
+                if action == "absent":
+                    return self._webapp_absent(
+                        idx, number, name, day, op, source, op_dt)
+                if action == "undo":
+                    return self._webapp_undo(
+                        idx, number, name, op, source, now)
+            except SaveError:
+                return {"ok": False,
+                        "message": "لم يُحفظ التسجيل على القرص، "
+                                   "فلم يُسجل شيء. أعد المحاولة."}
+            return {"ok": False, "message": "إجراء غير معروف."}
+
+    def _webapp_absent(self, idx, number, name, day, op, source, op_dt):
+        scope = op.get("absent_scope") or "full"
+        time_text = op_dt.strftime("%H:%M")
+        plan, reason = self.data.absence_plan(idx, day)
+        if plan == "reject":
+            return {"ok": False,
+                    "message": "لم يُسجل غياب %s (%d): %s"
+                               % (name, number, reason)}
+        if scope in ("morning", "evening"):
+            if plan != "two":
+                return {"ok": False,
+                        "message": "لم يُسجل غياب %s (%d): دوامه "
+                                   "اليوم فترة واحدة." % (name, number)}
+            reject = self.data.shift_absence_reject(idx, day, scope)
+            if reject:
+                # دخل فعلاً في الشفت: صفحة الحضور لا تلغي دخوله
+                # من عندها؛ الإلغاء الصريح من تعديل تحضير عامل.
+                return {"ok": False,
+                        "message": "لم يُسجل غياب %s (%d): %s"
+                                   % (name, number, reject)}
+            label = self.data.mark_shift_absence(
+                idx, day, scope, source=source, time_text=time_text)
+            if not label or not self.data.verify_shift_absence_on_disk(
+                    idx, day, scope, date=op_dt.date()):
+                return {"ok": False,
+                        "message": "لم يُحفظ الغياب على القرص، "
+                                   "فلم يُسجل شيء. أعد المحاولة."}
+            return {"ok": True, "undoable": True, "day": day,
+                    "time_text": time_text,
+                    "message": "تم تسجيل %s للعامل %s (%d)."
+                               % (label, name, number)}
+        # غياب اليوم كاملاً
+        if plan == "two":
+            # شفتان: الغياب الكامل غياب الشفتين معاً، ولا يلغي
+            # دخولاً مسجلاً في أي منهما
+            for which in ("morning", "evening"):
+                reject = self.data.shift_absence_reject(idx, day, which)
+                if reject and "مكرر" not in reject:
+                    return {"ok": False,
+                            "message": "لم يُسجل غياب %s (%d): %s"
+                                       % (name, number, reject)}
+            for which in ("morning", "evening"):
+                if which not in shift_absences_of(
+                        self.data.employees[idx], day):
+                    self.data.mark_shift_absence(
+                        idx, day, which, source=source,
+                        time_text=time_text)
+            if not all(self.data.verify_shift_absence_on_disk(
+                    idx, day, which, date=op_dt.date())
+                    for which in ("morning", "evening")):
+                return {"ok": False,
+                        "message": "لم يُحفظ الغياب على القرص، "
+                                   "فلم يُسجل شيء. أعد المحاولة."}
+        else:
+            emp = self.data.employees[idx]
+            self.data.set_status(emp, day, "غائب", source=source,
+                                 number=str(number),
+                                 time_text=time_text)
+            self.data.save()
+            fresh, _fp = self.data._read_fresh()
+            year, month = Data._period_of_date(op_dt.date())
+            period = self.data._sheet2(fresh).get("periods", {}).get(
+                period_key(year, month)) or {}
+            emps = period.get("employees") or []
+            disk = emps[idx] if 0 <= idx < len(emps) else {}
+            if disk.get("days", {}).get(str(day)) != "غائب":
+                return {"ok": False,
+                        "message": "لم يُحفظ الغياب على القرص، "
+                                   "فلم يُسجل شيء. أعد المحاولة."}
+            self.data.log("غياب رقم %d — %s — يوم %d (%d/%d) — "
+                          "الساعة %s من صفحة الحضور"
+                          % (number, name, day, self.data.month,
+                             self.data.year, arabic_clock(time_text)),
+                          source=source)
+        return {"ok": True, "undoable": True, "day": day,
+                "time_text": time_text,
+                "message": "تم تسجيل غياب %s (%d) اليوم كاملاً."
+                           % (name, number)}
+
+    def _webapp_undo(self, idx, number, name, op, source, now):
+        store = self._webapp_done_store()
+        original = store.get(str(op.get("undo_of", "")))
+        if not original or not original.get("ok") \
+                or original.get("action") == "undo":
+            return {"ok": False,
+                    "message": "لا عملية صالحة للتراجع عنها."}
+        if str(original.get("supervisor_id")) != str(
+                op.get("supervisor_id")):
+            return {"ok": False,
+                    "message": "التراجع لصاحب العملية وحده."}
+        if now.timestamp() * 1000 - int(original.get("at_ms") or 0) \
+                > 10 * 60 * 1000:
+            return {"ok": False,
+                    "message": "فات وقت التراجع، عدّل من «تعديل "
+                               "تحضير عامل»."}
+        day = int(original.get("day") or now.day)
+        time_text = original.get("time_text", "")
+        emp = self.data.employees[idx]
+        punches = emp.get("punches", {}).get(str(day), {})
+        action = original.get("action")
+        if action == "entry":
+            slot = "in2" if punches.get("in2") == time_text else "in1"
+            if punches.get(slot) != time_text or \
+                    punches.get("out1") or punches.get("out2"):
+                return {"ok": False,
+                        "message": "تغيّرت حالة العامل بعد الدخول، "
+                                   "فلا تراجع تلقائياً."}
+            periods = self.data.effective_periods(emp, day)
+            which = ("evening" if slot == "in2" else
+                     "morning" if len(periods) == 2 else "noon")
+            res = self.data.cancel_attendance_verified(
+                idx, day, which, source=source)
+            if not res.get("ok"):
+                return {"ok": False, "message": res.get("reason", "")}
+            return {"ok": True, "undoable": False, "day": day,
+                    "message": "تم التراجع: أُلغي دخول %s (%d) %s."
+                               % (name, number, arabic_clock(time_text))}
+        if action == "exit":
+            slot = "out2" if punches.get("out2") == time_text else "out1"
+            if punches.get(slot) != time_text:
+                return {"ok": False,
+                        "message": "تغيّرت حالة العامل بعد الخروج، "
+                                   "فلا تراجع تلقائياً."}
+            snapshot = copy.deepcopy(emp)
+            try:
+                punches.pop(slot, None)
+                self.data._recalc_day(idx, day, source=source)
+                emp.setdefault("marked_by", {})[str(day)] = source
+                self.data.save()
+                fresh, _fp = self.data._read_fresh()
+                period = self.data._sheet2(fresh).get(
+                    "periods", {}).get(
+                    period_key(self.data.year, self.data.month)) or {}
+                emps = period.get("employees") or []
+                disk = emps[idx] if 0 <= idx < len(emps) else {}
+                if disk.get("punches", {}).get(str(day), {}).get(slot):
+                    raise SaveError("قراءة التحقق تجد الخروج باقياً")
+            except SaveError:
+                self.data.employees[idx] = snapshot
+                raise
+            self.data.log(
+                "تراجع عن خروج رقم %d — %s — يوم %d: أُلغي خروج %s "
+                "من صفحة الحضور" % (number, name, day,
+                                     arabic_clock(time_text)),
+                source=source)
+            return {"ok": True, "undoable": False, "day": day,
+                    "message": "تم التراجع: أُلغي خروج %s (%d)، "
+                               "وهو داخل الآن." % (name, number)}
+        if action == "absent":
+            scope = original.get("absent_scope") or "full"
+            if punches.get("in1") or punches.get("in2"):
+                return {"ok": False,
+                        "message": "دخل العامل بعد الغياب، "
+                                   "فلا تراجع تلقائياً."}
+            snapshot = copy.deepcopy(emp)
+            try:
+                if scope in ("morning", "evening"):
+                    store_abs = emp.get("shift_absences") or {}
+                    entry = dict(shift_absences_of(emp, day))
+                    entry.pop(scope, None)
+                    if entry:
+                        store_abs[str(day)] = entry
+                    else:
+                        store_abs.pop(str(day), None)
+                    if not store_abs:
+                        emp.pop("shift_absences", None)
+                    remaining = shift_absences_of(emp, day)
+                    emp.setdefault("days", {})[str(day)] = (
+                        "غائب" if remaining else "")
+                else:
+                    if isinstance(emp.get("shift_absences"), dict):
+                        emp["shift_absences"].pop(str(day), None)
+                        if not emp["shift_absences"]:
+                            emp.pop("shift_absences", None)
+                    emp.setdefault("days", {})[str(day)] = ""
+                    emp.setdefault("times", {}).pop(str(day), None)
+                if not emp.get("days", {}).get(str(day)):
+                    emp.setdefault("marked_by", {}).pop(str(day), None)
+                self.data.save()
+                fresh, _fp = self.data._read_fresh()
+                period = self.data._sheet2(fresh).get(
+                    "periods", {}).get(
+                    period_key(self.data.year, self.data.month)) or {}
+                emps = period.get("employees") or []
+                disk = emps[idx] if 0 <= idx < len(emps) else {}
+                if scope in ("morning", "evening"):
+                    if scope in shift_absences_of(disk, day):
+                        raise SaveError("قراءة التحقق تجد الغياب باقياً")
+                elif disk.get("days", {}).get(str(day)) == "غائب":
+                    raise SaveError("قراءة التحقق تجد الغياب باقياً")
+            except SaveError:
+                self.data.employees[idx] = snapshot
+                raise
+            self.data.log(
+                "تراجع عن غياب رقم %d — %s — يوم %d من صفحة الحضور"
+                % (number, name, day), source=source)
+            return {"ok": True, "undoable": False, "day": day,
+                    "message": "تم التراجع: أُلغي غياب %s (%d)."
+                               % (name, number)}
+        return {"ok": False, "message": "لا تراجع لهذه العملية."}
+
+    def _webapp_post(self, path, body, timeout=8):
+        req = urllib.request.Request(
+            WEBAPP_URL.rstrip("/") + path,
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def webapp_tick(self):
+        """من الخيط الرئيسي كل بضع ثوانٍ: لقطة اليوم والإعدادات
+        ونتائج العمليات إلى الخدمة في خيط خلفي، والعمليات
+        المعلقة تعود لطابور البوت فتُنفذ في الخيط الرئيسي."""
+        if not self.running:
+            return
+        secret = self.settings.get("webapp_secret", "")
+        pair_code = self.settings.get("webapp_pair_code", "")
+        if not secret and not pair_code:
+            # كود ربط مكتوب بجانب البرنامج عند الإطلاق: يرتبط
+            # وحده دون أن يكتب المدير شيئاً في الإعدادات.
+            try:
+                with open(os.path.join(BASE, "webapp_pair_code.txt"),
+                          encoding="utf-8") as fh:
+                    pair_code = fh.read().strip()
+            except OSError:
+                pair_code = ""
+        if not secret and not pair_code:
+            return
+        with self._webapp_lock:
+            if self._webapp_thread is not None and \
+                    self._webapp_thread.is_alive():
+                return
+            results = list(self._webapp_results)
+            self._webapp_results = []
+            try:
+                snapshot = self.webapp_snapshot()
+            except Exception:
+                snapshot = None
+            config = self.webapp_config()
+            self._webapp_thread = threading.Thread(
+                target=self._webapp_sync_worker,
+                args=(secret, pair_code, config, snapshot, results),
+                daemon=True)
+            self._webapp_thread.start()
+
+    def _webapp_sync_worker(self, secret, pair_code, config,
+                            snapshot, results):
+        try:
+            if pair_code:
+                if not secret:
+                    secret = secrets.token_hex(32)
+                res = self._webapp_post(
+                    "/api/pc/pair",
+                    {"code": pair_code, "secret": secret})
+                if not res.get("ok"):
+                    self.data.log(
+                        "فشل ربط صفحة الحضور: %s"
+                        % res.get("message", res.get("code", "")),
+                        source="البوت")
+                    return
+                self.settings["webapp_secret"] = secret
+                self.settings["webapp_pair_code"] = ""
+                self.save_settings()
+                try:
+                    os.remove(os.path.join(
+                        BASE, "webapp_pair_code.txt"))
+                except OSError:
+                    pass
+                self.data.log("تم ربط برنامج الكمبيوتر بصفحة الحضور",
+                              source="البوت")
+            res = self._webapp_post("/api/pc/sync", {
+                "secret": secret, "config": config,
+                "state": snapshot, "results": results})
+            for op in res.get("ops", []):
+                self.queue.put(("webapp", op))
+        except Exception:
+            # انقطاع الخدمة/النت لا يحبس البوت ولا الواجهة؛
+            # النتائج التي لم تصل تعود للطابور في المحاولة التالية
+            if results:
+                with self._webapp_lock:
+                    self._webapp_results = results + self._webapp_results
+
     def start(self):
         """بدء واحد فقط: خيط استطلاع واحد ونسخة بوت واحدة.
         إن كانت نسخة أخرى تعمل (تداخل إعادة تشغيل التحديث)
@@ -6884,6 +7469,11 @@ class Bot:
                     "منح صلاحية التحضير بالأسماء",
                 "🚫 سحب صلاحية التحضير بالأسماء":
                     "سحب صلاحية التحضير بالأسماء",
+                "✅ منح صلاحية صفحة الحضور":
+                    "منح صلاحية صفحة الحضور",
+                "🚫 سحب صلاحية صفحة الحضور":
+                    "سحب صلاحية صفحة الحضور",
+                "📱 صفحة الحضور": "صفحة الحضور",
                 "🔌 إلغاء الربط": "إلغاء الربط",
                 "✔ تأكيد إلغاء الربط": "تأكيد إلغاء الربط",
                 "✅ موافقة": "موافقة",
@@ -7290,7 +7880,9 @@ class Bot:
                        "رجوع للطلبات", "منح صلاحية التحضير الكامل",
                        "سحب صلاحية التحضير الكامل",
                        "منح صلاحية التحضير بالأسماء",
-                       "سحب صلاحية التحضير بالأسماء", "إلغاء الربط",
+                       "سحب صلاحية التحضير بالأسماء",
+                       "منح صلاحية صفحة الحضور",
+                       "سحب صلاحية صفحة الحضور", "إلغاء الربط",
                        "تأكيد إلغاء الربط", "موافقة", "رفض")
         in_admin = bool(state) and str(
             state.get("step", "")).startswith("admin_")
@@ -7310,6 +7902,18 @@ class Bot:
                 self.send(chat_id,
                           "افتح «👑 المشرفون» أو «📥 طلبات معلقة» أولاً.",
                           buttons=self.main_buttons(chat_id))
+            return
+        if text == "صفحة الحضور":
+            if not self.has_webapp(chat_id):
+                self.send(chat_id,
+                          "صفحة الحضور بصلاحية المدير فقط، "
+                          "وليست ممنوحة لك.",
+                          buttons=self.main_buttons(chat_id))
+                return
+            self.send(chat_id,
+                      "افتحها من زر «📱 صفحة الحضور» في القائمة "
+                      "الرئيسية، فتفتح داخل تلقرام.",
+                      buttons=self.main_buttons(chat_id))
             return
         if text == "الأسماء":
             if not self.has_names(chat_id):
@@ -12082,6 +12686,9 @@ class App(tk.Tk):
             if self.bot.has_names(chat_id) and \
                     not self.bot.is_manager(chat_id):
                 perm += " — ✓ صلاحية التحضير بالأسماء"
+            if self.bot.has_webapp(chat_id) and \
+                    not self.bot.is_manager(chat_id):
+                perm += " — ✓ صلاحية صفحة الحضور"
             crown = " 👑 المدير" if self.bot.is_manager(chat_id) else ""
             box.insert("end", "%s%s — %s (لونه في الكشف)%s"
                        % (label, crown, chat_id, perm))
@@ -12109,6 +12716,9 @@ class App(tk.Tk):
                 if c != chat_id]
             self.bot.settings["names_permission"] = [
                 c for c in self.bot.settings.get("names_permission", [])
+                if c != chat_id]
+            self.bot.settings["webapp_permission"] = [
+                c for c in self.bot.settings.get("webapp_permission", [])
                 if c != chat_id]
             self.bot.settings.get("names", {}).pop(str(chat_id), None)
             self.bot.save_settings()
@@ -12202,6 +12812,34 @@ class App(tk.Tk):
         tk.Button(actions, text="منح/سحب صلاحية التحضير بالأسماء",
                   command=toggle_names,
                   font=("Segoe UI", 12, "bold")).pack(side="right", padx=6)
+        def toggle_webapp():
+            selection = box.curselection()
+            if not selection or not supervisors:
+                messagebox.showwarning("المشرفون", "اختر مشرفاً من القائمة.")
+                return
+            chat_id = supervisors[selection[0]]
+            if self.bot.is_manager(chat_id):
+                messagebox.showwarning(
+                    "المشرفون", "المدير له صلاحية صفحة الحضور دائماً.")
+                return
+            label = names.get(str(chat_id)) or chat_id
+            granted = self.bot.settings.setdefault("webapp_permission", [])
+            if chat_id in granted:
+                granted.remove(chat_id)
+                action = "سحب"
+            else:
+                granted.append(chat_id)
+                action = "منح"
+            self.bot.save_settings()
+            self.data.log("%s صلاحية صفحة الحضور للمشرف %s"
+                          % (action, label))
+            self.bot.push_buttons_silent()
+            win.destroy()
+            self._supervisors_window()
+
+        tk.Button(actions, text="منح/سحب صلاحية صفحة الحضور",
+                  command=toggle_webapp,
+                  font=("Segoe UI", 12, "bold")).pack(side="right", padx=6)
         tk.Button(actions, text="✏️ تحرير الاسم", command=edit_name,
                   font=("Segoe UI", 12, "bold")).pack(side="right", padx=6)
         tk.Button(actions, text="إلغاء ربط المختار",
@@ -12277,7 +12915,7 @@ class App(tk.Tk):
         if win is None:
             return
         win.title("بوت الإصدار الثاني — الأجانب")
-        win.geometry("520x430")
+        win.geometry("520x560")
         tk.Label(win, text="توكن البوت الجديد (من BotFather):",
                  font=("Segoe UI", 12)).pack(anchor="e", padx=12, pady=(14, 2))
         token_var = tk.StringVar(value=self.bot.settings.get("token", ""))
@@ -12297,11 +12935,25 @@ class App(tk.Tk):
         tk.Label(win, text="رقمك يظهر بجانب اسمك في خانة المشرفين بعد "
                            "ربطك مشرفاً. يُحفظ في هذا الكمبيوتر فقط.",
                  font=("Segoe UI", 10)).pack(pady=(2, 0))
+        tk.Label(win, text="كود ربط صفحة الحضور (مرة واحدة عند "
+                           "تجهيزها، ثم يفرغ وحده):",
+                 font=("Segoe UI", 12)).pack(anchor="e", padx=12,
+                                             pady=(14, 2))
+        pair_var = tk.StringVar(
+            value=self.bot.settings.get("webapp_pair_code", ""))
+        tk.Entry(win, textvariable=pair_var, width=30).pack(padx=12)
+        tk.Label(win, text="حالة صفحة الحضور: %s" % (
+            "مربوطة بالبرنامج ✓"
+            if self.bot.settings.get("webapp_secret")
+            else "غير مربوطة بعد"),
+            font=("Segoe UI", 10)).pack(pady=(2, 0))
         count = len(self.bot.settings.get("supervisors", []))
         tk.Label(win, text="المشرفون المربوطون الآن: %d" % count,
                  font=("Segoe UI", 12)).pack(pady=10)
 
         def save_and_start():
+            self.bot.settings["webapp_pair_code"] = \
+                pair_var.get().strip()
             self.bot.settings["token"] = token_var.get().strip()
             self.bot.settings["code"] = code_var.get().strip()
             manager_text = manager_var.get().strip().translate(
@@ -12367,6 +13019,10 @@ class App(tk.Tk):
                     _uid = None
                     if item and item[0] in ("photo",):
                         _uid = item[5] if len(item) > 5 else None
+                    elif item and item[0] == "webapp":
+                        result = self.bot.apply_webapp_op(item[1])
+                        with self.bot._webapp_lock:
+                            self.bot._webapp_results.append(result)
                     elif item and item[0] == "cb":
                         _uid = item[6] if len(item) > 6 else None
                     elif item and item[0] not in ("ack", "photo_done"):
@@ -12456,6 +13112,14 @@ class App(tk.Tk):
                             "PDF", "لم يُجهز ملف PDF.\n%s" % payload)
             except queue.Empty:
                 pass
+            except Exception:
+                pass
+        # مزامنة صفحة الحضور كل 3 ثوانٍ تقريباً من الخيط الرئيسي
+        tick = getattr(self, "_webapp_tick_at", 0)
+        if time.time() - tick >= 3:
+            self._webapp_tick_at = time.time()
+            try:
+                self.bot.webapp_tick()
             except Exception:
                 pass
         self.after(300, self._drain_bot_queue)
