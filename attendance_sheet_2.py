@@ -49,7 +49,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "سكليف": "سكليف", "إجازة": "إجازة",
           "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "3.14"
+EDITION2_VERSION = "3.15"
 # صفحة حضور موظفين 2 داخل تلقرام (خدمة Cloudflare مجانية):
 # تتحقق من توقيع initData وصلاحية المشرف، والتسجيل يمر
 # بمنطق هذا البرنامج نفسه وحفظه المتحقق. لا توكن في الصفحة.
@@ -2979,6 +2979,20 @@ class Data:
         return bool(self.cancel_today_schedule(idx, day,
                                                source=source))
 
+    def _prev_day_open(self, emp, day):
+        """دخول أمس ما زال مفتوحاً بلا خروج؟ يرجع (يوم أمس،
+        وقت الدخول) أو None."""
+        days = period_days(self.year, self.month)
+        day = int(day)
+        if day not in days or days.index(day) == 0:
+            return None
+        prev = days[days.index(day) - 1]
+        punches = emp.get("punches", {}).get(str(prev), {})
+        events = self._punch_events(punches)
+        if events and events[-1][0] == "in":
+            return prev, events[-1][1]
+        return None
+
     def _punch_available(self, emp, day, kind):
         """هل يوجد دخول/خروج متاح على دوام اليوم الفعلي؟"""
         punches = emp.get("punches", {}).get(str(day), {})
@@ -3232,6 +3246,11 @@ class Data:
         دخول بعد فات موعده، أو محضّر غائب/إجازة."""
         emp = self.employees[idx]
         day = int(day)
+        prev_open = self._prev_day_open(emp, day)
+        if prev_open:
+            return ("داخل أصلاً منذ %s يوم %d ولم يخرج، فهذا "
+                    "دخول فوق دخول؛ سجّل خروجه عن أمس أولاً"
+                    % (arabic_clock(prev_open[1]), prev_open[0]))
         punches = emp.get("punches", {}).get(str(day), {})
         in1, out1 = punches.get("in1"), punches.get("out1")
         in2, out2 = punches.get("in2"), punches.get("out2")
@@ -3363,6 +3382,12 @@ class Data:
             punches["in1"] = emp["times"][str(day)]
         ins_before = {k: punches.get(k) for k in ("in1", "in2")
                       if punches.get(k)}
+        if kind == "in" and self._prev_day_open(emp, day):
+            # دخول فوق دخول: ما زال داخلاً من أمس بلا خروج،
+            # ولو دخل اليوم الجديد بعد منتصف الليل فلا دخول
+            # جديد حتى يُسجل خروجه عن أمس أولاً (غلطة 31/12:
+            # دخول جماعي 00:10 فوق دخول 30/12)
+            return None
         if not self._punch_available(emp, day, kind):
             # خروج بعد منتصف الليل: دوامه انتهى 12 ودخل اليوم
             # الجديد، فيُسجل خروجه على يوم دخوله أمس
