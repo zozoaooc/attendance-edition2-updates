@@ -48,7 +48,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "سكليف": "سكليف", "إجازة": "إجازة",
           "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "3.04"
+EDITION2_VERSION = "3.05"
 # صفحة حضور موظفين 2 داخل تلقرام (خدمة Cloudflare مجانية):
 # تتحقق من توقيع initData وصلاحية المشرف، والتسجيل يمر
 # بمنطق هذا البرنامج نفسه وحفظه المتحقق. لا توكن في الصفحة.
@@ -4253,11 +4253,11 @@ class Bot:
                 buttons = [row for row in buttons if row]
                 buttons.append(list(self.FIXED_ROW))
             # أزرار في كيبورد تلقرام نفسه، لا داخل الرسالة
+            # زر كيبورد web_app لا يحمل initData أبداً (قاعدة تلقرام)،
+            # فزر الصفحة نص عادي يرد البوت عليه بزر inline web_app
+            # يحمل initData الموقعة فيتحقق منها الخادم.
             payload["reply_markup"] = {
-                "keyboard": [[({"text": label,
-                                "web_app": {"url": WEBAPP_PAGE_URL}}
-                               if action == "webapp"
-                               else {"text": label})
+                "keyboard": [[{"text": label}
                               for label, action in row]
                              for row in buttons],
                 "resize_keyboard": True, "is_persistent": True}
@@ -4293,7 +4293,10 @@ class Bot:
         عند الوصول، فلا تحبس بطء الشبكة الواجهة ولا البوت."""
         payload = {"chat_id": chat_id, "text": text,
                    "reply_markup": {"inline_keyboard": [
-                       [{"text": label, "callback_data": data}
+                       [({"text": label,
+                          "web_app": {"url": WEBAPP_PAGE_URL}}
+                         if data == "webapp:open"
+                         else {"text": label, "callback_data": data})
                         for label, data in row] for row in rows]}}
         self._enqueue_api(
             "sendMessage", payload, timeout=10,
@@ -4309,7 +4312,10 @@ class Bot:
         payload = {"chat_id": chat_id, "message_id": message_id,
                    "text": text,
                    "reply_markup": {"inline_keyboard": [
-                       [{"text": label, "callback_data": data}
+                       [({"text": label,
+                          "web_app": {"url": WEBAPP_PAGE_URL}}
+                         if data == "webapp:open"
+                         else {"text": label, "callback_data": data})
                         for label, data in row] for row in rows]}}
         self._enqueue_api(
             "editMessageText", payload, timeout=10,
@@ -7913,10 +7919,10 @@ class Bot:
                           "وليست ممنوحة لك.",
                           buttons=self.main_buttons(chat_id))
                 return
-            self.send(chat_id,
-                      "افتحها من زر «📱 صفحة الحضور» في القائمة "
-                      "الرئيسية، فتفتح داخل تلقرام.",
-                      buttons=self.main_buttons(chat_id))
+            self.send_inline(
+                chat_id,
+                "اضغط الزر التالي لفتح صفحة الحضور داخل تلقرام:",
+                [[("📱 فتح صفحة الحضور", "webapp:open")]])
             return
         if text == "الأسماء":
             if not self.has_names(chat_id):
