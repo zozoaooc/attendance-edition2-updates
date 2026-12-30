@@ -16,6 +16,7 @@
 ملاحظة: لا تشغّل الإصدارين معاً في نفس الوقت على نفس البيانات،
 حتى لا يكتب أحدهما فوق تعديل الآخر.
 """
+import base64
 import calendar
 import copy
 import hashlib
@@ -48,7 +49,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "سكليف": "سكليف", "إجازة": "إجازة",
           "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "3.07"
+EDITION2_VERSION = "3.08"
 # صفحة حضور موظفين 2 داخل تلقرام (خدمة Cloudflare مجانية):
 # تتحقق من توقيع initData وصلاحية المشرف، والتسجيل يمر
 # بمنطق هذا البرنامج نفسه وحفظه المتحقق. لا توكن في الصفحة.
@@ -3986,6 +3987,94 @@ def read_card_number(image_path):
     return None
 
 
+def read_scan_frame(image_path):
+    """يقرأ الرقم المطبوع من إطار كاميرا صفحة الحضور فقط.
+
+    مرساة AZR قبل الرقم أقوى دليل وتكفي وحدها، وإلا تصويت
+    قصّات البطاقة؛ التعادل بلا فائز واضح يرجع None فتطلب
+    الصفحة تثبيت البطاقة، ولا تخمين أبداً."""
+    exe = find_tesseract()
+    if not exe:
+        raise RuntimeError("برنامج قراءة الصور Tesseract غير موجود "
+                           "على الجهاز.")
+
+    def ocr(path):
+        try:
+            result = subprocess.run(
+                [exe, path, "stdout", "--psm", "11"],
+                capture_output=True, text=True, timeout=25)
+            return result.stdout or ""
+        except Exception:
+            return ""
+
+    def anchored(text):
+        found = set()
+        for match in re.finditer(
+                r"[Aa][Zz2][RrKk]\s*[-–—]?\s*(\d{4})", text):
+            number = int(match.group(1))
+            if NUMBER_BASE <= number <= NUMBER_BASE + 99:
+                found.add(number)
+        return found
+
+    first = ocr(image_path)
+    hits = anchored(first)
+    if len(hits) == 1:
+        return hits.pop()
+    extra = []
+    try:
+        from PIL import Image, ImageOps
+        image = Image.open(image_path).convert("L")
+        width, height = image.size
+        regions = [(0, int(height * 0.45), width, height),
+                   (int(width * 0.35), int(height * 0.4), width, height),
+                   (0, int(height * 0.65), width, height)]
+        for box in regions:
+            crop = image.crop(box)
+            if crop.width < 1100:
+                ratio = min(2.0, 1100 / max(1, crop.width))
+                crop = crop.resize((int(crop.width * ratio),
+                                    int(crop.height * ratio)))
+            crop = ImageOps.autocontrast(crop)
+            tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
+            crop.save(tmp.name)
+            tmp.close()
+            extra.append(tmp.name)
+    except Exception:
+        pass
+    texts = [first]
+    try:
+        for path in extra:
+            text = ocr(path)
+            texts.append(text)
+            hits = anchored(text)
+            if len(hits) == 1:
+                return hits.pop()
+    finally:
+        for path in extra:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+    votes = {}
+    for text in texts:
+        seen = set()
+        for run in re.findall(r"\d{4,}", text):
+            for pos in range(len(run) - 3):
+                number = int(run[pos:pos + 4])
+                if NUMBER_BASE <= number <= NUMBER_BASE + 99:
+                    seen.add(number)
+        for number in seen:
+            votes[number] = votes.get(number, 0) + 1
+    if not votes:
+        return None
+    ranked = sorted(votes.items(), key=lambda kv: -kv[1])
+    if len(ranked) > 1 and ranked[0][1] == ranked[1][1]:
+        return None
+    if ranked[0][1] < 2:
+        return None
+    return ranked[0][0]
+
+
 def enhanced_card_crops(image_path):
     """قصّ أسفل الكرت حيث الرقم وتكبيره ورفع تباينه قبل القراءة."""
     try:
@@ -7009,6 +7098,8 @@ class Bot:
                                      else ""),
                     "status_text": status_text, "chip_text": chip,
                     "day_label": "دوام أمس" if yesterday_inside else "",
+                    "last_op": (self._webapp_last_op(emp, day) or {})
+                    .get("label", ""),
                     "early_exit": bool(
                         page == "exit" and not yesterday_inside
                         and self.data.early_exit(
@@ -7043,7 +7134,7 @@ class Bot:
                 "dashboard": {
                     "hourly": [{"hour": hour, "count": count}
                                for hour, count in
-                               enumerate(hourly_counts)],
+                               enumerate(hourly_counts) if count],
                     "next_exit": next_exit,
                     "inside": inside_count,
                     "done": done_count,
@@ -7081,6 +7172,15 @@ class Bot:
             return {"request_id": request_id, "ok": bool(saved.get("ok")),
                     "message": saved.get("message", ""),
                     "undoable": bool(saved.get("undoable"))}
+        if op.get("action") == "scan":
+            # المسح قراءة فقط: لا حفظ ولا سجل ولا مخزن تكرار.
+            result = self._apply_webapp_op_inner(op, now)
+            return {"request_id": request_id,
+                    "ok": bool(result.get("ok")),
+                    "message": result.get("message", ""),
+                    "undoable": False,
+                    "worker_id": result.get("worker_id"),
+                    "worker_name": result.get("worker_name", "")}
         result = self._apply_webapp_op_inner(op, now)
         record = dict(result)
         record.update({
@@ -7146,6 +7246,8 @@ class Bot:
         supervisor = self.sup_name(chat_id)
         source = "البوت — %s" % supervisor
         action = op.get("action", "")
+        if action == "scan":
+            return self._webapp_scan(op)
         with self.data.period_context(op_dt.date()):
             try:
                 if action == "note":
@@ -7206,6 +7308,9 @@ class Bot:
                             "message": "تم تسجيل %s %s (%d) الساعة %s."
                                        % (verb, name, number,
                                           arabic_clock(time_text))}
+                if action == "cancel_last":
+                    return self._webapp_cancel_last(
+                        idx, number, name, day, op, source, op_dt)
                 if action == "absent":
                     return self._webapp_absent(
                         idx, number, name, day, op, source, op_dt)
@@ -7217,6 +7322,55 @@ class Bot:
                         "message": "لم يُحفظ التسجيل على القرص، "
                                    "فلم يُسجل شيء. أعد المحاولة."}
             return {"ok": False, "message": "إجراء غير معروف."}
+
+    def _webapp_scan(self, op):
+        """قراءة رقم البطاقة المطبوع من إطار كاميرا الصفحة.
+
+        يرجع الرقم والاسم للتأكيد فقط، ولا يسجل أي حضور؛
+        التسجيل بضغطة المشرف بعد ظهور الاسم كالمعتاد."""
+        image = str(op.get("image") or "")
+        match = re.match(
+            r"data:image/(jpeg|png);base64,([A-Za-z0-9+/=]+)$", image)
+        if not match or len(image) > 450000:
+            return {"ok": False, "message": "صورة المسح غير سليمة."}
+        try:
+            raw = base64.b64decode(match.group(2), validate=True)
+        except Exception:
+            return {"ok": False, "message": "صورة المسح غير سليمة."}
+        if not raw or len(raw) > 340000:
+            return {"ok": False, "message": "صورة المسح غير سليمة."}
+        suffix = ".jpg" if match.group(1) == "jpeg" else ".png"
+        tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
+        try:
+            tmp.write(raw)
+            tmp.close()
+            try:
+                number = read_scan_frame(tmp.name)
+            except RuntimeError as exc:
+                return {"ok": False, "message": str(exc)}
+        finally:
+            try:
+                tmp.close()
+            except Exception:
+                pass
+            try:
+                os.remove(tmp.name)
+            except OSError:
+                pass
+        if not number:
+            return {"ok": False,
+                    "message": "لم يُقرأ الرقم بعد، قرّب البطاقة "
+                               "وثبّتها داخل الإطار الأخضر…"}
+        idx = number - NUMBER_BASE
+        employees = self.data.employees
+        if not (0 <= idx < len(employees)) or not \
+                employees[idx].get("name", "").strip():
+            return {"ok": False,
+                    "message": "قُرئ الرقم %d وهو غير موجود في الكشف."
+                               % number}
+        return {"ok": True, "worker_id": number,
+                "worker_name": employees[idx]["name"],
+                "message": "قُرئ الرقم %d." % number}
 
     def _webapp_note(self, number, op, supervisor, source, op_dt):
         """ملاحظة من صفحة الحضور: worker_id صفر لملاحظة اليوم
@@ -7447,6 +7601,128 @@ class Bot:
                     "message": "تم التراجع: حُذفت ملاحظة %s (%d)."
                                % (name, original_number)}
 
+    def _webapp_last_op(self, emp, day):
+        """آخر عملية مسجلة للعامل اليوم وحده: دخول أو خروج أو
+        غياب، بترتيب الشفت لا بإلغاء اليوم كاملاً."""
+        punches = emp.get("punches", {}).get(str(day), {})
+        absences = shift_absences_of(emp, day)
+        status = emp.get("days", {}).get(str(day), "")
+        if punches.get("out2"):
+            return {"kind": "punch", "slot": "out2",
+                    "label": "خروج %s" % arabic_clock(punches["out2"])}
+        if punches.get("in2"):
+            return {"kind": "punch", "slot": "in2",
+                    "label": "دخول الفترة الثانية %s"
+                             % arabic_clock(punches["in2"])}
+        if "evening" in absences:
+            return {"kind": "absence", "scope": "evening",
+                    "label": "غياب الفترة الثانية"}
+        if punches.get("out1"):
+            return {"kind": "punch", "slot": "out1",
+                    "label": "خروج %s" % arabic_clock(punches["out1"])}
+        if punches.get("in1"):
+            return {"kind": "punch", "slot": "in1",
+                    "label": "دخول %s" % arabic_clock(punches["in1"])}
+        if "morning" in absences:
+            return {"kind": "absence", "scope": "morning",
+                    "label": "غياب صباحي"}
+        if status == "غائب":
+            return {"kind": "absence", "scope": "full",
+                    "label": "غياب اليوم"}
+        if status == "حاضر":
+            return {"kind": "status", "scope": "full",
+                    "label": "حاضر كامل"}
+        return None
+
+    def _webapp_cancel_last(self, idx, number, name, day, op,
+                            source, op_dt):
+        """إلغاء آخر تحضيرة للعامل اليوم فقط وبقاء بقية يومه،
+        بحفظ متحقق بقراءة القرص، والتراجع يعيدها كما كانت."""
+        emp = self.data.employees[idx]
+        last = self._webapp_last_op(emp, day)
+        if not last:
+            return {"ok": False,
+                    "message": "لا تحضيرة مسجلة لـ%s (%d) اليوم "
+                               "لإلغائها." % (name, number)}
+        restore = {
+            "punches": copy.deepcopy(
+                emp.get("punches", {}).get(str(day), {})),
+            "status": emp.get("days", {}).get(str(day), ""),
+            "times": emp.get("times", {}).get(str(day)),
+            "absences": copy.deepcopy(shift_absences_of(emp, day)),
+            "marked_by": emp.get("marked_by", {}).get(str(day)),
+        }
+        snapshot = copy.deepcopy(emp)
+        try:
+            punches = emp.setdefault("punches", {}).setdefault(
+                str(day), {})
+            if last["kind"] == "punch":
+                punches.pop(last["slot"], None)
+                self.data._recalc_day(
+                    idx, day, source=source, clear_if_no_events=True)
+                # غياب شفت باقٍ بعد إلغاء دخول الشفت الآخر يبقى
+                if shift_absences_of(emp, day) and not \
+                        self.data._punch_events(
+                            emp.get("punches", {}).get(str(day), {})):
+                    emp.setdefault("days", {})[str(day)] = "غائب"
+            elif last["kind"] == "absence":
+                if last["scope"] in ("morning", "evening"):
+                    store_abs = emp.get("shift_absences") or {}
+                    entry = dict(shift_absences_of(emp, day))
+                    entry.pop(last["scope"], None)
+                    if entry:
+                        store_abs[str(day)] = entry
+                    else:
+                        store_abs.pop(str(day), None)
+                    if not store_abs:
+                        emp.pop("shift_absences", None)
+                    remaining = shift_absences_of(emp, day)
+                    if self.data._punch_events(punches):
+                        self.data._recalc_day(idx, day, source=source)
+                    else:
+                        emp.setdefault("days", {})[str(day)] = (
+                            "غائب" if remaining else "")
+                else:
+                    if isinstance(emp.get("shift_absences"), dict):
+                        emp["shift_absences"].pop(str(day), None)
+                        if not emp["shift_absences"]:
+                            emp.pop("shift_absences", None)
+                    emp.setdefault("days", {})[str(day)] = ""
+                    emp.setdefault("times", {}).pop(str(day), None)
+            else:  # حاضر كامل يدوي
+                emp.setdefault("days", {})[str(day)] = ""
+                emp.setdefault("times", {}).pop(str(day), None)
+            if not emp.get("days", {}).get(str(day)):
+                emp.setdefault("marked_by", {}).pop(str(day), None)
+            else:
+                emp.setdefault("marked_by", {})[str(day)] = source
+            self.data.save()
+            fresh, _fp = self.data._read_fresh()
+            period = self.data._sheet2(fresh).get(
+                "periods", {}).get(
+                period_key(self.data.year, self.data.month)) or {}
+            emps = period.get("employees") or []
+            disk = emps[idx] if 0 <= idx < len(emps) else {}
+            disk_last = self._webapp_last_op(disk, day)
+            if last["kind"] == "punch" and disk.get(
+                    "punches", {}).get(str(day), {}).get(last["slot"]):
+                raise SaveError("قراءة التحقق تجد العملية باقية")
+            if disk_last and disk_last.get("label") == last["label"] \
+                    and last["kind"] != "punch":
+                raise SaveError("قراءة التحقق تجد العملية باقية")
+        except SaveError:
+            self.data.employees[idx] = snapshot
+            raise
+        self.data.log(
+            "إلغاء آخر تحضيرة رقم %d — %s — يوم %d: أُلغي %s "
+            "من صفحة الحضور وبقيت بقية يومه"
+            % (number, name, day, last["label"]), source=source)
+        return {"ok": True, "undoable": True, "day": day,
+                "restore": restore,
+                "message": "تم إلغاء آخر تحضيرة لـ%s (%d): %s، "
+                           "وبقيت بقية يومه."
+                           % (name, number, last["label"])}
+
     def _webapp_absent(self, idx, number, name, day, op, source, op_dt):
         scope = op.get("absent_scope") or "full"
         time_text = op_dt.strftime("%H:%M")
@@ -7595,6 +7871,49 @@ class Bot:
             return {"ok": True, "undoable": False, "day": day,
                     "message": "تم التراجع: أُلغي خروج %s (%d)، "
                                "وهو داخل الآن." % (name, number)}
+        if action == "cancel_last":
+            restore = original.get("restore") or {}
+            snapshot = copy.deepcopy(emp)
+            try:
+                emp.setdefault("punches", {})[str(day)] = copy.deepcopy(
+                    restore.get("punches") or {})
+                emp.setdefault("days", {})[str(day)] = \
+                    restore.get("status") or ""
+                if restore.get("times"):
+                    emp.setdefault("times", {})[str(day)] = \
+                        restore["times"]
+                else:
+                    emp.setdefault("times", {}).pop(str(day), None)
+                absences = restore.get("absences") or {}
+                if absences:
+                    emp.setdefault("shift_absences", {})[str(day)] = \
+                        copy.deepcopy(absences)
+                elif isinstance(emp.get("shift_absences"), dict):
+                    emp["shift_absences"].pop(str(day), None)
+                    if not emp["shift_absences"]:
+                        emp.pop("shift_absences", None)
+                if restore.get("marked_by"):
+                    emp.setdefault("marked_by", {})[str(day)] = \
+                        restore["marked_by"]
+                self.data.save()
+                fresh, _fp = self.data._read_fresh()
+                period = self.data._sheet2(fresh).get(
+                    "periods", {}).get(
+                    period_key(self.data.year, self.data.month)) or {}
+                emps = period.get("employees") or []
+                disk = emps[idx] if 0 <= idx < len(emps) else {}
+                if disk.get("punches", {}).get(str(day), {}) != \
+                        (restore.get("punches") or {}):
+                    raise SaveError("قراءة التحقق لا تجد التحضيرة عائدة")
+            except SaveError:
+                self.data.employees[idx] = snapshot
+                raise
+            self.data.log(
+                "تراجع عن إلغاء آخر تحضيرة رقم %d — %s — يوم %d "
+                "من صفحة الحضور" % (number, name, day), source=source)
+            return {"ok": True, "undoable": False, "day": day,
+                    "message": "تم التراجع: عادت آخر تحضيرة "
+                               "لـ%s (%d) كما كانت." % (name, number)}
         if action == "absent":
             scope = original.get("absent_scope") or "full"
             if punches.get("in1") or punches.get("in2"):
@@ -7740,13 +8059,29 @@ class Bot:
                 "secret": secret, "config": config,
                 "state": snapshot, "results": results})
             for op in res.get("ops", []):
-                self.queue.put(("webapp", op))
+                if op.get("action") == "scan":
+                    # القراءة في خيط خلفي: لا تحبس الواجهة ولا البوت.
+                    threading.Thread(
+                        target=self._webapp_scan_worker, args=(op,),
+                        daemon=True).start()
+                else:
+                    self.queue.put(("webapp", op))
         except Exception:
             # انقطاع الخدمة/النت لا يحبس البوت ولا الواجهة؛
             # النتائج التي لم تصل تعود للطابور في المحاولة التالية
             if results:
                 with self._webapp_lock:
                     self._webapp_results = results + self._webapp_results
+
+    def _webapp_scan_worker(self, op):
+        try:
+            result = self.apply_webapp_op(op)
+        except Exception:
+            result = {"request_id": str(op.get("request_id", "")),
+                      "ok": False, "undoable": False,
+                      "message": "تعذرت قراءة البطاقة، أعد المحاولة."}
+        with self._webapp_lock:
+            self._webapp_results.append(result)
 
     def start(self):
         """بدء واحد فقط: خيط استطلاع واحد ونسخة بوت واحدة.
