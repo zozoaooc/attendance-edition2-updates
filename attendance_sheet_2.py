@@ -49,7 +49,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "سكليف": "سكليف", "إجازة": "إجازة",
           "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "3.11"
+EDITION2_VERSION = "3.12"
 # صفحة حضور موظفين 2 داخل تلقرام (خدمة Cloudflare مجانية):
 # تتحقق من توقيع initData وصلاحية المشرف، والتسجيل يمر
 # بمنطق هذا البرنامج نفسه وحفظه المتحقق. لا توكن في الصفحة.
@@ -57,7 +57,10 @@ WEBAPP_URL = ("https://uobwbzunqwssjsgrojyb.supabase.co"
               "/functions/v1/mwzfeen2-attendance/")
 # الصفحة نفسها على GitHub Pages: Supabase يخدم HTML كنص خام،
 # ونداءات الصفحة مطلقة إلى خدمة Supabase أعلاه.
-WEBAPP_PAGE_URL = "https://zozoaooc.github.io/mwzfeen2-attendance/"
+# رقم النسخة في الرابط يكسر تخزين الصفحة في جوال المشرف، فلا
+# يفتح نسخة قديمة بعد كل نشر (عيب آيفون 2026-12-30).
+WEBAPP_PAGE_URL = ("https://zozoaooc.github.io/mwzfeen2-attendance/"
+                   "?v=" + EDITION2_VERSION)
 # ألوان مميزة لا تتكرر داخل القائمة، ولا تشبه أصفر نصف الدوام
 # ولا برتقالي التأخير حتى لا يلتبس لون المشرف بحالة العامل.
 SUPERVISOR_COLORS = ["#86EFAC", "#93C5FD", "#F9A8D4", "#C4B5FD",
