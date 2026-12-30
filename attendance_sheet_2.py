@@ -48,7 +48,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "سكليف": "سكليف", "إجازة": "إجازة",
           "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "3.05"
+EDITION2_VERSION = "3.06"
 # صفحة حضور موظفين 2 داخل تلقرام (خدمة Cloudflare مجانية):
 # تتحقق من توقيع initData وصلاحية المشرف، والتسجيل يمر
 # بمنطق هذا البرنامج نفسه وحفظه المتحقق. لا توكن في الصفحة.
@@ -7229,6 +7229,25 @@ class Bot:
             except Exception:
                 snapshot = None
             config = self.webapp_config()
+            # لا نعيد إرسال الإعدادات والحالة بلا تغيير في كل
+            # مزامنة: يكفي نبض كل 10 ثوانٍ لبقاء «متصل» صادقاً،
+            # وأي تغيير أو نتيجة عملية يُرسل فوراً.
+            now_ts = time.time()
+            snap_key = json.dumps(snapshot, ensure_ascii=False,
+                                  sort_keys=True) if snapshot else ""
+            conf_key = json.dumps(config, ensure_ascii=False,
+                                  sort_keys=True)
+            heartbeat = now_ts - getattr(
+                self, "_webapp_sent_at", 0) >= 10
+            if not heartbeat and not results:
+                if snap_key == getattr(self, "_webapp_snap_key", None):
+                    snapshot = None
+                if conf_key == getattr(self, "_webapp_conf_key", None):
+                    config = None
+            self._webapp_snap_key = snap_key
+            self._webapp_conf_key = conf_key
+            if snapshot is not None or config is not None or results:
+                self._webapp_sent_at = now_ts
             self._webapp_thread = threading.Thread(
                 target=self._webapp_sync_worker,
                 args=(secret, pair_code, config, snapshot, results),
@@ -13123,9 +13142,9 @@ class App(tk.Tk):
                 pass
             except Exception:
                 pass
-        # مزامنة صفحة الحضور كل 3 ثوانٍ تقريباً من الخيط الرئيسي
+        # مزامنة صفحة الحضور كل ثانية تقريباً من الخيط الرئيسي
         tick = getattr(self, "_webapp_tick_at", 0)
-        if time.time() - tick >= 3:
+        if time.time() - tick >= 1:
             self._webapp_tick_at = time.time()
             try:
                 self.bot.webapp_tick()
