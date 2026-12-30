@@ -47,7 +47,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "سكليف": "سكليف", "إجازة": "إجازة",
           "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.98"
+EDITION2_VERSION = "2.99"
 # ألوان مميزة لا تتكرر داخل القائمة، ولا تشبه أصفر نصف الدوام
 # ولا برتقالي التأخير حتى لا يلتبس لون المشرف بحالة العامل.
 SUPERVISOR_COLORS = ["#86EFAC", "#93C5FD", "#F9A8D4", "#C4B5FD",
@@ -8580,9 +8580,8 @@ class Bot:
             self.send(chat_id, "\n".join(lines),
                       buttons=self.main_buttons(chat_id))
             return
-        # الرقم وحده: دخول مباشر لليوم (نصف دوام حتى الخروج ثم
-        # حاضر كامل) بلا صلاحية تحضير كامل — إلا في «تحضير يوم
-        # معين» فيبقى يطلب الحالة ثم اليوم كما هو
+        # الرقم وحده: تظهر الخيارات (الحالة ثم اليوم) ولا يُسجل
+        # شيء قبل الاختيار — لا دخول مباشر أبداً
         if text.isdigit():
             number = int(text)
             named = [(i, e) for i, e in enumerate(self.data.employees)
@@ -8590,13 +8589,6 @@ class Bot:
             for i, emp in named:
                 if emp_number(i) == number:
                     mode = (state or {}).get("mode", "")
-                    if mode != "day":
-                        punch_state = {"step": "punch", "kind": "in",
-                                       "count": 0}
-                        self.states[chat_id] = punch_state
-                        self._punch_number(chat_id, punch_state, number,
-                                           time_text)
-                        return
                     if self.data.shift_of(i) is None:
                         self.states[chat_id] = {
                             "step": "choose_shift", "idx": i,
