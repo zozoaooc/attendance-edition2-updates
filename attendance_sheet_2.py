@@ -48,7 +48,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "سكليف": "سكليف", "إجازة": "إجازة",
           "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "3.06"
+EDITION2_VERSION = "3.07"
 # صفحة حضور موظفين 2 داخل تلقرام (خدمة Cloudflare مجانية):
 # تتحقق من توقيع initData وصلاحية المشرف، والتسجيل يمر
 # بمنطق هذا البرنامج نفسه وحفظه المتحقق. لا توكن في الصفحة.
@@ -1109,7 +1109,7 @@ class Data:
 
     _EXTRA_KEYS = ("times", "punches", "marked_by", "night_exceptions",
                    "day_schedules", "corrections", "exit_reasons",
-                   "leaves", "leave_days", "shift_absences", "violations")
+                   "leaves", "leave_days", "shift_absences", "violations", "notes")
 
     @classmethod
     def _extra_count(cls, sheet2):
@@ -2105,6 +2105,8 @@ class Data:
                       emp.get("shift_absences", {}))),
                   "violations": json.loads(json.dumps(
                       violations_of(emp))),
+                  "notes": json.loads(json.dumps(
+                      emp.get("notes") or [])),
                   "corrections": dict(emp.get("corrections", {})),
                   "leaves": json.loads(json.dumps(
                       leave_records(emp)))}
@@ -2118,6 +2120,7 @@ class Data:
         emp["day_schedules"] = {}
         emp.pop("shift_absences", None)
         emp.pop("violations", None)
+        emp.pop("notes", None)
         emp["corrections"] = {}
         emp.pop("leaves", None)
         emp.pop("leave_days", None)
@@ -2208,6 +2211,8 @@ class Data:
                       emp.get("shift_absences", {}))),
                   "violations": json.loads(json.dumps(
                       violations_of(emp))),
+                  "notes": json.loads(json.dumps(
+                      emp.get("notes") or [])),
                   "corrections": dict(emp.get("corrections", {})),
                   "leaves": json.loads(json.dumps(
                       leave_records(emp)))}
@@ -2223,6 +2228,7 @@ class Data:
         emp["day_schedules"] = {}
         emp.pop("shift_absences", None)
         emp.pop("violations", None)
+        emp.pop("notes", None)
         emp["corrections"] = {}
         emp.pop("leaves", None)
         emp.pop("leave_days", None)
@@ -2262,6 +2268,8 @@ class Data:
                 record.get("shift_absences", {})))
             emp["violations"] = json.loads(json.dumps(
                 record.get("violations") or []))
+            emp["notes"] = json.loads(json.dumps(
+                record.get("notes") or []))
             emp["corrections"] = dict(record.get("corrections", {}))
             emp["leaves"] = json.loads(json.dumps(
                 record.get("leaves") or []))
@@ -2275,6 +2283,7 @@ class Data:
             emp["day_schedules"] = {}
             emp.pop("shift_absences", None)
             emp.pop("violations", None)
+            emp.pop("notes", None)
             emp["corrections"] = {}
             emp["leaves"] = json.loads(json.dumps(
                 record.get("leaves") or []))
@@ -2303,6 +2312,7 @@ class Data:
         emp["day_schedules"] = {}
         emp.pop("shift_absences", None)
         emp.pop("violations", None)
+        emp.pop("notes", None)
         emp["corrections"] = {}
         emp.pop("leaves", None)
         emp.pop("leave_days", None)
@@ -2321,6 +2331,7 @@ class Data:
         self.employees[idx]["day_schedules"] = {}
         self.employees[idx].pop("shift_absences", None)
         self.employees[idx].pop("violations", None)
+        self.employees[idx].pop("notes", None)
         self.employees[idx]["corrections"] = {}
         self.employees[idx].pop("leaves", None)
         self.employees[idx].pop("leave_days", None)
@@ -6759,15 +6770,116 @@ class Bot:
             } for chat_id in self.settings.get("supervisors", [])],
         }
 
+    @staticmethod
+    def _webapp_amount(value):
+        try:
+            amount = float(value or 0)
+        except (TypeError, ValueError):
+            return 0
+        return int(amount) if amount == int(amount) else amount
+
+    @staticmethod
+    def _webapp_note_items(raw):
+        """ملاحظات سليمة فقط بصيغة العقد الثابت {text,by,at}."""
+        items = []
+        if isinstance(raw, list):
+            for item in raw:
+                if not isinstance(item, dict):
+                    continue
+                text = str(item.get("text") or "").strip()
+                if not text:
+                    continue
+                items.append({
+                    "text": text,
+                    "by": str(item.get("by") or ""),
+                    "at": str(item.get("at") or ""),
+                })
+        return items
+
+    def _webapp_day_notes(self, date_iso):
+        store = self.settings.get("webapp_day_notes")
+        if not isinstance(store, dict):
+            return []
+        return self._webapp_note_items(store.get(str(date_iso)))
+
+    def _webapp_worker_detail(self, emp):
+        """تفاصيل العامل لصفحة الحضور بعقد ثابت: شهر الفترة
+        كاملاً {day,code,label}، إجازاته نصوصاً، مخالفاته
+        {kind,note,amount,date}، وملاحظاته {text,by,at}."""
+        codes = {"حاضر": "present", "غائب": "absent",
+                 "نصف دوام": "half", "تأخير": "late",
+                 "سكليف": "sick", "إجازة": "leave",
+                 "إجازة أسبوعية": "weekly_leave"}
+        month = []
+        for d in period_days(self.data.year, self.data.month):
+            status = emp.get("days", {}).get(str(d), "") or ""
+            leave = leave_of(emp, d)
+            absences = shift_absences_of(emp, d)
+            if leave:
+                code = "leave"
+                label = "إجازة %s" % (leave.get("type") or "أخرى")
+            elif status == "إجازة أسبوعية":
+                code, label = "weekly_leave", status
+            elif len(absences) == 2:
+                code, label = "absent", "غياب الشفتين"
+            elif "morning" in absences:
+                code, label = "absent_morning", "غياب الشفت الصباحي"
+            elif "evening" in absences:
+                code, label = "absent_evening", "غياب الشفت المسائي"
+            elif status in codes:
+                code, label = codes[status], status
+            elif status:
+                code, label = "other", status
+            else:
+                code, label = "empty", "لم يُسجل"
+            month.append({"day": d, "code": code, "label": label})
+        violations = []
+        for item in violations_of(emp):
+            date = str(item.get("date") or "")
+            if not date and item.get("day"):
+                try:
+                    date = period_date(
+                        self.data.year, self.data.month,
+                        int(item["day"])).isoformat()
+                except (TypeError, ValueError):
+                    date = ""
+            violations.append({
+                "kind": item.get("kind"),
+                "note": str(item.get("note") or "").strip(),
+                "amount": (self._webapp_amount(item.get("amount"))
+                           if item.get("kind") == "deduction" else 0),
+                "date": date,
+            })
+        return {
+            "month": month,
+            "leaves": [leave_text(record)
+                       for record in leave_records(emp)],
+            "violations": violations,
+            "notes": self._webapp_note_items(emp.get("notes")),
+        }
+
     def webapp_snapshot(self, now=None):
         """حالة اليوم لصفحة الحضور: كل عامل في صفحة واحدة
-        دخول/خروج/انتهى، من بيانات اليوم الفعلية لا المعروضة."""
+        دخول/خروج/انتهى، من بيانات اليوم الفعلية لا المعروضة.
+        العقد الثابت فوقها: detail لكل عامل، وdashboard
+        (دخول اليوم بالساعة، الخروج القادم، أعداد داخل/انتهى/
+        غائب/إجازة)، وcenter (إجازات ومخالفات الفترة ومجموع
+        الخصم)، وsummary_text للمشاركة، وday_notes لليوم.
+        «انتهى» في dashboard من أنهى دوامه فعلاً، فلا يشمل
+        الغائب ولا المجاز لأنهما عددان مستقلان بجانبه."""
         now = now or self._now()
         today = now.date()
         self.data.apply_pending_shifts(now=now)
         with self.data.period_context(today):
             day = today.day
             workers = []
+            hourly_counts = [0] * 24
+            inside_count = done_count = 0
+            absent_count = leave_count = 0
+            exit_ends = []
+            center_leaves = []
+            center_violations = []
+            deduction_total = 0
             for idx, emp in enumerate(self.data.employees):
                 name = emp.get("name", "").strip()
                 if not name:
@@ -6812,6 +6924,9 @@ class Bot:
                 else:
                     page = "entry"
                 absent = bool(status == "غائب" and page == "done")
+                leave_today = bool(
+                    leave_of(emp, day)
+                    or status in ("إجازة", "إجازة أسبوعية"))
                 if page == "done":
                     if absent:
                         status_text = shift_absence_text(emp, day) \
@@ -6839,6 +6954,50 @@ class Bot:
                     prev = days[days.index(day) - 1]
                     prev_p = emp.get("punches", {}).get(str(prev), {})
                     in_at = prev_p.get("in2") or prev_p.get("in1") or ""
+                # dashboard: دخول اليوم بالساعة وأعداد اليوم
+                for slot in ("in1", "in2"):
+                    parsed = parse_clock_time(punches.get(slot)) \
+                        if punches.get(slot) else None
+                    if parsed:
+                        hourly_counts[int(parsed[:2])] += 1
+                if page == "exit":
+                    inside_count += 1
+                    if yesterday_inside:
+                        days = period_days(
+                            self.data.year, self.data.month)
+                        prev = days[days.index(day) - 1]
+                        prev_periods = self.data.effective_periods(
+                            emp, prev)
+                        prev_p = emp.get("punches", {}).get(
+                            str(prev), {})
+                        pidx = 1 if len(prev_periods) > 1 and \
+                            prev_p.get("in2") else 0
+                        exit_ends.append(
+                            prev_periods[min(
+                                pidx, len(prev_periods) - 1)][1])
+                    else:
+                        pidx = 1 if len(periods) > 1 and (
+                            punches.get("in2") or period == 2) else 0
+                        exit_ends.append(
+                            periods[min(pidx, len(periods) - 1)][1])
+                if page == "done" and not absent and not leave_today:
+                    done_count += 1
+                if absent:
+                    absent_count += 1
+                if leave_today:
+                    leave_count += 1
+                detail = self._webapp_worker_detail(emp)
+                for record in leave_records(emp):
+                    center_leaves.append({
+                        "id": emp_number(idx), "name": name,
+                        "text": leave_text(record)})
+                for item in detail["violations"]:
+                    center_violations.append({
+                        "id": emp_number(idx), "name": name,
+                        "kind": item["kind"], "note": item["note"],
+                        "amount": item["amount"]})
+                    if item["kind"] == "deduction":
+                        deduction_total += item["amount"]
                 workers.append({
                     "id": emp_number(idx), "name": name,
                     "shift": shift, "page": page, "period": period,
@@ -6854,9 +7013,21 @@ class Bot:
                         page == "exit" and not yesterday_inside
                         and self.data.early_exit(
                             idx, day, now.strftime("%H:%M"))),
+                    "detail": detail,
                 })
             weekday = ["الاثنين", "الثلاثاء", "الأربعاء", "الخميس",
                        "الجمعة", "السبت", "الأحد"][today.weekday()]
+            next_exit = None
+            if exit_ends:
+                end = min(exit_ends)
+                next_exit = {
+                    "label": ("خروج الظهر" if end == 12 * 60 else
+                              "خروج الليل" if end == 24 * 60 else
+                              "الخروج القادم"),
+                    "at": "%02d:%02d" % (end // 60, end % 60),
+                    "count": sum(1 for value in exit_ends
+                                 if value == end),
+                }
             return {
                 "date": today.isoformat(),
                 "date_label": "%s، %d/%d/%d — كشف تحضير الأجانب"
@@ -6869,6 +7040,26 @@ class Bot:
                     "missing": sum(1 for w in workers
                                    if not w["entered"]),
                 },
+                "dashboard": {
+                    "hourly": [{"hour": hour, "count": count}
+                               for hour, count in
+                               enumerate(hourly_counts)],
+                    "next_exit": next_exit,
+                    "inside": inside_count,
+                    "done": done_count,
+                    "absent": absent_count,
+                    "leave": leave_count,
+                },
+                "center": {
+                    "leaves": center_leaves,
+                    "violations": center_violations,
+                    "deduction_total": self._webapp_amount(
+                        deduction_total),
+                },
+                "summary_text": self.summary_text(
+                    today=today, now=now),
+                "day_notes": self._webapp_day_notes(
+                    today.isoformat()),
             }
 
     def _webapp_done_store(self):
@@ -6898,6 +7089,8 @@ class Bot:
             "supervisor_id": op.get("supervisor_id"),
             "absent_scope": op.get("absent_scope", ""),
             "undo_of": op.get("undo_of", ""),
+            "offline": bool(op.get("offline")),
+            "client_created_at_ms": op.get("client_created_at_ms"),
             "at_ms": int(now.timestamp() * 1000),
         })
         store[request_id] = record
@@ -6920,19 +7113,54 @@ class Bot:
                 or not self.has_webapp(chat_id):
             return {"ok": False,
                     "message": "هذه الصفحة للمشرفين المصرح لهم فقط."}
-        created_ms = int(op.get("created_at_ms") or 0)
-        if created_ms and now.timestamp() * 1000 - created_ms > 10 * 60 * 1000:
+        # دون اتصال: عمر العملية حتى 12 ساعة ووقت التسجيل هو
+        # وقت إنشائها الأصلي على جهاز المشرف، لا وقت وصولها.
+        # وبغير offline يبقى الحد 10 دقائق كما كان.
+        offline = op.get("offline") is True or op.get("offline") == 1 \
+            or str(op.get("offline") or "").strip().lower() in (
+                "true", "1", "yes")
+        raw_created = (op.get("client_created_at_ms")
+                       or op.get("created_at_ms")) if offline else \
+            (op.get("created_at_ms")
+             or op.get("client_created_at_ms"))
+        try:
+            created_ms = int(raw_created or 0)
+        except (TypeError, ValueError):
+            created_ms = 0
+        limit_ms = (12 * 60 * 60 * 1000 if offline
+                    else 10 * 60 * 1000)
+        if created_ms and now.timestamp() * 1000 - created_ms \
+                > limit_ms:
             return {"ok": False,
-                    "message": "انتهت هذه العملية قبل وصولها للبرنامج، "
-                               "فلم يُسجل شيء. أعدها من الصفحة."}
+                    "message": "انتهت هذه العملية قبل وصولها للبرنامج "
+                               "(%s)، فلم يُسجل شيء. أعدها من الصفحة."
+                               % ("أقدم من 12 ساعة دون اتصال"
+                                  if offline else "أقدم من 10 دقائق")}
         op_dt = (datetime.datetime.fromtimestamp(created_ms / 1000)
                  if created_ms else now)
-        number = int(op.get("worker_id") or 0)
+        try:
+            number = int(op.get("worker_id") or 0)
+        except (TypeError, ValueError):
+            number = 0
         idx = number - NUMBER_BASE
         supervisor = self.sup_name(chat_id)
         source = "البوت — %s" % supervisor
         action = op.get("action", "")
         with self.data.period_context(op_dt.date()):
+            try:
+                if action == "note":
+                    return self._webapp_note(
+                        number, op, supervisor, source, op_dt)
+                if action == "undo":
+                    original = self._webapp_done_store().get(
+                        str(op.get("undo_of", "")))
+                    if original and original.get("action") == "note":
+                        return self._webapp_undo_note(
+                            number, op, source, op_dt)
+            except SaveError:
+                return {"ok": False,
+                        "message": "لم تُحفظ الملاحظة على القرص، "
+                                   "فلم يُسجل شيء. أعد المحاولة."}
             if not (0 <= idx < len(self.data.employees)) or not \
                     self.data.employees[idx].get("name", "").strip():
                 return {"ok": False,
@@ -6983,12 +7211,241 @@ class Bot:
                         idx, number, name, day, op, source, op_dt)
                 if action == "undo":
                     return self._webapp_undo(
-                        idx, number, name, op, source, now)
+                        idx, number, name, op, source, op_dt)
             except SaveError:
                 return {"ok": False,
                         "message": "لم يُحفظ التسجيل على القرص، "
                                    "فلم يُسجل شيء. أعد المحاولة."}
             return {"ok": False, "message": "إجراء غير معروف."}
+
+    def _webapp_note(self, number, op, supervisor, source, op_dt):
+        """ملاحظة من صفحة الحضور: worker_id صفر لملاحظة اليوم
+        (في إعدادات ملاحظات اليوم) أو رقم عامل لملاحظته (في
+        بيانات العامل نفسه)، باسم المشرف ووقت الإنشاء، وحفظ
+        متحقق بقراءة القرص قبل أي «تم»، وسجل في سجل البرنامج."""
+        text = str(op.get("note") or "").strip()
+        if not text:
+            return {"ok": False,
+                    "message": "الملاحظة فارغة، فلم يُسجل شيء."}
+        if len(text) > 500:
+            return {"ok": False,
+                    "message": "الملاحظة أطول من 500 حرف، "
+                               "فلم يُسجل شيء. اختصرها."}
+        request_id = str(op.get("request_id", "") or "")
+        note_id = ("note-%s" % request_id if request_id
+                   else "note-%s" % secrets.token_hex(8))
+        date_iso = op_dt.date().isoformat()
+        record = {"id": note_id, "text": text, "by": supervisor,
+                  "at": op_dt.isoformat(timespec="seconds"),
+                  "date": date_iso, "request_id": request_id}
+        base = {"ok": True, "undoable": True, "day": op_dt.day,
+                "time_text": op_dt.strftime("%H:%M"),
+                "note_id": note_id, "note_date": date_iso}
+        if number == 0:
+            store = self.settings.get("webapp_day_notes")
+            if not isinstance(store, dict):
+                store = {}
+                self.settings["webapp_day_notes"] = store
+            items = store.get(date_iso)
+            if not isinstance(items, list):
+                items = []
+                store[date_iso] = items
+            if any(isinstance(item, dict)
+                   and item.get("id") == note_id for item in items):
+                return dict(base, message="تم حفظ ملاحظة اليوم.")
+            previous = copy.deepcopy(store)
+            items.append(record)
+            try:
+                self.save_settings()
+                with open(BOT_FILE, encoding="utf-8") as fh:
+                    disk = json.load(fh)
+                disk_items = (disk.get("webapp_day_notes") or {}).get(
+                    date_iso) or []
+                if note_id not in [item.get("id") for item in disk_items
+                                   if isinstance(item, dict)]:
+                    raise SaveError("قراءة التحقق لا تجد ملاحظة اليوم")
+            except Exception:
+                self.settings["webapp_day_notes"] = previous
+                return {"ok": False,
+                        "message": "لم تُحفظ ملاحظة اليوم على القرص، "
+                                   "فلم يُسجل شيء. أعد المحاولة."}
+            try:
+                self.data.log(
+                    "ملاحظة يوم %s من صفحة الحضور: %s"
+                    % (date_iso, text), source=source)
+            except Exception:
+                pass
+            return dict(base, message="تم حفظ ملاحظة اليوم.")
+        idx = number - NUMBER_BASE
+        if not (0 <= idx < len(self.data.employees)) or not \
+                self.data.employees[idx].get("name", "").strip():
+            return {"ok": False,
+                    "message": "رقم العامل %d غير موجود في الكشف."
+                               % number}
+        emp = self.data.employees[idx]
+        name = emp["name"]
+        notes = emp.get("notes")
+        if not isinstance(notes, list):
+            notes = []
+            emp["notes"] = notes
+        if any(isinstance(item, dict)
+               and item.get("id") == note_id for item in notes):
+            return dict(base, message="تم حفظ ملاحظة %s (%d)."
+                        % (name, number))
+        notes.append(record)
+        try:
+            self.data.save()
+            fresh, _fp = self.data._read_fresh()
+            year, month = Data._period_of_date(op_dt.date())
+            period = self.data._sheet2(fresh).get("periods", {}).get(
+                period_key(year, month)) or {}
+            emps = period.get("employees") or []
+            disk = emps[idx] if 0 <= idx < len(emps) else {}
+            if note_id not in [item.get("id")
+                               for item in disk.get("notes") or []
+                               if isinstance(item, dict)]:
+                raise SaveError("قراءة التحقق لا تجد ملاحظة العامل")
+        except Exception:
+            emp["notes"] = [item for item in notes
+                            if not (isinstance(item, dict)
+                                    and item.get("id") == note_id)]
+            if not emp["notes"]:
+                emp.pop("notes", None)
+            return {"ok": False,
+                    "message": "لم تُحفظ ملاحظة %s (%d) على القرص، "
+                               "فلم يُسجل شيء. أعد المحاولة."
+                               % (name, number)}
+        try:
+            self.data.log(
+                "ملاحظة رقم %d — %s من صفحة الحضور: %s"
+                % (number, name, text), source=source)
+        except Exception:
+            pass
+        return dict(base, message="تم حفظ ملاحظة %s (%d)."
+                    % (name, number))
+
+    def _webapp_undo_note(self, number, op, source, now):
+        """تراجع عن ملاحظة صاحبها وحده خلال 10 دقائق من وصولها
+        للبرنامج: تُحذف من مكانها نفسه بحفظ متحقق بقراءة القرص."""
+        original = self._webapp_done_store().get(
+            str(op.get("undo_of", "")))
+        if not original or not original.get("ok") \
+                or original.get("action") != "note" \
+                or not original.get("note_id"):
+            return {"ok": False,
+                    "message": "لا ملاحظة صالحة للتراجع عنها."}
+        if str(original.get("supervisor_id")) != str(
+                op.get("supervisor_id")):
+            return {"ok": False,
+                    "message": "التراجع لصاحب العملية وحده."}
+        try:
+            original_number = int(original.get("worker_id") or 0)
+        except (TypeError, ValueError):
+            original_number = 0
+        if number != original_number:
+            return {"ok": False,
+                    "message": "رقم العامل لا يطابق صاحب الملاحظة."}
+        if now.timestamp() * 1000 - int(original.get("at_ms") or 0) \
+                > 10 * 60 * 1000:
+            return {"ok": False,
+                    "message": "فات وقت التراجع عن الملاحظة."}
+        note_id = str(original["note_id"])
+        date_iso = str(original.get("note_date") or
+                       now.date().isoformat())
+        try:
+            note_date = datetime.date.fromisoformat(date_iso)
+        except ValueError:
+            note_date = now.date()
+            date_iso = note_date.isoformat()
+        if original_number == 0:
+            store = self.settings.get("webapp_day_notes")
+            items = store.get(date_iso) if isinstance(
+                store, dict) else None
+            if not isinstance(items, list) or note_id not in [
+                    item.get("id") for item in items
+                    if isinstance(item, dict)]:
+                return {"ok": False,
+                        "message": "ملاحظة اليوم غير موجودة الآن."}
+            previous = copy.deepcopy(store)
+            store[date_iso] = [
+                item for item in items
+                if not (isinstance(item, dict)
+                        and item.get("id") == note_id)]
+            if not store[date_iso]:
+                store.pop(date_iso, None)
+            try:
+                self.save_settings()
+                with open(BOT_FILE, encoding="utf-8") as fh:
+                    disk = json.load(fh)
+                disk_items = (disk.get("webapp_day_notes") or {}).get(
+                    date_iso) or []
+                if note_id in [item.get("id") for item in disk_items
+                               if isinstance(item, dict)]:
+                    raise SaveError("قراءة التحقق تجد الملاحظة باقية")
+            except Exception:
+                self.settings["webapp_day_notes"] = previous
+                return {"ok": False,
+                        "message": "لم يُحفظ التراجع عن ملاحظة اليوم "
+                                   "على القرص. أعد المحاولة."}
+            try:
+                self.data.log(
+                    "تراجع عن ملاحظة يوم %s من صفحة الحضور" % date_iso,
+                    source=source)
+            except Exception:
+                pass
+            return {"ok": True, "undoable": False,
+                    "day": note_date.day,
+                    "message": "تم التراجع: حُذفت ملاحظة اليوم."}
+        idx = original_number - NUMBER_BASE
+        with self.data.period_context(note_date):
+            if not (0 <= idx < len(self.data.employees)):
+                return {"ok": False,
+                        "message": "رقم العامل %d غير موجود في الكشف."
+                                   % original_number}
+            emp = self.data.employees[idx]
+            name = emp.get("name", "")
+            notes = emp.get("notes")
+            if not isinstance(notes, list) or note_id not in [
+                    item.get("id") for item in notes
+                    if isinstance(item, dict)]:
+                return {"ok": False,
+                        "message": "ملاحظة %s (%d) غير موجودة الآن."
+                                   % (name, original_number)}
+            previous_notes = copy.deepcopy(notes)
+            emp["notes"] = [
+                item for item in notes
+                if not (isinstance(item, dict)
+                        and item.get("id") == note_id)]
+            if not emp["notes"]:
+                emp.pop("notes", None)
+            try:
+                self.data.save()
+                fresh, _fp = self.data._read_fresh()
+                year, month = Data._period_of_date(note_date)
+                period = self.data._sheet2(fresh).get(
+                    "periods", {}).get(period_key(year, month)) or {}
+                emps = period.get("employees") or []
+                disk = emps[idx] if 0 <= idx < len(emps) else {}
+                if note_id in [item.get("id")
+                               for item in disk.get("notes") or []
+                               if isinstance(item, dict)]:
+                    raise SaveError("قراءة التحقق تجد الملاحظة باقية")
+            except Exception:
+                emp["notes"] = previous_notes
+                return {"ok": False,
+                        "message": "لم يُحفظ التراجع عن ملاحظة %s (%d) "
+                                   "على القرص. أعد المحاولة."
+                                   % (name, original_number)}
+            try:
+                self.data.log(
+                    "تراجع عن ملاحظة رقم %d — %s من صفحة الحضور"
+                    % (original_number, name), source=source)
+            except Exception:
+                pass
+            return {"ok": True, "undoable": False,
+                    "day": note_date.day,
+                    "message": "تم التراجع: حُذفت ملاحظة %s (%d)."
+                               % (name, original_number)}
 
     def _webapp_absent(self, idx, number, name, day, op, source, op_dt):
         scope = op.get("absent_scope") or "full"
@@ -10017,8 +10474,9 @@ class Bot:
                    "\n".join(groups[end_min])))
         return "\n".join(lines)
 
-    def summary_text(self):
-        today = self._today()
+    def summary_text(self, today=None, now=None):
+        today = today or self._today()
+        now = now or self._now()
         day = today.day
         days = period_days(self.data.year, self.data.month)
         if day not in days:
@@ -10039,7 +10497,6 @@ class Bot:
             elif status in counts:
                 counts[status] += 1
             elif not status:
-                now = self._now()
                 if today_exception_of(emp, day) and (
                         now.hour * 60 + now.minute
                         < self.data.effective_periods(emp, day)[0][0]):
@@ -10090,6 +10547,12 @@ class Bot:
             lines += ["%d %s — دخل %s" % (
                 emp_number(i), emp["name"], arabic_clock(t))
                 for i, emp, t in no_exit]
+        day_notes = self._webapp_day_notes(today.isoformat())
+        if day_notes:
+            lines.append("━━━━━━━━━━━━")
+            lines.append("ملاحظات اليوم:")
+            lines += ["- %s — %s" % (item["text"], item["by"])
+                      for item in day_notes]
         return chr(10).join(lines)
 
 
@@ -12266,6 +12729,7 @@ class App(tk.Tk):
             emp["day_schedules"] = {}
             emp.pop("shift_absences", None)
             emp.pop("violations", None)
+            emp.pop("notes", None)
             emp.pop("leaves", None)
             emp.pop("leave_days", None)
             emp["exit_reasons"] = {}
