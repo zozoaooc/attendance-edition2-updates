@@ -49,7 +49,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "سكليف": "سكليف", "إجازة": "إجازة",
           "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "3.08"
+EDITION2_VERSION = "3.09"
 # صفحة حضور موظفين 2 داخل تلقرام (خدمة Cloudflare مجانية):
 # تتحقق من توقيع initData وصلاحية المشرف، والتسجيل يمر
 # بمنطق هذا البرنامج نفسه وحفظه المتحقق. لا توكن في الصفحة.
@@ -7188,6 +7188,8 @@ class Bot:
             "worker_id": op.get("worker_id"),
             "supervisor_id": op.get("supervisor_id"),
             "absent_scope": op.get("absent_scope", ""),
+            "worker_ids": op.get("worker_ids") or [],
+            "bulk_action": op.get("bulk_action", ""),
             "undo_of": op.get("undo_of", ""),
             "offline": bool(op.get("offline")),
             "client_created_at_ms": op.get("client_created_at_ms"),
@@ -7253,12 +7255,18 @@ class Bot:
                 if action == "note":
                     return self._webapp_note(
                         number, op, supervisor, source, op_dt)
+                if action == "bulk":
+                    return self._webapp_bulk(
+                        op, supervisor, source, op_dt, now)
                 if action == "undo":
                     original = self._webapp_done_store().get(
                         str(op.get("undo_of", "")))
                     if original and original.get("action") == "note":
                         return self._webapp_undo_note(
                             number, op, source, op_dt)
+                    if original and original.get("action") == "bulk":
+                        return self._webapp_undo_bulk(
+                            op, source, op_dt, now)
             except SaveError:
                 return {"ok": False,
                         "message": "لم تُحفظ الملاحظة على القرص، "
@@ -7322,6 +7330,164 @@ class Bot:
                         "message": "لم يُحفظ التسجيل على القرص، "
                                    "فلم يُسجل شيء. أعد المحاولة."}
             return {"ok": False, "message": "إجراء غير معروف."}
+
+    @staticmethod
+    def _webapp_day_snapshot(emp, day):
+        return {
+            "punches": copy.deepcopy(
+                emp.get("punches", {}).get(str(day), {})),
+            "status": emp.get("days", {}).get(str(day), ""),
+            "times": emp.get("times", {}).get(str(day)),
+            "absences": copy.deepcopy(shift_absences_of(emp, day)),
+            "marked_by": emp.get("marked_by", {}).get(str(day)),
+        }
+
+    @staticmethod
+    def _webapp_day_restore(emp, day, restore):
+        emp.setdefault("punches", {})[str(day)] = copy.deepcopy(
+            restore.get("punches") or {})
+        emp.setdefault("days", {})[str(day)] = \
+            restore.get("status") or ""
+        if restore.get("times"):
+            emp.setdefault("times", {})[str(day)] = restore["times"]
+        else:
+            emp.setdefault("times", {}).pop(str(day), None)
+        absences = restore.get("absences") or {}
+        if absences:
+            emp.setdefault("shift_absences", {})[str(day)] = \
+                copy.deepcopy(absences)
+        elif isinstance(emp.get("shift_absences"), dict):
+            emp["shift_absences"].pop(str(day), None)
+            if not emp["shift_absences"]:
+                emp.pop("shift_absences", None)
+        if restore.get("marked_by"):
+            emp.setdefault("marked_by", {})[str(day)] = \
+                restore["marked_by"]
+        else:
+            emp.setdefault("marked_by", {}).pop(str(day), None)
+
+    def _webapp_bulk(self, op, supervisor, source, op_dt, now):
+        """تحضير جماعي من الصفحة: مجموعة عمال وإجراء واحد
+        (دخول/خروج/غياب) بتأكيد واحد، وكل عامل بمنطق الكشف
+        نفسه وحفظه المتحقق، والتراجع جماعي يعيد كل عامل كما
+        كان قبل العملية. لا «تم» إلا بعد حفظ من سُجل فعلاً."""
+        bulk_action = op.get("bulk_action", "")
+        if bulk_action not in ("entry", "exit", "absent"):
+            return {"ok": False, "message": "إجراء جماعي غير معروف."}
+        ids = []
+        for raw in op.get("worker_ids") or []:
+            try:
+                number = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if 1001 <= number <= 1100 and number not in ids:
+                ids.append(number)
+        if not ids:
+            return {"ok": False,
+                    "message": "لم يُحدد أي عامل للتحضير الجماعي."}
+        if len(ids) > 100:
+            return {"ok": False,
+                    "message": "المجموعة أكبر من 100 عامل."}
+        day = op_dt.day
+        restore = {}
+        done, failed = [], []
+        for number in ids:
+            idx = number - NUMBER_BASE
+            if not (0 <= idx < len(self.data.employees)) or not \
+                    self.data.employees[idx].get("name", "").strip():
+                failed.append("%d: غير موجود في الكشف" % number)
+                continue
+            restore[str(number)] = self._webapp_day_snapshot(
+                self.data.employees[idx], day)
+            sub = dict(op)
+            sub.update({"action": bulk_action, "worker_id": number,
+                        "worker_ids": [], "bulk_action": "",
+                        "absent_scope": "full"
+                        if bulk_action == "absent" else ""})
+            result = self._apply_webapp_op_inner(sub, now)
+            if result.get("ok"):
+                done.append(number)
+            else:
+                restore.pop(str(number), None)
+                failed.append("%s (%d): %s" % (
+                    self.data.employees[idx]["name"], number,
+                    result.get("message", "لم يُسجل")))
+        verb = {"entry": "دخول", "exit": "خروج",
+                "absent": "غياب"}[bulk_action]
+        if not done:
+            return {"ok": False,
+                    "message": "لم يُسجل %s أي عامل: %s"
+                               % (verb, "؛ ".join(failed[:4]))}
+        self.data.log(
+            "تحضير جماعي من صفحة الحضور: %s %d عامل يوم %d (%d/%d)"
+            % (verb, len(done), day, self.data.month,
+               self.data.year), source=source)
+        message = "تم تسجيل %s %d عاملاً جماعياً الساعة %s." % (
+            verb, len(done),
+            arabic_clock(op_dt.strftime("%H:%M")))
+        if failed:
+            message += " ولم يُسجل %d: %s" % (
+                len(failed), "؛ ".join(failed[:4]))
+        return {"ok": True, "undoable": True, "day": day,
+                "time_text": op_dt.strftime("%H:%M"),
+                "bulk_restore": restore, "bulk_done": done,
+                "message": message[:480]}
+
+    def _webapp_undo_bulk(self, op, source, op_dt, now):
+        """تراجع جماعي: يعيد كل عامل سُجل في العملية الجماعية
+        إلى حالته قبلها، بحفظ متحقق بقراءة القرص."""
+        original = self._webapp_done_store().get(
+            str(op.get("undo_of", "")))
+        if not original or not original.get("ok") \
+                or original.get("action") != "bulk" \
+                or not original.get("bulk_restore"):
+            return {"ok": False,
+                    "message": "لا عملية جماعية صالحة للتراجع عنها."}
+        if str(original.get("supervisor_id")) != str(
+                op.get("supervisor_id")):
+            return {"ok": False,
+                    "message": "التراجع لصاحب العملية وحده."}
+        if now.timestamp() * 1000 - int(original.get("at_ms") or 0) \
+                > 10 * 60 * 1000:
+            return {"ok": False,
+                    "message": "فات وقت التراجع الجماعي، عدّل من "
+                               "«تعديل تحضير عامل»."}
+        day = int(original.get("day") or op_dt.day)
+        restore = original["bulk_restore"]
+        snapshots = {}
+        try:
+            for raw, snap in restore.items():
+                idx = int(raw) - NUMBER_BASE
+                if not (0 <= idx < len(self.data.employees)):
+                    continue
+                snapshots[idx] = copy.deepcopy(
+                    self.data.employees[idx])
+                self._webapp_day_restore(
+                    self.data.employees[idx], day, snap)
+            self.data.save()
+            fresh, _fp = self.data._read_fresh()
+            year, month = Data._period_of_date(op_dt.date())
+            period = self.data._sheet2(fresh).get(
+                "periods", {}).get(period_key(year, month)) or {}
+            emps = period.get("employees") or []
+            for raw, snap in restore.items():
+                idx = int(raw) - NUMBER_BASE
+                disk = emps[idx] if 0 <= idx < len(emps) else {}
+                if disk.get("punches", {}).get(str(day), {}) != \
+                        (snap.get("punches") or {}) or \
+                        disk.get("days", {}).get(str(day), "") != \
+                        (snap.get("status") or ""):
+                    raise SaveError("قراءة التحقق لا تجد العودة")
+        except SaveError:
+            for idx, snap in snapshots.items():
+                self.data.employees[idx] = snap
+            raise
+        self.data.log(
+            "تراجع جماعي من صفحة الحضور: عاد %d عاملاً كما كانوا "
+            "يوم %d" % (len(restore), day), source=source)
+        return {"ok": True, "undoable": False, "day": day,
+                "message": "تم التراجع الجماعي: عاد %d عاملاً "
+                           "كما كانوا قبل العملية." % len(restore)}
 
     def _webapp_scan(self, op):
         """قراءة رقم البطاقة المطبوع من إطار كاميرا الصفحة.
