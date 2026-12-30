@@ -47,7 +47,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "سكليف": "سكليف", "إجازة": "إجازة",
           "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "3.00"
+EDITION2_VERSION = "3.01"
 # ألوان مميزة لا تتكرر داخل القائمة، ولا تشبه أصفر نصف الدوام
 # ولا برتقالي التأخير حتى لا يلتبس لون المشرف بحالة العامل.
 SUPERVISOR_COLORS = ["#86EFAC", "#93C5FD", "#F9A8D4", "#C4B5FD",
@@ -6653,11 +6653,28 @@ class Bot:
                   buttons=self.main_buttons(chat_id))
         return result
 
-    def day_buttons(self):
+    # الشكل 1 المعتمد: نقطة ملونة بجانب رقم اليوم حسب حالة العامل
+    DAY_DOTS = {"حاضر": "🟢", "غائب": "🔴", "نصف دوام": "🟡",
+                "تأخير": "🟡", "إجازة": "🔵", "إجازة أسبوعية": "🔵",
+                "سكليف": "🔵", "": "⚪"}
+
+    def day_buttons(self, emp=None):
         days = period_days(self.data.year, self.data.month)
-        rows = [[("📅 اليوم", "day:today")]]
-        for i in range(0, len(days), 6):
-            rows.append([(str(d), "day:%d" % d) for d in days[i:i + 6]])
+        if emp is None:  # اختيار يوم بلا عامل محدد: كما كان
+            rows = [[("📅 اليوم", "day:today")]]
+            for i in range(0, len(days), 6):
+                rows.append([(str(d), "day:%d" % d)
+                             for d in days[i:i + 6]])
+        else:
+            statuses = emp.get("days", {}) or {}
+            def dot(d):
+                return self.DAY_DOTS.get(
+                    statuses.get(str(d), "") or "", "⚪")
+            rows = [[("%s اليوم" % dot(self._today().day),
+                      "day:today")]]
+            for i in range(0, len(days), 6):
+                rows.append([("%s %d" % (dot(d), d), "day:%d" % d)
+                             for d in days[i:i + 6]])
         rows.append([("🏠 القائمة الرئيسية", "home")])
         return rows
 
@@ -6826,6 +6843,8 @@ class Bot:
         # الأرقام العربية ٠١٢٣ تُقرأ مثل 0123 في الكود وأرقام العمال
         text = text.translate(str.maketrans(
             "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"))
+        # زر اليوم بنقطته الملونة يعمل كضغط اليوم نفسه تماماً
+        text = re.sub(r"^[🟢🔴🟡🔵⚪]\s+(\d+|اليوم)$", r"\1", text)
         if not time_text:
             time_text = self._now().strftime("%H:%M")
         if "القائمة الرئيسية" in text:
@@ -7148,7 +7167,8 @@ class Bot:
                     day = int(text)
                 else:
                     self.send(chat_id, "اختر اليوم من الكيبورد:",
-                              buttons=self.day_buttons())
+                              buttons=self.day_buttons(
+                                  self.data.employees[state["idx"]]))
                     return
                 self._start_forgot(chat_id, state["idx"],
                                    state["number"], day)
@@ -7758,7 +7778,7 @@ class Bot:
                         self.send(chat_id,
                                   "رقم %d — %s\nاختر اليوم المراد تعديله:"
                                   % (number, emp["name"]),
-                                  buttons=self.day_buttons())
+                                  buttons=self.day_buttons(emp))
                         return
             self.send(chat_id, "لا يوجد عامل بهذا الرقم. أرسل رقماً صحيحاً.",
                       buttons=[[("🏠 القائمة الرئيسية", "home")]])
@@ -7771,7 +7791,7 @@ class Bot:
                 day = int(text)
             else:
                 self.send(chat_id, "اختر اليوم من الكيبورد:",
-                          buttons=self.day_buttons())
+                          buttons=self.day_buttons(state["emp"]))
                 return
             emp = state["emp"]
             old = emp.get("days", {}).get(str(day), "") or "غير محضّر"
@@ -8484,7 +8504,7 @@ class Bot:
                           "🕐 نسيت تحضيره: رقم %d — %s\n"
                           "اختر اليوم المراد تصحيحه:"
                           % (number, emp["name"]),
-                          buttons=self.day_buttons())
+                          buttons=self.day_buttons(emp))
             return
         if state and state.get("step") == "pick_status" and (
                 text.isdigit() or text in STATUSES):
@@ -8512,7 +8532,7 @@ class Bot:
                 self.send(chat_id,
                           "رقم %s — %s: %s\nاختر اليوم:"
                           % (state.get("number", ""), emp["name"], status),
-                          buttons=self.day_buttons())
+                          buttons=self.day_buttons(emp))
                 return
         if state and state.get("step") == "pick_day":
             days = period_days(self.data.year, self.data.month)
@@ -8527,7 +8547,8 @@ class Bot:
                 day = int(text)
             else:
                 self.send(chat_id, "أرسل «اليوم» أو رقم يوم من الفترة "
-                                   "(26 إلى 25).")
+                                   "(26 إلى 25).",
+                          buttons=self.day_buttons(state["emp"]))
                 return
             emp, status = state["emp"], state["status"]
             if status == "غائب":
