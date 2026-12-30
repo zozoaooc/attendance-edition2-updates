@@ -47,7 +47,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "سكليف": "سكليف", "إجازة": "إجازة",
           "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "2.99"
+EDITION2_VERSION = "3.00"
 # ألوان مميزة لا تتكرر داخل القائمة، ولا تشبه أصفر نصف الدوام
 # ولا برتقالي التأخير حتى لا يلتبس لون المشرف بحالة العامل.
 SUPERVISOR_COLORS = ["#86EFAC", "#93C5FD", "#F9A8D4", "#C4B5FD",
@@ -2568,16 +2568,24 @@ class Data:
         return record
 
     def end_leave(self, idx, return_text, source="البرنامج"):
-        """إنهاء الإجازة مبكراً: العامل عاد في تاريخ العودة،
-        فآخر يوم إجازة قبله، وتُمسح الأيام بعده من الكشفين.
-        يرجع السجل بعد الإنهاء أو None إن لا إجازة قائمة."""
+        """إنهاء الإجازة: العامل عاد في تاريخ العودة، فآخر يوم
+        إجازة قبله، وتُمسح الأيام بعده من الكشفين. تاريخ العودة
+        في اليوم التالي لنهاية الإجازة مقبول أيضاً: الإجازة
+        منتهية بنهاية يومها الأخير ويوم العودة دوام عادي،
+        فتبقى أيام الإجازة كما هي. قبل بدايتها أو بعد نهايتها
+        بأكثر من يوم مرفوض. يرجع السجل أو None."""
         return_date = parse_leave_date(return_text)
         emp = self.employees[idx]
         name = emp.get("name", "").strip()
         if not return_date or not name:
             return None
-        candidates = [r for r in leave_records(emp)
-                      if r["to"] >= return_date.isoformat()]
+        candidates = [
+            r for r in leave_records(emp)
+            if r["from"] <= return_date.isoformat()
+            <= (parse_leave_date(r["to"])
+                + datetime.timedelta(days=1)).isoformat()
+            and not (r.get("ended_early")
+                     and r["ended_early"] <= return_date.isoformat())]
         if not candidates:
             return None
         target = sorted(candidates, key=lambda r: r["from"])[0]
@@ -10601,9 +10609,15 @@ class App(tk.Tk):
         current = next(
             (r for r in records
              if r["from"] <= clicked.isoformat() <= r["to"]), None)
+        # إجازة انتهت أمس تظهر أيضاً: عودته اليوم هي اليوم
+        # التالي لنهايتها، فيُنهيها بتاريخ اليوم دون تحذير
         upcoming = current or next(
             (r for r in sorted(records, key=lambda r: r["from"])
-             if r["to"] >= datetime.date.today().isoformat()), None)
+             if r["to"] >= (datetime.date.today()
+                            - datetime.timedelta(days=1)).isoformat()
+             and not (r.get("ended_early")
+                      and r["ended_early"]
+                      <= datetime.date.today().isoformat())), None)
         win = tk.Toplevel(self)
         win.title("إجازة")
         win.geometry("470x520")
@@ -10699,8 +10713,10 @@ class App(tk.Tk):
                 if ended is None:
                     messagebox.showwarning(
                         "إنهاء الإجازة",
-                        "اكتب تاريخ عودة صحيحاً أثناء الإجازة، "
-                        "مثل 2/1/2027. لم يتغير شيء.", parent=win)
+                        "اكتب تاريخ عودة صحيحاً أثناء الإجازة أو "
+                        "في اليوم التالي لنهايتها، مثل 2/1/2027. "
+                        "تاريخ قبل بدايتها أو بعد نهايتها بأكثر "
+                        "من يوم لا يُقبل. لم يتغير شيء.", parent=win)
                     return
                 win.destroy()
                 refresh()
