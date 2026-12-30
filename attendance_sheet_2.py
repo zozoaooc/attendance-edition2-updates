@@ -49,7 +49,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "سكليف": "سكليف", "إجازة": "إجازة",
           "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "3.15"
+EDITION2_VERSION = "3.16"
 # صفحة حضور موظفين 2 داخل تلقرام (خدمة Cloudflare مجانية):
 # تتحقق من توقيع initData وصلاحية المشرف، والتسجيل يمر
 # بمنطق هذا البرنامج نفسه وحفظه المتحقق. لا توكن في الصفحة.
@@ -204,6 +204,84 @@ def supervisor_name_of(emp, day):
 
 def supervisor_color_of(emp, day):
     return supervisor_color(supervisor_name_of(emp, day))
+
+
+PUNCH_SLOTS = ("in1", "out1", "in2", "out2")
+
+
+def punch_by_of(emp, day, slot):
+    """من سجّل خانة وقت بعينها (دخول1/خروج1/دخول2/خروج2).
+    فارغ إن لم يُعرف يقيناً، فلا يُخمَّن من آخر مشرف لليوم."""
+    store = (emp or {}).get("punch_by") or {}
+    day_store = store.get(str(day)) if isinstance(store, dict) else None
+    if isinstance(day_store, dict):
+        return str(day_store.get(slot) or "")
+    return ""
+
+
+def punch_edited_of(emp, day, slot):
+    """بيانات تعديل خانة وقت {by, reason, at} أو {} إن لم تُعدَّل."""
+    store = (emp or {}).get("punch_edited") or {}
+    day_store = store.get(str(day)) if isinstance(store, dict) else None
+    if isinstance(day_store, dict):
+        item = day_store.get(slot)
+        if isinstance(item, dict) and (item.get("by")
+                                       or item.get("reason")):
+            return item
+    return {}
+
+
+def punch_supervisor_name(source):
+    """اسم يظهر في مفتاح الألوان: المشرف، أو البرنامج/لوحة الجوال."""
+    name = _supervisor_name(source)
+    if name:
+        return name
+    text = str(source or "").strip()
+    return text if text in ("البرنامج", "لوحة الجوال") else ""
+
+
+def punch_slot_color(source):
+    """لون خلية الوقت بلون مشرفه؛ البرنامج رمادي فاتح مميز."""
+    if punch_supervisor_name(source) in ("البرنامج", "لوحة الجوال"):
+        return "#E5E7EB"
+    return supervisor_color(source)
+
+
+def _punch_meta_store(emp, key, day):
+    store = emp.get(key)
+    if not isinstance(store, dict):
+        store = emp[key] = {}
+    day_store = store.get(str(day))
+    if not isinstance(day_store, dict):
+        day_store = store[str(day)] = {}
+    return day_store
+
+
+def set_punch_by(emp, day, slot, source):
+    if slot in PUNCH_SLOTS and str(source or "").strip():
+        _punch_meta_store(emp, "punch_by", day)[slot] = str(source)
+
+
+def set_punch_edited(emp, day, slot, by, reason, at=""):
+    if slot in PUNCH_SLOTS:
+        _punch_meta_store(emp, "punch_edited", day)[slot] = {
+            "by": str(by or ""), "reason": str(reason or ""),
+            "at": str(at or "")}
+
+
+def pop_punch_meta(emp, day, slots=PUNCH_SLOTS):
+    for key in ("punch_by", "punch_edited"):
+        store = emp.get(key)
+        if not isinstance(store, dict):
+            continue
+        day_store = store.get(str(day))
+        if isinstance(day_store, dict):
+            for slot in slots:
+                day_store.pop(slot, None)
+            if not day_store:
+                store.pop(str(day), None)
+        if not store:
+            emp.pop(key, None)
 
 
 UPDATE_SOURCES = [
@@ -1111,7 +1189,8 @@ class Data:
         return json.loads(raw.decode("utf-8")), \
             hashlib.sha256(raw).hexdigest()
 
-    _EXTRA_KEYS = ("times", "punches", "marked_by", "night_exceptions",
+    _EXTRA_KEYS = ("times", "punches", "marked_by", "punch_by",
+                   "punch_edited", "exit_reason_by", "night_exceptions",
                    "day_schedules", "corrections", "exit_reasons",
                    "leaves", "leave_days", "shift_absences", "violations", "notes")
 
@@ -1584,12 +1663,190 @@ class Data:
             self.heal_forward_once()
         except Exception:
             pass
+        try:
+            self.backfill_punch_by_once()
+        except Exception:
+            pass
         self.reset_shifts_once()
         self.apply_shifts()
         self.apply_pending_shifts()
         self.apply_shifts()
         self._set_baseline()
         self._remember_good(self._read_file())
+
+    def backfill_punch_by_once(self):
+        """استرجاع مشرف كل خانة وقت من السجل النصي مرة واحدة:
+        ما يثبت فقط بمطابقة الرقم والاسم واليوم والوقت الحالي
+        في الخانة، وبلا تخمين وبلا دهس قيمة موجودة. نسخة
+        احتياطية كاملة قبل أي كتابة على البيانات."""
+        data, _fp = self._read_fresh()
+        sheet2 = self._sheet2(data)
+        if sheet2.get("punch_by_backfilled_3_16"):
+            return 0
+        periods = sheet2.get("periods", {})
+        changed = 0
+
+        def find_emp(period, number, name):
+            emps = period.get("employees") or []
+            idx = number - NUMBER_BASE
+            if 0 <= idx < len(emps) and \
+                    emps[idx].get("name", "").strip() == name:
+                return emps[idx]
+            hits = [e for e in emps
+                    if e.get("name", "").strip() == name]
+            return hits[0] if len(hits) == 1 else None
+
+        def put(emp, day, slot, source):
+            nonlocal changed
+            if not emp or slot not in PUNCH_SLOTS:
+                return
+            if not (emp.get("punches", {}).get(str(day), {})
+                    .get(slot)):
+                return
+            if punch_by_of(emp, day, slot):
+                return
+            set_punch_by(emp, day, slot, source)
+            changed += 1
+
+        # تصحيحات النسيان المحفوظة أصلاً: من عدّل وسببه يقين
+        for period in periods.values():
+            for emp in period.get("employees", []):
+                punches_all = emp.get("punches", {}) or {}
+                for day, items in (emp.get("corrections", {})
+                                   or {}).items():
+                    if not isinstance(items, list):
+                        continue
+                    punches = punches_all.get(str(day), {})
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        kind = item.get("kind")
+                        actual = parse_clock_time(
+                            item.get("actual", ""))
+                        if kind not in ("in", "out") or not actual:
+                            continue
+                        slots = [sl for sl in PUNCH_SLOTS
+                                 if sl.startswith(kind)
+                                 and punches.get(sl) == actual]
+                        if len(slots) != 1:
+                            continue
+                        slot = slots[0]
+                        by = str(item.get("by") or "")
+                        put(emp, day, slot,
+                            ("البوت — " + by) if by and by != "البرنامج"
+                            else "البرنامج")
+                        if not punch_edited_of(emp, day, slot):
+                            set_punch_edited(
+                                emp, day, slot, by,
+                                item.get("reason", ""),
+                                item.get("corrected_at", ""))
+                            changed += 1
+        # السجل النصي بترتيبه: آخر سجل مطابق للوقت الحالي هو
+        # صاحب الخانة، والملغي لا يطابق وقتاً باقياً فلا يعود
+        punch_re = re.compile(
+            r"^(دخول|خروج)( الشفت الثاني)?(?: متأخر \d+ دقيقة)? "
+            r"رقم (\d+) — (.+?) — يوم (\d+) \((\d+)/(\d+)\)"
+            r" — الساعة (.+?)(?: — أُلغي غياب الشفت .*)?$")
+        manual_re = re.compile(
+            r"^تحضير رقم (\d+) — (.+?): حاضر — يوم (\d+) "
+            r"\((\d+)/(\d+)\) — الساعة (.+)$")
+        reason_re = re.compile(
+            r"^سبب خروج مبكر رقم (\d+) — (.+?) يوم (\d+): (.+)$")
+        # فترة السجل (شهر/سنة) في السطر هي شهر بداية الفترة،
+        # ومفتاحها في البيانات بسنة وشهر نهايتها
+        for entry in self.log_list():
+            if not isinstance(entry, dict):
+                continue
+            action = str(entry.get("action") or "")
+            source = str(entry.get("source") or "البرنامج")
+            m = punch_re.match(action)
+            if m:
+                kind = "in" if m.group(1) == "دخول" else "out"
+                number, name = int(m.group(3)), m.group(4).strip()
+                day = int(m.group(5))
+                month, year = int(m.group(6)), int(m.group(7))
+                when = parse_clock_time(m.group(8).strip())
+                if not when:
+                    continue
+                period = periods.get(period_key(year, month))
+                if not period:
+                    continue
+                emp = find_emp(period, number, name)
+                if not emp:
+                    continue
+                punches = emp.get("punches", {}).get(str(day), {})
+                if m.group(2):
+                    slot = kind + "2"
+                    if punches.get(slot) == when:
+                        # السجل اللاحق المطابق يثبت صاحبه ولو
+                        # سبقه استرجاع آخر لنفس الخانة
+                        if punch_by_of(emp, day, slot) != source:
+                            _punch_meta_store(
+                                emp, "punch_by", day)[slot] = source
+                            changed += 1
+                else:
+                    slots = [sl for sl in PUNCH_SLOTS
+                             if sl.startswith(kind)
+                             and punches.get(sl) == when]
+                    if len(slots) == 1:
+                        slot = slots[0]
+                        if punch_by_of(emp, day, slot) != source:
+                            _punch_meta_store(
+                                emp, "punch_by", day)[slot] = source
+                            changed += 1
+                continue
+            m = manual_re.match(action)
+            if m:
+                number, name = int(m.group(1)), m.group(2).strip()
+                day = int(m.group(3))
+                month, year = int(m.group(4)), int(m.group(5))
+                when = parse_clock_time(m.group(6).strip())
+                period = periods.get(period_key(year, month))
+                emp = find_emp(period, number, name) if period else None
+                if emp and when and emp.get("punches", {}).get(
+                        str(day), {}).get("in1") == when:
+                    if punch_by_of(emp, day, "in1") != source:
+                        _punch_meta_store(
+                            emp, "punch_by", day)["in1"] = source
+                        changed += 1
+                continue
+            m = reason_re.match(action)
+            if m:
+                number, name = int(m.group(1)), m.group(2).strip()
+                day = int(m.group(3))
+                # لا شهر في سطر السبب: تاريخ السجل نفسه يحدد فترته
+                stamp = str(entry.get("time") or "")[:10]
+                try:
+                    when_date = datetime.date.fromisoformat(stamp)
+                except Exception:
+                    continue
+                year, month = self._period_of_date(when_date)
+                period = periods.get(period_key(year, month))
+                emp = find_emp(period, number, name) if period else None
+                if emp and emp.get("exit_reasons", {}).get(
+                        str(day)) == m.group(4).strip():
+                    store = emp.setdefault("exit_reason_by", {})
+                    if isinstance(store, dict) and \
+                            store.get(str(day)) != source:
+                        store[str(day)] = source
+                        changed += 1
+        sheet2["punch_by_backfilled_3_16"] = True
+        backup = os.path.join(
+            script_dir(), "kashf_data_before_punch_by_3_16.json")
+        if os.path.exists(DATA_FILE) and not os.path.exists(backup):
+            shutil.copy(DATA_FILE, backup)
+        _atomic_write_json(DATA_FILE, data)
+        self._file_cache = data
+        self._file_stamp = self._stamp(DATA_FILE)
+        self._loaded_fingerprint = self._fingerprint(DATA_FILE)
+        key = period_key(self.year, self.month)
+        period = sheet2.get("periods", {}).get(key)
+        if period is not None:
+            self.employees = period["employees"]
+        if changed:
+            self.log("استرجاع مشرف كل خانة وقت من السجل: %d خانة "
+                     "ثبتت، ونسخة احتياطية قبلها محفوظة" % changed)
+        return changed
 
     def _cleanup_bogus_periods(self, sheet2):
         """تنظيف مرة واحدة: فترات وهمية قبل 2026-09 أنشأها
@@ -2208,6 +2465,11 @@ class Data:
                   "days": dict(emp.get("days", {})),
                   "times": dict(emp.get("times", {})),
                   "punches": dict(emp.get("punches", {})),
+                  "punch_by": copy.deepcopy(emp.get("punch_by", {})),
+                  "punch_edited": copy.deepcopy(
+                      emp.get("punch_edited", {})),
+                  "exit_reason_by": dict(
+                      emp.get("exit_reason_by", {})),
                   "night_exceptions": dict(
                       emp.get("night_exceptions", {})),
                   "day_schedules": dict(emp.get("day_schedules", {})),
@@ -2228,6 +2490,9 @@ class Data:
         emp["days"] = {str(d): "" for d in period_days(self.year, self.month)}
         emp["times"] = {}
         emp["punches"] = {}
+        emp.pop("punch_by", None)
+        emp.pop("punch_edited", None)
+        emp.pop("exit_reason_by", None)
         emp["night_exceptions"] = {}
         emp["day_schedules"] = {}
         emp.pop("shift_absences", None)
@@ -2265,6 +2530,11 @@ class Data:
             emp["days"] = dict(record.get("days", {}))
             emp["times"] = dict(record.get("times", {}))
             emp["punches"] = dict(record.get("punches", {}))
+            emp["punch_by"] = copy.deepcopy(record.get("punch_by", {}))
+            emp["punch_edited"] = copy.deepcopy(
+                record.get("punch_edited", {}))
+            emp["exit_reason_by"] = dict(
+                record.get("exit_reason_by", {}))
             emp["night_exceptions"] = dict(
                 record.get("night_exceptions", {}))
             emp["day_schedules"] = dict(record.get("day_schedules", {}))
@@ -2283,6 +2553,9 @@ class Data:
                 self.year, self.month)}
             emp["times"] = {}
             emp["punches"] = {}
+            emp.pop("punch_by", None)
+            emp.pop("punch_edited", None)
+            emp.pop("exit_reason_by", None)
             emp["night_exceptions"] = {}
             emp["day_schedules"] = {}
             emp.pop("shift_absences", None)
@@ -2312,6 +2585,9 @@ class Data:
         emp["days"] = {str(d): "" for d in period_days(self.year, self.month)}
         emp["times"] = {}
         emp["punches"] = {}
+        emp.pop("punch_by", None)
+        emp.pop("punch_edited", None)
+        emp.pop("exit_reason_by", None)
         emp["night_exceptions"] = {}
         emp["day_schedules"] = {}
         emp.pop("shift_absences", None)
@@ -2835,13 +3111,32 @@ class Data:
                 emp.setdefault("times", {}).pop(str(day), None)
                 emp.setdefault("marked_by", {}).pop(str(day), None)
                 emp["punches"][str(day)] = {}
+                pop_punch_meta(emp, day)
                 status = ""
             return {"status": status, "late_min": 0,
                     "complete": status == "حاضر", "inside": False,
                     "events": events}
         periods = self.effective_periods(emp, day)
-        slots, late, complete, inside, _ep = self._assign_events(
-            events, periods)
+        slots, late, complete, inside, event_periods = \
+            self._assign_events(events, periods)
+        # مشرف كل خانة يتبع حدثه إن انتقلت الخانة بإعادة التوزيع
+        old_slots = [slot for slot in PUNCH_SLOTS
+                     if parse_clock_time(punches.get(slot) or "")]
+        old_by = {slot: punch_by_of(emp, day, slot)
+                  for slot in old_slots}
+        old_edited = {slot: punch_edited_of(emp, day, slot)
+                      for slot in old_slots}
+        counts = {"in": 0, "out": 0}
+        new_by, new_edited = {}, {}
+        for (kind, _text, _min), period, old_slot in zip(
+                events, event_periods, old_slots):
+            counts[kind] += 1
+            new_slot = (kind + str(period + 1) if len(periods) == 2
+                        else kind + str(min(counts[kind], 2)))
+            if old_by.get(old_slot):
+                new_by[new_slot] = old_by[old_slot]
+            if old_edited.get(old_slot):
+                new_edited[new_slot] = old_edited[old_slot]
         fresh = {k: v for k, v in punches.items()
                  if k not in ("in1", "out1", "in2", "out2",
                               "late1", "late1_min", "late2",
@@ -2852,6 +3147,15 @@ class Data:
                 fresh["late%d" % (period + 1)] = bool(late[period])
                 fresh["late%d_min" % (period + 1)] = late[period]
         emp["punches"][str(day)] = fresh
+        pop_punch_meta(emp, day)
+        for slot, source in new_by.items():
+            if fresh.get(slot):
+                set_punch_by(emp, day, slot, source)
+        for slot, item in new_edited.items():
+            if fresh.get(slot):
+                set_punch_edited(emp, day, slot, item.get("by", ""),
+                                 item.get("reason", ""),
+                                 item.get("at", ""))
         if shift_absences_of(emp, day):
             complete = False  # حضر شفتاً وغاب الآخر: نصف لا كامل
         status = "حاضر" if complete else "نصف دوام"
@@ -3124,7 +3428,17 @@ class Data:
                     "error": "لا يوجد %s متاح لهذا العامل في هذا "
                              "اليوم، ولم يُسجل شيء."
                              % ("دخول" if kind == "in" else "خروج")}
-        item = {"kind": kind, "actual": actual,
+        emp_now = self.employees[idx]
+        punches_now = emp_now.get("punches", {}).get(str(target), {})
+        edited_slots = [sl for sl in PUNCH_SLOTS
+                        if sl.startswith(kind)
+                        and punches_now.get(sl) == actual]
+        edited_slot = edited_slots[0] if edited_slots else ""
+        if edited_slot:
+            set_punch_by(emp_now, target, edited_slot, source)
+            set_punch_edited(emp_now, target, edited_slot, by or "",
+                             reason or "", corrected)
+        item = {"kind": kind, "actual": actual, "slot": edited_slot,
                 "corrected_at": corrected, "by": by or "",
                 "reason": reason or ""}
         emp = self.employees[idx]
@@ -3188,6 +3502,8 @@ class Data:
     def save_exit_reason(self, idx, day, reason, supervisor):
         emp = self.employees[idx]
         emp.setdefault("exit_reasons", {})[str(day)] = reason
+        emp.setdefault("exit_reason_by", {})[str(day)] = \
+            "البوت — %s" % supervisor
         self.save()
         self.log("سبب خروج مبكر رقم %d — %s يوم %d: %s"
                  % (emp_number(idx), emp.get("name", ""), day, reason),
@@ -3380,6 +3696,9 @@ class Data:
                 "days", {}).get(str(day)) == "حاضر" and emp.get(
                 "times", {}).get(str(day)):
             punches["in1"] = emp["times"][str(day)]
+            set_punch_by(emp, day, "in1",
+                         emp.get("marked_by", {}).get(str(day))
+                         or source)
         ins_before = {k: punches.get(k) for k in ("in1", "in2")
                       if punches.get(k)}
         if kind == "in" and self._prev_day_open(emp, day):
@@ -3472,6 +3791,16 @@ class Data:
                          if now_p.get(k)}
             if ins_after != ins_before:
                 raise SaveError("الخروج أنشأ دخولاً، رُفض الحفظ")
+        # مشرف هذه الخانة وحدها: الخانة النهائية بعد إعادة التوزيع
+        final_p = emp.get("punches", {}).get(str(day), {})
+        final_slots = [sl for sl in PUNCH_SLOTS
+                       if sl.startswith(kind)
+                       and final_p.get(sl) == time_text]
+        final_slot = slot if slot in final_slots else (
+            final_slots[0] if final_slots else slot)
+        set_punch_by(emp, day, final_slot, source)
+        pop_punch_meta(emp, day, (final_slot,))
+        set_punch_by(emp, day, final_slot, source)
         emp.setdefault("marked_by", {})[str(day)] = source
         if kind == "in":
             self._cancel_leave_day(idx, day, source=source)
@@ -3644,6 +3973,7 @@ class Data:
                 str(day), {})
             for slot in option["slots"]:
                 punches.pop(slot, None)
+            pop_punch_meta(emp, day, option["slots"])
             store = emp.setdefault("shift_absences", {})
             if not isinstance(store, dict):
                 store = emp["shift_absences"] = {}
@@ -3762,6 +4092,7 @@ class Data:
                 str(day), {})
             for slot in slots:
                 punches.pop(slot, None)
+            pop_punch_meta(emp, day, slots)
             if which == "all":
                 emp.setdefault("days", {})[str(day)] = ""
                 emp.setdefault("times", {}).pop(str(day), None)
@@ -3814,6 +4145,8 @@ class Data:
 
     def set_status(self, emp, day, status, source="البرنامج", number="",
                    time_text=""):
+        _old_status = emp.get("days", {}).get(str(day), "")
+        _old_punches = dict(emp.get("punches", {}).get(str(day), {}))
         if status in ("حاضر", "نصف دوام", "تأخير"):
             idx = next((i for i, e in enumerate(self.employees)
                         if e is emp), None)
@@ -3842,6 +4175,22 @@ class Data:
             # التحضير اليدوي حاضراً يُعد دخولاً بوقته، فيقبل الخروج بعده
             if not punches.get("in1") and not punches.get("in2"):
                 punches["in1"] = time_text
+                set_punch_by(emp, day, "in1", source)
+                if _old_status or _old_punches:
+                    set_punch_edited(
+                        emp, day, "in1",
+                        punch_supervisor_name(source) or source,
+                        "تعديل يدوي للحالة إلى حاضر كامل", time_text)
+            elif _old_status and (_old_status != status or
+                                  punch_by_of(emp, day, "in1")
+                                  not in ("", source)):
+                first_slot = next(
+                    (sl for sl in PUNCH_SLOTS if punches.get(sl)), "")
+                if first_slot:
+                    set_punch_edited(
+                        emp, day, first_slot,
+                        punch_supervisor_name(source) or source,
+                        "تعديل يدوي للحالة إلى حاضر كامل", time_text)
         if status:
             emp.setdefault("marked_by", {})[str(day)] = source
         else:
@@ -3852,6 +4201,7 @@ class Data:
         elif not status:
             times.pop(str(day), None)
             emp.setdefault("punches", {}).pop(str(day), None)
+            pop_punch_meta(emp, day)
         self.save()
         self.log("تحضير رقم %s — %s: %s — يوم %s (%d/%d)%s"
                  % (number, emp.get("name", ""), status or "مسح", day,
@@ -7368,6 +7718,12 @@ class Bot:
             "times": emp.get("times", {}).get(str(day)),
             "absences": copy.deepcopy(shift_absences_of(emp, day)),
             "marked_by": emp.get("marked_by", {}).get(str(day)),
+            "punch_by": copy.deepcopy(
+                (emp.get("punch_by") or {}).get(str(day), {})),
+            "punch_edited": copy.deepcopy(
+                (emp.get("punch_edited") or {}).get(str(day), {})),
+            "exit_reason_by": (emp.get("exit_reason_by") or {}).get(
+                str(day)),
         }
 
     @staticmethod
@@ -7393,6 +7749,20 @@ class Bot:
                 restore["marked_by"]
         else:
             emp.setdefault("marked_by", {}).pop(str(day), None)
+        pop_punch_meta(emp, day)
+        for slot, src in (restore.get("punch_by") or {}).items():
+            set_punch_by(emp, day, slot, src)
+        for slot, item in (restore.get("punch_edited")
+                           or {}).items():
+            if isinstance(item, dict):
+                set_punch_edited(emp, day, slot, item.get("by", ""),
+                                 item.get("reason", ""),
+                                 item.get("at", ""))
+        if restore.get("exit_reason_by"):
+            emp.setdefault("exit_reason_by", {})[str(day)] = \
+                restore["exit_reason_by"]
+        elif isinstance(emp.get("exit_reason_by"), dict):
+            emp["exit_reason_by"].pop(str(day), None)
 
     def _webapp_bulk(self, op, supervisor, source, op_dt, now):
         """تحضير جماعي من الصفحة: مجموعة عمال وإجراء واحد
@@ -7845,6 +8215,12 @@ class Bot:
             "times": emp.get("times", {}).get(str(day)),
             "absences": copy.deepcopy(shift_absences_of(emp, day)),
             "marked_by": emp.get("marked_by", {}).get(str(day)),
+            "punch_by": copy.deepcopy(
+                (emp.get("punch_by") or {}).get(str(day), {})),
+            "punch_edited": copy.deepcopy(
+                (emp.get("punch_edited") or {}).get(str(day), {})),
+            "exit_reason_by": (emp.get("exit_reason_by") or {}).get(
+                str(day)),
         }
         snapshot = copy.deepcopy(emp)
         try:
@@ -7852,6 +8228,7 @@ class Bot:
                 str(day), {})
             if last["kind"] == "punch":
                 punches.pop(last["slot"], None)
+                pop_punch_meta(emp, day, (last["slot"],))
                 self.data._recalc_day(
                     idx, day, source=source, clear_if_no_events=True)
                 # غياب شفت باقٍ بعد إلغاء دخول الشفت الآخر يبقى
@@ -8043,6 +8420,7 @@ class Bot:
             snapshot = copy.deepcopy(emp)
             try:
                 punches.pop(slot, None)
+                pop_punch_meta(emp, day, (slot,))
                 self.data._recalc_day(idx, day, source=source)
                 emp.setdefault("marked_by", {})[str(day)] = source
                 self.data.save()
@@ -8089,6 +8467,16 @@ class Bot:
                 if restore.get("marked_by"):
                     emp.setdefault("marked_by", {})[str(day)] = \
                         restore["marked_by"]
+                pop_punch_meta(emp, day)
+                for slot, src in (restore.get("punch_by")
+                                  or {}).items():
+                    set_punch_by(emp, day, slot, src)
+                for slot, item in (restore.get("punch_edited")
+                                   or {}).items():
+                    if isinstance(item, dict):
+                        set_punch_edited(
+                            emp, day, slot, item.get("by", ""),
+                            item.get("reason", ""), item.get("at", ""))
                 self.data.save()
                 fresh, _fp = self.data._read_fresh()
                 period = self.data._sheet2(fresh).get(
@@ -13081,63 +13469,78 @@ class App(tk.Tk):
         tk.Button(win, text="إغلاق", command=win.destroy).pack(pady=4)
 
     def _details_window(self):
-        """تفاصيل التحضير بشكل احترافي مبسط: جدول يوم واحد،
-        لكل عامل دخول وخروج كل شفت والنتيجة والتأخير والمشرف."""
+        """تفاصيل التحضير: جدول يوم واحد، لون خلية كل وقت
+        (دخول1/خروج1/دخول2/خروج2) بلون مشرفه مع مفتاح ألوان
+        ظاهر (الشكل 5 المعتمد)، وعلامة (معدّل) ومن عدّله وسببه."""
         win = self._single_window("details")
         if win is None:
             return
-        win.title("تفاصيل التحضير")
-        win.geometry("980x620")
+        win.title("تفاصيل التحضير — لون كل وقت بلون مشرفه")
+        win.geometry("1240x680")
         days = period_days(self.data.year, self.data.month)
         today = datetime.date.today().day
         day_var = tk.IntVar(value=today if today in days else days[-1])
         top = tk.Frame(win)
-        top.pack(fill="x", padx=10, pady=8)
+        top.pack(fill="x", padx=10, pady=(8, 2))
         tk.Label(top, text="اليوم:", font=("Segoe UI", 12, "bold")
                  ).pack(side="right", padx=4)
         for d in days:
             tk.Radiobutton(top, text=str(d), value=d, variable=day_var,
                            command=lambda: fill(),
                            font=("Segoe UI", 10)).pack(side="right")
-        columns = ("number", "name", "in1", "out1", "in2", "out2",
-                   "result", "late", "reason", "supervisor")
-        tree = ttk.Treeview(win, columns=columns, show="headings",
-                            height=24)
-        headings = {"number": "الرقم", "name": "الاسم",
-                    "in1": "دخول 1", "out1": "خروج 1",
-                    "in2": "دخول 2", "out2": "خروج 2",
-                    "result": "النتيجة", "late": "التأخير",
-                    "reason": "سبب الخروج المبكر",
-                    "supervisor": "المشرف"}
-        widths = {"number": 70, "name": 240, "in1": 90, "out1": 90,
-                  "in2": 90, "out2": 90, "result": 120, "late": 110,
-                  "reason": 220, "supervisor": 140}
-        for col in reversed(columns):
-            tree.heading(col, text=headings[col])
-            tree.column(col, width=widths[col], anchor="center")
-        tree.pack(fill="both", expand=True, padx=10, pady=6)
+        legend = tk.Frame(win)
+        legend.pack(fill="x", padx=10, pady=(2, 6))
+        frame = tk.Frame(win)
+        frame.pack(fill="both", expand=True, padx=10, pady=4)
+        canvas = tk.Canvas(frame, bg="white", highlightthickness=0)
+        vbar = tk.Scrollbar(frame, orient="vertical",
+                            command=canvas.yview)
+        hbar = tk.Scrollbar(frame, orient="horizontal",
+                            command=canvas.xview)
+        canvas.configure(yscrollcommand=vbar.set,
+                         xscrollcommand=hbar.set)
+        vbar.pack(side="left", fill="y")
+        hbar.pack(side="bottom", fill="x")
+        canvas.pack(side="right", fill="both", expand=True)
         totals = tk.Label(win, text="", font=("Segoe UI", 12, "bold"),
                           fg="#B45309")
         totals.pack(pady=6)
-        tree.tag_configure("group", background="#DBEAFE",
-                           font=("Segoe UI", 11, "bold"))
-        tree.tag_configure("late", background="#FED7AA")
-        tree.tag_configure("leave", background=LEAVE_BG)
-        tree.tag_configure("half", background="#FEF3C7")
-        tree.tag_configure("full", background="#BBF7D0")
-        # لون كل مشرف وسماً خاصاً: بدونه كان جدول التفاصيل يلوّن
-        # بنصف الدوام وحده فيظهر كل المشرفين بلون واحد أصفر.
-        for sup_color in SUPERVISOR_COLORS:
-            tree.tag_configure("sup_" + sup_color.lstrip("#"),
-                               background=sup_color)
+        # الأعمدة من اليمين: الرقم، الاسم، الأوقات الأربعة،
+        # النتيجة، التأخير، السبب، آخر مشرف
+        columns = (("number", "الرقم", 58), ("name", "الاسم", 190),
+                   ("in1", "دخول 1", 102), ("out1", "خروج 1", 102),
+                   ("in2", "دخول 2", 102), ("out2", "خروج 2", 102),
+                   ("result", "النتيجة", 112), ("late", "التأخير", 74),
+                   ("reason", "السبب ومن عدّل", 252),
+                   ("supervisor", "آخر مشرف", 106))
+        total_w = sum(w for _k, _t, w in columns)
+
+        def wrap(text, width, font_size=10):
+            """لفّ نص عربي على أسطر بعرض الخلية تقريباً."""
+            text = str(text or "")
+            if not text:
+                return [""]
+            per = max(8, int(width / (font_size * 0.62)))
+            lines, current = [], ""
+            for word in text.split():
+                trial = (current + " " + word).strip()
+                if len(trial) > per and current:
+                    lines.append(current)
+                    current = word
+                else:
+                    current = trial
+            if current:
+                lines.append(current)
+            return lines or [""]
 
         def fill():
             day = str(day_var.get())
-            late_count = 0
-            late_minutes = 0
-            for row in tree.get_children():
-                tree.delete(row)
+            canvas.delete("all")
+            for child in legend.winfo_children():
+                child.destroy()
+            late_count = late_minutes = 0
             entries = []
+            legend_names = []
             for i, emp in enumerate(self.data.employees):
                 name = emp.get("name", "").strip()
                 if not name:
@@ -13162,58 +13565,156 @@ class App(tk.Tk):
                 elif sched:
                     result = "◷ " + result
                 supervisor = supervisor_name_of(emp, day)
-                sup_color = supervisor_color(supervisor)
-                # التأخير برتقالي دائماً، وغيره بلون المشرف، ومن
-                # بلا مشرف يبقى بلون حالته بلا لون مشرف.
-                tag = ("late" if late
-                       else "leave" if leave_of(emp, int(day))
-                       else "sup_" + sup_color.lstrip("#") if sup_color
-                       else "full" if status == "حاضر"
-                       else "half" if status == "نصف دوام" else "")
-                entries.append((self.data.shift_of(i), tag, (
-                    emp_number(i),
-                    ("⚠️ " + name if violation_count(emp) else name),
-                    arabic_clock(punches["in1"])
-                    if punches.get("in1") else "—",
-                    arabic_clock(punches["out1"])
-                    if punches.get("out1") else "—",
-                    arabic_clock(punches["in2"])
-                    if punches.get("in2") else "—",
-                    arabic_clock(punches["out2"])
-                    if punches.get("out2") else "—",
-                    result, ("%d دقيقة" % late) if late else "—",
-                    (" | ".join(part for part in (
-                        emp.get("exit_reasons", {}).get(day, ""),
-                        leave_text(leave_of(emp, int(day)),
-                                   with_by=True)
-                        if leave_of(emp, int(day)) else "",
-                        today_exception_text(emp, int(day),
-                                             with_by=True),
-                        shift_absence_text(emp, int(day),
-                                           with_by=True),
-                        self.data.pending_shift_note(i),
-                        " | ".join(violation_text(
-                            emp_number(i), name, item)
-                            for item in violations_of(
-                                emp, int(day))),
-                        " | ".join(correction_text(
-                            emp_number(i), name, item)
-                            for item in corrections_of(emp, day)))
-                        if part) or "—"),
-                    supervisor or "—")))
-            # الترتيب وحده: شفت واحد لحاله وشفتان لحاله، والأرقام
-            # تصاعدياً داخل كل مجموعة كما هي، والقيم لا تتغير.
+                cells = {}
+                for slot in PUNCH_SLOTS:
+                    source = punch_by_of(emp, day, slot)
+                    edited = punch_edited_of(emp, day, slot)
+                    text = (arabic_clock(punches[slot])
+                            if punches.get(slot) else "—")
+                    if punches.get(slot) and edited:
+                        text += "\n(معدّل)"
+                    cells[slot] = (text, punch_slot_color(source)
+                                   if punches.get(slot) else None)
+                    who = punch_supervisor_name(source)
+                    if punches.get(slot) and who and \
+                            who not in legend_names:
+                        legend_names.append(who)
+                if supervisor and supervisor not in legend_names:
+                    legend_names.append(supervisor)
+                reason_parts = []
+                exit_reason = emp.get("exit_reasons", {}).get(day, "")
+                if exit_reason:
+                    who = punch_supervisor_name(
+                        (emp.get("exit_reason_by") or {}).get(day, ""))
+                    reason_parts.append(
+                        exit_reason + (" — كتبه %s" % who if who else ""))
+                if leave_of(emp, int(day)):
+                    reason_parts.append(leave_text(
+                        leave_of(emp, int(day)), with_by=True))
+                reason_parts.append(today_exception_text(
+                    emp, int(day), with_by=True))
+                reason_parts.append(shift_absence_text(
+                    emp, int(day), with_by=True))
+                reason_parts.append(self.data.pending_shift_note(i))
+                reason_parts += [violation_text(emp_number(i), name, it)
+                                 for it in violations_of(emp, int(day))]
+                reason_parts += [correction_text(emp_number(i), name, it)
+                                 for it in corrections_of(emp, day)]
+                for slot in PUNCH_SLOTS:
+                    edited = punch_edited_of(emp, day, slot)
+                    if edited and not corrections_of(emp, day):
+                        label = {"in1": "دخول 1", "out1": "خروج 1",
+                                 "in2": "دخول 2",
+                                 "out2": "خروج 2"}[slot]
+                        reason_parts.append(
+                            "%s معدّل بواسطة %s، السبب: %s"
+                            % (label, edited.get("by") or "البرنامج",
+                               edited.get("reason") or "—"))
+                reason = " | ".join(p for p in reason_parts if p) or "—"
+                values = {
+                    "number": str(emp_number(i)),
+                    "name": ("⚠️ " + name
+                             if violation_count(emp) else name),
+                    "result": result,
+                    "late": ("%d دقيقة" % late) if late else "—",
+                    "reason": reason,
+                    "supervisor": supervisor or "—",
+                }
+                entries.append((self.data.shift_of(i), values, cells,
+                                bool(late), status,
+                                bool(leave_of(emp, int(day)))))
+            # مفتاح الألوان ظاهر دائماً فوق الجدول
+            tk.Label(legend, text="مفتاح ألوان المشرفين:",
+                     font=("Segoe UI", 11, "bold")).pack(
+                         side="right", padx=4)
+            for who in legend_names:
+                color = punch_slot_color(
+                    who if who in ("البرنامج", "لوحة الجوال")
+                    else "البوت — " + who) or "#FFFFFF"
+                tk.Label(legend, text=who, bg=color,
+                         font=("Segoe UI", 11, "bold"),
+                         padx=12, pady=2, relief="solid",
+                         borderwidth=1).pack(side="right", padx=3)
+            tk.Label(legend, text="أبيض = مشرف الخانة غير معروف",
+                     bg="white", font=("Segoe UI", 10), padx=10,
+                     pady=2, relief="solid", borderwidth=1).pack(
+                         side="right", padx=3)
+            # رسم الجدول خلية خلية حتى يتلون كل وقت وحده
+            y = 0
+            header_h = 34
+            x_right = total_w
+            for _key, title, width in columns:
+                canvas.create_rectangle(
+                    x_right - width, y, x_right, y + header_h,
+                    fill="#E2E8F0", outline="#94A3B8")
+                canvas.create_text(
+                    x_right - width / 2, y + header_h / 2, text=title,
+                    font=("Segoe UI", 11, "bold"))
+                x_right -= width
+            y += header_h
             for shift, title in ((1, "شفت واحد"), (2, "شفتان"),
                                  (None, "لم يُحدد شفته")):
-                group = [entry for entry in entries
-                         if entry[0] == shift]
+                group = [e for e in entries if e[0] == shift]
                 if not group:
                     continue
-                tree.insert("", "end", tags=("group",), values=(
-                    "", "%s (%d)" % (title, len(group)),
-                    "", "", "", "", "", "", "", ""))
-                for _shift, tag, values in group:
-                    tree.insert("", "end", tags=(tag,), values=values)
+                canvas.create_rectangle(
+                    0, y, total_w, y + 30, fill="#DBEAFE",
+                    outline="#94A3B8")
+                canvas.create_text(
+                    total_w - 12, y + 15, anchor="e",
+                    text="%s (%d)" % (title, len(group)),
+                    font=("Segoe UI", 11, "bold"))
+                y += 30
+                for _shift, values, cells, late, status, on_leave in group:
+                    reason_lines = wrap(values["reason"], 252 - 14)
+                    name_lines = wrap(values["name"], 190 - 14, 11)
+                    row_h = max(36, 18 * max(len(reason_lines),
+                                             len(name_lines)) + 12)
+                    row_bg = ("#BFDBFE" if on_leave else
+                              "#BBF7D0" if status == "حاضر" else
+                              "#FEF3C7" if status == "نصف دوام"
+                              else "white")
+                    x_right = total_w
+                    for key, _title, width in columns:
+                        if key in PUNCH_SLOTS:
+                            text, color = cells[key]
+                            bg = color or "white"
+                        else:
+                            text = values[key]
+                            bg = ("#FED7AA" if key == "late" and late
+                                  else row_bg)
+                        canvas.create_rectangle(
+                            x_right - width, y, x_right, y + row_h,
+                            fill=bg, outline="#CBD5E1")
+                        if key in ("name", "reason"):
+                            lines = (name_lines if key == "name"
+                                     else reason_lines)
+                            for li, line in enumerate(lines):
+                                canvas.create_text(
+                                    x_right - 8,
+                                    y + row_h / 2
+                                    + (li - (len(lines) - 1) / 2) * 18,
+                                    anchor="e", text=line,
+                                    font=("Segoe UI", 10,
+                                          "bold" if key == "name"
+                                          else "normal"))
+                        else:
+                            canvas.create_text(
+                                x_right - width / 2, y + row_h / 2,
+                                text=text,
+                                font=("Segoe UI", 10,
+                                      "bold" if key in (
+                                          "number", "result",
+                                          "supervisor") or
+                                      key in PUNCH_SLOTS
+                                      else "normal"),
+                                fill="#B45309" if key == "late"
+                                and late else "black")
+                        x_right -= width
+                    y += row_h
+            canvas.configure(scrollregion=(0, 0, total_w, y))
+            canvas.xview_moveto(1.0)
+            canvas.yview_moveto(0)
             _vlines, _vtotal = self.data.violations_report()
             totals.config(
                 text="إجمالي التأخيرات يوم %s: %d عاملاً — "
@@ -13222,7 +13723,13 @@ class App(tk.Tk):
                      % (day, late_count, late_minutes,
                         len(_vlines), amount_text(_vtotal)))
 
+        def wheel(event):
+            canvas.yview_scroll(
+                -1 if event.delta > 0 else 1, "units")
+        canvas.bind("<MouseWheel>", wheel)
+        win.bind("<MouseWheel>", wheel)
         fill()
+
 
     def _toggle_view(self):
         self.official = not self.official
@@ -13252,6 +13759,9 @@ class App(tk.Tk):
             emp["days"] = {}
             emp["times"] = {}
             emp["punches"] = {}
+            emp.pop("punch_by", None)
+            emp.pop("punch_edited", None)
+            emp.pop("exit_reason_by", None)
             emp["marked_by"] = {}
             emp["corrections"] = {}
             emp["night_exceptions"] = {}
