@@ -49,7 +49,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "سكليف": "سكليف", "إجازة": "إجازة",
           "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "3.16"
+EDITION2_VERSION = "3.17"
 # صفحة حضور موظفين 2 داخل تلقرام (خدمة Cloudflare مجانية):
 # تتحقق من توقيع initData وصلاحية المشرف، والتسجيل يمر
 # بمنطق هذا البرنامج نفسه وحفظه المتحقق. لا توكن في الصفحة.
@@ -4524,6 +4524,14 @@ class Bot:
                     self.settings.update(json.load(f))
             except Exception:
                 pass
+        # بأمر المدير 2026-12-31: صلاحية الصفحة لكل المشرفين
+        # الحاليين وكل مشرف جديد تلقائياً. السحب اليدوي المقصود
+        # يُحفظ في webapp_revoked فلا تعود الصلاحية وحدها.
+        if self._ensure_webapp_all_supervisors():
+            try:
+                self.save_settings()
+            except Exception:
+                pass
         self.running = False
         self._today_override = None  # للاختبار بمحاكاة وقت وهمي فقط
         self._now_override = None    # للاختبار بمحاكاة وقت وهمي فقط
@@ -4760,11 +4768,52 @@ class Bot:
         return (self.is_manager(chat_id)
                 or chat_id in self.settings.get("names_permission", []))
 
+    def _ensure_webapp_all_supervisors(self):
+        """يمنح صلاحية الصفحة لكل مشرف حالي لم يسحبها المدير
+        قصداً. يرجع True إن تغيرت الإعدادات وتحتاج حفظاً."""
+        granted = self.settings.setdefault("webapp_permission", [])
+        revoked = self.settings.setdefault("webapp_revoked", [])
+        changed = False
+        for chat_id in list(self.settings.get("supervisors", [])):
+            if self.is_manager(chat_id) or chat_id in revoked:
+                continue
+            if chat_id not in granted:
+                granted.append(chat_id)
+                changed = True
+        # تنظيف أي منح قديم لغير مشرف حتى لا يدخل غريب بالرابط
+        supervisors = self.settings.get("supervisors", [])
+        clean = [c for c in granted if c in supervisors]
+        if clean != granted:
+            self.settings["webapp_permission"] = clean
+            changed = True
+        return changed
+
+    def grant_webapp(self, chat_id):
+        """منح صريح: يزيل السحب المقصود إن وجد."""
+        revoked = self.settings.setdefault("webapp_revoked", [])
+        if chat_id in revoked:
+            revoked.remove(chat_id)
+        granted = self.settings.setdefault("webapp_permission", [])
+        if chat_id not in granted and not self.is_manager(chat_id):
+            granted.append(chat_id)
+
+    def revoke_webapp(self, chat_id):
+        """سحب مقصود من المدير: لا تعود الصلاحية تلقائياً."""
+        granted = self.settings.setdefault("webapp_permission", [])
+        if chat_id in granted:
+            granted.remove(chat_id)
+        revoked = self.settings.setdefault("webapp_revoked", [])
+        if chat_id not in revoked:
+            revoked.append(chat_id)
+
     def has_webapp(self, chat_id):
-        """صلاحية صفحة الحضور داخل تلقرام: مستقلة يمنحها المدير
-        وحده، والمدير له أول وصول وحده حتى يمنح غيره."""
-        return (self.is_manager(chat_id)
-                or chat_id in self.settings.get("webapp_permission", []))
+        """صلاحية صفحة الحضور: للمدير ولكل مشرف مرتبط تلقائياً،
+        إلا من سحبها المدير قصداً. غير المشرف مرفوض دائماً."""
+        if self.is_manager(chat_id):
+            return True
+        return (chat_id in self.settings.get("supervisors", [])
+                and chat_id not in self.settings.get(
+                    "webapp_revoked", []))
 
     def send_inline(self, chat_id, text, rows, on_sent=None):
         """رسالة بأزرار داخلها، تُرسل في الخلفية؛ on_sent(message_id)
@@ -6654,8 +6703,7 @@ class Bot:
         granted = target in self.settings.get("bulk_permission", [])
         names_granted = target in self.settings.get(
             "names_permission", [])
-        webapp_granted = target in self.settings.get(
-            "webapp_permission", [])
+        webapp_granted = self.has_webapp(target)
         lines = []
         if note:
             lines.append(note)
@@ -6772,12 +6820,11 @@ class Bot:
                 return True
             if "صلاحية صفحة الحضور" in text and \
                     not self.is_manager(target):
-                granted = self.settings.setdefault("webapp_permission", [])
-                if target in granted:
-                    granted.remove(target)
+                if self.has_webapp(target):
+                    self.revoke_webapp(target)
                     action = "سحب"
                 else:
-                    granted.append(target)
+                    self.grant_webapp(target)
                     action = "منح"
                 self.save_settings()
                 self._admin_log("%s صلاحية صفحة الحضور للمشرف %s"
@@ -6835,6 +6882,9 @@ class Bot:
                 self.settings["webapp_permission"] = [
                     c for c in self.settings.get("webapp_permission", [])
                     if c != target]
+                self.settings["webapp_revoked"] = [
+                    c for c in self.settings.get("webapp_revoked", [])
+                    if c != target]
                 self.settings.get("names", {}).pop(str(target), None)
                 self.save_settings()
                 self._admin_log("إلغاء ربط مشرف %s" % label)
@@ -6860,6 +6910,7 @@ class Bot:
                     self.settings["supervisors"].append(target)
                 self.settings.setdefault("names", {})[str(target)] = \
                     request.get("name", "مشرف")
+                self.grant_webapp(target)
                 self.save_settings()
                 self._admin_log("موافقة المدير على مشرف %s"
                                 % request.get("name", "مشرف"))
@@ -14251,6 +14302,9 @@ class App(tk.Tk):
             self.bot.settings["webapp_permission"] = [
                 c for c in self.bot.settings.get("webapp_permission", [])
                 if c != chat_id]
+            self.bot.settings["webapp_revoked"] = [
+                c for c in self.bot.settings.get("webapp_revoked", [])
+                if c != chat_id]
             self.bot.settings.get("names", {}).pop(str(chat_id), None)
             self.bot.save_settings()
             self.data.log("إلغاء ربط مشرف %s" % label)
@@ -14354,12 +14408,11 @@ class App(tk.Tk):
                     "المشرفون", "المدير له صلاحية صفحة الحضور دائماً.")
                 return
             label = names.get(str(chat_id)) or chat_id
-            granted = self.bot.settings.setdefault("webapp_permission", [])
-            if chat_id in granted:
-                granted.remove(chat_id)
+            if self.bot.has_webapp(chat_id):
+                self.bot.revoke_webapp(chat_id)
                 action = "سحب"
             else:
-                granted.append(chat_id)
+                self.bot.grant_webapp(chat_id)
                 action = "منح"
             self.bot.save_settings()
             self.data.log("%s صلاحية صفحة الحضور للمشرف %s"
@@ -14404,6 +14457,7 @@ class App(tk.Tk):
                     "supervisors", []).append(chat_id)
                 self.bot.settings.setdefault(
                     "names", {})[str(chat_id)] = request.get("name", "مشرف")
+                self.bot.grant_webapp(chat_id)
                 self.bot.save_settings()
                 self.bot.send(
                     chat_id,
