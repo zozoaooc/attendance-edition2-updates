@@ -49,7 +49,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "سكليف": "سكليف", "إجازة": "إجازة",
           "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "3.18"
+EDITION2_VERSION = "3.19"
 # صفحة حضور موظفين 2 داخل تلقرام (خدمة Cloudflare مجانية):
 # تتحقق من توقيع initData وصلاحية المشرف، والتسجيل يمر
 # بمنطق هذا البرنامج نفسه وحفظه المتحقق. لا توكن في الصفحة.
@@ -3003,6 +3003,63 @@ class Data:
             return day_schedule_short(sched)
         return self.shift_label(idx)
 
+    def periods_label(self, emp, day):
+        """دوام اليوم الفعلي نصاً للتنبيهات: «شفتان 9:00 صباحاً–
+        12:00 ظهراً و4:00 عصراً–12:00 ليلاً» ونحوها، والاستثناء
+        والجمعة باسمهما حتى لا يلتبس سبب التنبيه على المشرف."""
+        periods = self.effective_periods(emp, day)
+        spans = " و".join(
+            "%s–%s" % (arabic_clock("%02d:%02d" % (s // 60, s % 60)),
+                       arabic_clock("%02d:%02d" % (e // 60, e % 60)))
+            for s, e in periods)
+        if night_exception_of(emp, day):
+            return "عمل ليلاً %s" % spans
+        sched = day_schedule_of(emp, day)
+        if sched:
+            return "دوام اليوم الاستثنائي %s" % spans
+        if self._is_friday(day):
+            return "الجمعة %s" % spans
+        return "%s %s" % ("شفتان" if len(periods) == 2
+                          else "شفت واحد", spans)
+
+    def off_shift_info(self, idx, day, time_text):
+        """هل دخول بهذا الوقت «في غير دوامه»؟ بتعريف المستخدم:
+        قبل بداية فترته بساعة أو أقل عادي، وداخل فترته عادي
+        متأخراً كان أو لا، والمشكلة بعد خروجه وانتهاء دوامه ثم
+        تحضيره، أو قبل فترته بأكثر من ساعة. يرجع dict للتنبيه
+        أو None إن كان عادياً. دوام اليوم الاستثنائي والليلي
+        والجمعة على فتراتها الفعلية فلا تنبيه كاذب."""
+        emp = self.employees[idx]
+        parsed = parse_clock_time(time_text)
+        if not parsed:
+            return None
+        minutes = _time_min(parsed)
+        periods = self.effective_periods(emp, day)
+        for start, end in periods:
+            if start - 60 <= minutes <= end:
+                return None
+        return {"number": emp_number(idx),
+                "name": emp.get("name", "").strip(),
+                "day": int(day), "time": parsed,
+                "periods": [list(p) for p in periods],
+                "shift_label": self.periods_label(emp, day)}
+
+    def off_shift_entries(self, idx, day):
+        """دخولات اليوم المسجلة الشاذة [{slot, time, by}] بتعريف
+        off_shift_info نفسه، فتختفي من الخانة واللون الأحمر
+        متى صُحّح الوقت أو أُلغي الدخول."""
+        emp = self.employees[idx]
+        punches = emp.get("punches", {}).get(str(day), {})
+        out = []
+        for slot in ("in1", "in2"):
+            text = punches.get(slot)
+            if text and self.off_shift_info(idx, day, text):
+                out.append({"slot": slot,
+                            "time": parse_clock_time(text) or text,
+                            "by": _supervisor_name(
+                                punch_by_of(emp, day, slot))})
+        return out
+
     @staticmethod
     def _punch_events(punches):
         """أحداث الدخول/الخروج المسجلة بترتيبها [(نوع, نص, دقائق)].
@@ -4989,6 +5046,159 @@ class Bot:
                 on_fail=lambda c=chat_id, m=message_id:
                 self.edit_inline(c, m, text, []))
         return {str(c) for c in messages}
+
+    # ---- إشعار «حُضّر في غير دوامه» (3.19: أفكار 1+2+3+6) ----
+    def _off_shift_store(self):
+        store = self.settings.get("off_shift_alerts")
+        if not isinstance(store, dict):
+            store = {}
+            self.settings["off_shift_alerts"] = store
+        return store
+
+    def _off_shift_key(self, number, day, time_text):
+        return "%d-%d-%d:%d:%s" % (self.data.year, self.data.month,
+                                    int(day), number, time_text)
+
+    def notify_off_shift(self, idx, day, time_text, supervisor):
+        """إشعار فوري لكل المشرفين والمدير بدخول شاذ سُجّل بعد
+        تأكيد المشرف، بزر فتح بطاقة العامل وزر إلغاء التحضيرة.
+        مرة واحدة لنفس التحضيرة: مفتاحها في الإعدادات يمنع
+        التكرار ولو أعيد الإرسال أو شُغّل البرنامج من جديد."""
+        info = self.data.off_shift_info(idx, day, time_text)
+        if not info:
+            return False
+        store = self._off_shift_store()
+        key = self._off_shift_key(info["number"], day, info["time"])
+        if key in store:
+            return False
+        targets = self._absent_targets()
+        if not targets or not self.settings.get("token", "").strip():
+            return False
+        entry = {"number": info["number"], "name": info["name"],
+                 "day": int(day), "time": info["time"],
+                 "by": supervisor, "messages": {}}
+        store[key] = entry
+        try:
+            self.save_settings()
+        except Exception:
+            pass
+        text = ("⚠️ تحضير في غير دوامه\n"
+                "%d — %s\nدوامه %s، وحُضّر يوم %d الساعة %s\nحضّره: %s\n"
+                "إن كان خطأ فألغِه الآن:"
+                % (info["number"], info["name"], info["shift_label"],
+                   int(day), arabic_clock(info["time"]), supervisor))
+        rows = [[("📱 فتح بطاقة العامل",
+                  "webapp:open:%d" % info["number"])],
+                [("✖ إلغاء التحضيرة", "offshift:cancel:" + key)]]
+        for chat_id in targets:
+            def _sent(message_id, c=chat_id):
+                if message_id:
+                    entry["messages"][str(c)] = message_id
+                    try:
+                        self.save_settings()
+                    except Exception:
+                        pass
+            self.send_inline(chat_id, text, rows, on_sent=_sent)
+        return True
+
+    def _close_off_shift_alert(self, key, text):
+        """حذف رسائل الإشعار عند الكل أو تعديلها بنص الإغلاق
+        بلا أزرار إن تعذّر الحذف، وإزالة مفتاحه من المخزن."""
+        store = self._off_shift_store()
+        entry = store.pop(key, None)
+        try:
+            self.save_settings()
+        except Exception:
+            pass
+        if not isinstance(entry, dict):
+            return
+        for chat_id, message_id in (entry.get("messages")
+                                    or {}).items():
+            self.delete_inline(
+                chat_id, message_id,
+                on_fail=lambda c=chat_id, m=message_id:
+                self.edit_inline(c, m, text, []))
+
+    def refresh_off_shift_alerts(self):
+        """من صُحّح تحضيره الشاذ أو أُلغي من أي طريق يختفي
+        إشعاره من عند الكل، فلا يبقى زر على تحضيرة لم تعد موجودة."""
+        store = self._off_shift_store()
+        for key in list(store):
+            entry = store.get(key) or {}
+            idx = int(entry.get("number") or 0) - NUMBER_BASE
+            day = int(entry.get("day") or 0)
+            if not (0 <= idx < len(self.data.employees)) or not day:
+                continue
+            punches = self.data.employees[idx].get(
+                "punches", {}).get(str(day), {})
+            still = any(punches.get(slot) == entry.get("time")
+                        for slot in ("in1", "in2")) and \
+                self.data.off_shift_info(idx, day, entry.get("time"))
+            if not still:
+                self._close_off_shift_alert(
+                    key, "صُحّح تحضير %d — %s أو أُلغي، فانتهى "
+                         "إشعار «في غير دوامه» ✓"
+                    % (entry.get("number"), entry.get("name", "")))
+
+    def handle_off_shift_callback(self, chat_id, data, callback_id,
+                                  message_id):
+        """زر «إلغاء التحضيرة» في إشعار في غير دوامه: يلغي شفت
+        الدخول الشاذ بمنطق الإلغاء نفسه، ويُسجل باسم من ألغى،
+        ويختفي الإشعار من عند الكل. أول إلغاء يعتمد."""
+        alert = ""
+        if chat_id not in self.settings.get("supervisors", []) \
+                and not self.is_manager(chat_id):
+            alert = "هذا بوت المشرفين فقط."
+        key = str(data).split("offshift:cancel:", 1)[-1]
+        entry = self._off_shift_store().get(key)
+        if not alert and not isinstance(entry, dict):
+            alert = "أُلغيت هذه التحضيرة أو صُحّحت من قبل."
+        self.answer_callback(callback_id, alert)
+        if alert:
+            if isinstance(entry, dict) is False and message_id:
+                self.edit_inline(chat_id, message_id, alert, [])
+            return
+        idx = int(entry["number"]) - NUMBER_BASE
+        day = int(entry["day"])
+        emp = self.data.employees[idx]
+        punches = emp.get("punches", {}).get(str(day), {})
+        slot = next((s for s in ("in1", "in2")
+                     if punches.get(s) == entry["time"]), None)
+        supervisor = self.sup_name(chat_id)
+        if slot is None:
+            self._close_off_shift_alert(
+                key, "صُحّح تحضير %d — %s أو أُلغي، فانتهى "
+                     "إشعار «في غير دوامه» ✓"
+                % (entry["number"], entry["name"]))
+            return
+        periods = self.data.effective_periods(emp, day)
+        which = ("evening" if slot == "in2" else
+                 "morning" if len(periods) == 2 else "noon")
+        try:
+            result = self.data.cancel_attendance_verified(
+                idx, day, which, source="البوت — %s" % supervisor,
+                date=self._today())
+        except SaveError:
+            self.send(chat_id,
+                      "⚠️ لم يُحفظ إلغاء تحضيرة %d — %s، أعد "
+                      "المحاولة. لم يتغير شيء."
+                      % (entry["number"], entry["name"]))
+            return
+        if not result.get("ok"):
+            self.send(chat_id, "⚠️ لم تُلغَ تحضيرة %d — %s: %s"
+                      % (entry["number"], entry["name"],
+                         result.get("reason", "")))
+            return
+        self.data.log(
+            "أُلغيت تحضيرة في غير دوامه رقم %d — %s — يوم %d "
+            "الساعة %s من إشعار المشرفين"
+            % (entry["number"], entry["name"], day,
+               arabic_clock(entry["time"])),
+            source="البوت — %s" % supervisor)
+        self._close_off_shift_alert(
+            key, "ألغى %s تحضيرة %d — %s في غير دوامه ✓"
+            % (supervisor, entry["number"], entry["name"]))
+        self.on_change()
 
     def assign_shift(self, idx, value, by=None):
         """تعيين شفت، وحذف إشعارات بلا شفت من عند الكل إن كان
@@ -7418,6 +7628,7 @@ class Bot:
         self.data.apply_pending_shifts(now=now)
         with self.data.period_context(today):
             day = today.day
+            self.refresh_off_shift_alerts()
             workers = []
             hourly_counts = [0] * 24
             inside_count = done_count = 0
@@ -7557,6 +7768,12 @@ class Bot:
                     "day_label": "دوام أمس" if yesterday_inside else "",
                     "last_op": (self._webapp_last_op(emp, day) or {})
                     .get("label", ""),
+                    "periods": [list(p) for p in periods],
+                    "shift_label": self.data.periods_label(emp, day),
+                    "off_shift": [
+                        dict(e, by_color=supervisor_color(e["by"])
+                             or "")
+                        for e in self.data.off_shift_entries(idx, day)],
                     "early_exit": bool(
                         page == "exit" and not yesterday_inside
                         and self.data.early_exit(
@@ -7681,6 +7898,28 @@ class Bot:
         except Exception:
             pass
         if result.get("ok"):
+            # أي طريق سجّل دخولاً شاذاً اليوم (يوم معين/تعديل
+            # أوقات) يُشعر المشرفين، والمفتاح يمنع التكرار؛
+            # وأي تصحيح/إلغاء يغلق إشعاره عند الكل.
+            try:
+                with self.data.period_context(now.date()):
+                    numbers = op.get("worker_ids") or [
+                        op.get("worker_id")]
+                    for raw in numbers:
+                        try:
+                            idx = int(raw or 0) - NUMBER_BASE
+                        except (TypeError, ValueError):
+                            continue
+                        if 0 <= idx < len(self.data.employees):
+                            for e in self.data.off_shift_entries(
+                                    idx, now.day):
+                                self.notify_off_shift(
+                                    idx, now.day, e["time"],
+                                    self.sup_name(
+                                        op.get("supervisor_id")))
+                    self.refresh_off_shift_alerts()
+            except Exception:
+                pass
             self.on_change()
         return {"request_id": request_id, "ok": bool(result.get("ok")),
                 "message": result.get("message", ""),
@@ -7774,6 +8013,22 @@ class Bot:
                                "شفتان" if op["set_shift"] == 2
                                else "شفت واحد"), source=source)
                     kind = "in" if action == "entry" else "out"
+                    if kind == "in" and not op.get(
+                            "off_shift_confirmed"):
+                        info = self.data.off_shift_info(
+                            idx, day, time_text)
+                        if info:
+                            return {"ok": False,
+                                    "needs_confirm": True,
+                                    "message":
+                                    "⚠️ انتبه، هذا تحضير في غير "
+                                    "دوامه: %s (%d) دوامه %s، "
+                                    "والآن %s. لم يُسجل شيء؛ "
+                                    "أكّد من الصفحة إن كنت "
+                                    "تقصده هو."
+                                    % (name, number,
+                                       info["shift_label"],
+                                       arabic_clock(time_text))}
                     res = self.data.punch_verified(
                         idx, kind, day, time_text, source=source,
                         date=op_dt.date())
@@ -7790,6 +8045,10 @@ class Bot:
                         self.data.save_exit_reason(
                             idx, res.get("day", day),
                             str(op["reason"])[:200], supervisor)
+                    if action == "entry":
+                        self.notify_off_shift(
+                            idx, res.get("day", day), time_text,
+                            supervisor)
                     verb = "دخول" if action == "entry" else "خروج"
                     return {"ok": True, "undoable": True,
                             "day": res.get("day", day),
@@ -8298,6 +8557,34 @@ class Bot:
             return {"ok": False,
                     "message": "المجموعة أكبر من 100 عامل."}
         day = op_dt.day
+        if bulk_action == "entry":
+            confirmed_ids = set()
+            for raw in op.get("off_shift_confirmed_ids") or []:
+                try:
+                    confirmed_ids.add(int(raw))
+                except (TypeError, ValueError):
+                    pass
+            odd = []
+            for number in ids:
+                idx = number - NUMBER_BASE
+                if number in confirmed_ids or not (
+                        0 <= idx < len(self.data.employees)):
+                    continue
+                info = self.data.off_shift_info(
+                    idx, day, op_dt.strftime("%H:%M"))
+                if info:
+                    odd.append(info)
+            if odd:
+                return {"ok": False, "needs_confirm": True,
+                        "off_shift": odd,
+                        "message": "⚠️ في المجموعة %d في غير "
+                                   "دوامهم: %s. لم يُسجل شيء؛ "
+                                   "استبعدهم أو أكّد الكل من "
+                                   "الصفحة."
+                                   % (len(odd), "، ".join(
+                                       "%s (%d)" % (o["name"],
+                                                    o["number"])
+                                       for o in odd))}
         restore = {}
         done, failed = [], []
         for number in ids:
@@ -8311,6 +8598,7 @@ class Bot:
             sub = dict(op)
             sub.update({"action": bulk_action, "worker_id": number,
                         "worker_ids": [], "bulk_action": "",
+                        "off_shift_confirmed": 1,
                         "absent_scope": "full"
                         if bulk_action == "absent" else ""})
             result = self._apply_webapp_op_inner(sub, now)
@@ -11236,7 +11524,8 @@ class Bot:
                   buttons=self.main_buttons(chat_id))
         self._noon_next(chat_id, state)
 
-    def _punch_number(self, chat_id, state, number, time_text):
+    def _punch_number(self, chat_id, state, number, time_text,
+                      off_confirmed=False):
         for i, emp in enumerate(self.data.employees):
             if emp_number(i) == number and emp.get("name", "").strip():
                 if self.data.shift_of(i) is None and not \
@@ -11257,6 +11546,26 @@ class Bot:
                     str(chat_id), "مشرف")
                 today = self._today()
                 day = today.day
+                if state["kind"] == "in" and not off_confirmed:
+                    info = self.data.off_shift_info(i, day, time_text)
+                    if info:
+                        # تنبيه قبل الحفظ (فكرة 1): لا تسجيل إلا
+                        # بتأكيد صريح أنه يقصد هذا العامل
+                        self.states[chat_id] = {
+                            "step": "off_shift_confirm",
+                            "number": number, "time_text": time_text,
+                            "count": state.get("count", 0)}
+                        self.send_inline(
+                            chat_id,
+                            "⚠️ انتبه، هذا تحضير في غير دوامه\n"
+                            "%d — %s\nدوامه %s، والآن %s\n"
+                            "هل أنت متأكد أنك تقصده هو؟"
+                            % (number, emp["name"],
+                               info["shift_label"],
+                               arabic_clock(time_text)),
+                            [[("✖ إلغاء، خطأ", "offshift:no")],
+                             [("نعم، حضّره", "offshift:yes")]])
+                        return
                 try:
                     result = self.data.punch_verified(
                         i, state["kind"], day, time_text,
@@ -11288,6 +11597,9 @@ class Bot:
                 label = result["label"]
                 state["count"] = state.get("count", 0) + 1
                 self.on_change()
+                if state["kind"] == "in":
+                    self.notify_off_shift(i, result["day"],
+                                          time_text, supervisor)
                 if (state["kind"] == "out"
                         and self.data.early_exit(
                             i, result["day"], time_text)):
@@ -11468,6 +11780,48 @@ class Bot:
                                message_id=None, time_text=""):
         if not time_text:
             time_text = self._now().strftime("%H:%M")
+        if str(data).startswith("offshift:cancel:"):
+            self.handle_off_shift_callback(
+                chat_id, data, callback_id, message_id)
+            return
+        if data in ("offshift:yes", "offshift:no"):
+            # تأكيد/إلغاء تنبيه ما قبل الحفظ في البوت
+            alert = ""
+            if chat_id not in self.settings.get("supervisors", []) \
+                    and not self.is_manager(chat_id):
+                alert = "هذا بوت المشرفين فقط."
+            state = self.states.get(chat_id) or {}
+            if not alert and state.get("step") != \
+                    "off_shift_confirm":
+                alert = "انتهت هذه الرسالة، لم يُسجل شيء."
+            self.answer_callback(callback_id, alert)
+            if alert:
+                if message_id:
+                    self.edit_inline(chat_id, message_id, alert, [])
+                return
+            number = state["number"]
+            count = state.get("count", 0)
+            if data == "offshift:no":
+                self.states[chat_id] = {"step": "punch",
+                                        "kind": "in",
+                                        "count": count}
+                if message_id:
+                    self.edit_inline(
+                        chat_id, message_id,
+                        "أُلغي، لم يُسجل دخول %d. أرسل الرقم "
+                        "الصحيح أو «✔ انتهاء»." % number, [])
+                return
+            self.states[chat_id] = {"step": "punch", "kind": "in",
+                                    "count": count}
+            if message_id:
+                self.edit_inline(
+                    chat_id, message_id,
+                    "أكّد المشرف تحضير %d في غير دوامه." % number,
+                    [])
+            self._punch_number(
+                chat_id, self.states[chat_id], number,
+                state["time_text"], off_confirmed=True)
+            return
         if str(data).startswith("noshift:"):
             # تعيين شفت عامل بلا شفت من إشعار كل المشرفين:
             # أول اختيار يعتمد، ومن يكرر يرى من عيّنه ولا يتغير شيء
@@ -12702,7 +13056,10 @@ class App(tk.Tk):
                 status = emp.get("days", {}).get(str(day), "")
                 punches_cell = emp.get("punches", {}).get(str(day), {})
                 sup_color = supervisor_color_of(emp, day)
-                cell_bg = ("#FED7AA" if punches_cell.get("late1")
+                off_slots = {e["slot"] for e in
+                             self.data.off_shift_entries(idx, day)}
+                cell_bg = ("#FECACA" if off_slots
+                           else "#FED7AA" if punches_cell.get("late1")
                            or punches_cell.get("late2")
                            else LEAVE_BG if leave_of(emp, day)
                            else sup_color or STATUS_BG.get(status, band))
@@ -12730,7 +13087,8 @@ class App(tk.Tk):
                         # الدخول يميناً دائماً والخروج يساراً
                         sx1 = x2 - ((si % cols) + 1) * sq_w
                         sy1 = y1 + (si // cols) * sq_h
-                        bg = ("#FED7AA" if klate and punches.get(klate)
+                        bg = ("#FECACA" if key in off_slots
+                              else "#FED7AA" if klate and punches.get(klate)
                               else LEAVE_BG if leave_of(emp, day)
                               else sup_color or STATUS_BG.get(status, band)
                               if punches.get(key) else band)
@@ -12744,9 +13102,13 @@ class App(tk.Tk):
                                   if klate else 0)
                         canvas.create_text(
                             sx1 + sq_w / 2, sy1 + sq_h / 2 + 7,
-                            text=(punches.get(key, "—")
+                            text=(("⚠ " if key in off_slots else "")
+                                  + punches.get(key, "—")
                                   + (" تأخر %dد" % late_m if late_m else "")),
-                            font=("Segoe UI", 8), fill="#374151")
+                            font=("Segoe UI", 8,
+                                  "bold" if key in off_slots else "normal"),
+                            fill="#DC2626" if key in off_slots
+                            else "#374151")
                     if today_exc:
                         canvas.create_text(
                             x1 + 7, y1 + 7,
@@ -12828,10 +13190,13 @@ class App(tk.Tk):
                         font=("Segoe UI", 12 if self.official else 10,
                               "bold"))
                     if clock and not self.official:
-                        canvas.create_text((x1 + x2) / 2, y1 + 26,
-                                           text=clock,
-                                           font=("Segoe UI", 8),
-                                           fill="#374151")
+                        canvas.create_text(
+                            (x1 + x2) / 2, y1 + 26,
+                            text=("⚠ في غير دوامه " + clock
+                                  if off_slots else clock),
+                            font=("Segoe UI", 8,
+                                  "bold" if off_slots else "normal"),
+                            fill="#DC2626" if off_slots else "#374151")
                     if late_min and not self.official:
                         canvas.create_text(
                             (x1 + x2) / 2, y1 + 39,
@@ -12952,6 +13317,16 @@ class App(tk.Tk):
         if not entered and is_today:
             def enter_now():
                 now = datetime.datetime.now().strftime("%H:%M")
+                info = self.data.off_shift_info(idx, day, now)
+                if info and not messagebox.askyesno(
+                        "تحضير في غير دوامه",
+                        "⚠️ انتبه، هذا تحضير في غير دوامه\n"
+                        "%d — %s\nدوامه %s، والآن %s\n"
+                        "هل أنت متأكد أنك تقصده هو؟"
+                        % (emp_number(idx), emp["name"],
+                           info["shift_label"], arabic_clock(now)),
+                        parent=win):
+                    return
                 try:
                     result = self.data.punch_verified(
                         idx, "in", day, now, source="البرنامج",
@@ -12965,6 +13340,8 @@ class App(tk.Tk):
                 win.destroy()
                 self._refresh_after_today(day)
                 if result["ok"]:
+                    self.bot.notify_off_shift(
+                        idx, result["day"], now, "البرنامج")
                     messagebox.showinfo(
                         "دوام اليوم",
                         "✓ %d — %s %s يوم %d الساعة %s"
@@ -14036,6 +14413,8 @@ class App(tk.Tk):
                     result = "◷ " + result
                 supervisor = supervisor_name_of(emp, day)
                 cells = {}
+                off_slots = {e["slot"] for e in
+                             self.data.off_shift_entries(i, int(day))}
                 for slot in PUNCH_SLOTS:
                     source = punch_by_of(emp, day, slot)
                     edited = punch_edited_of(emp, day, slot)
@@ -14043,7 +14422,11 @@ class App(tk.Tk):
                             if punches.get(slot) else "—")
                     if punches.get(slot) and edited:
                         text += "\n(معدّل)"
-                    cells[slot] = (text, punch_slot_color(source)
+                    if slot in off_slots:
+                        text = "⚠ " + text + "\nفي غير دوامه"
+                    cells[slot] = (text, "#FECACA"
+                                   if slot in off_slots else
+                                   punch_slot_color(source)
                                    if punches.get(slot) else None)
                     who = punch_supervisor_name(source)
                     if punches.get(slot) and who and \
@@ -14105,6 +14488,11 @@ class App(tk.Tk):
                          font=("Segoe UI", 11, "bold"),
                          padx=12, pady=2, relief="solid",
                          borderwidth=1).pack(side="right", padx=3)
+            tk.Label(legend, text="أحمر = دخول في غير دوامه",
+                     bg="#FECACA", fg="#DC2626",
+                     font=("Segoe UI", 10, "bold"), padx=10,
+                     pady=2, relief="solid", borderwidth=1).pack(
+                         side="right", padx=3)
             tk.Label(legend, text="أبيض = مشرف الخانة غير معروف",
                      bg="white", font=("Segoe UI", 10), padx=10,
                      pady=2, relief="solid", borderwidth=1).pack(
