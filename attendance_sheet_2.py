@@ -49,7 +49,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "سكليف": "سكليف", "إجازة": "إجازة",
           "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "3.19"
+EDITION2_VERSION = "3.20"
 # صفحة حضور موظفين 2 داخل تلقرام (خدمة Cloudflare مجانية):
 # تتحقق من توقيع initData وصلاحية المشرف، والتسجيل يمر
 # بمنطق هذا البرنامج نفسه وحفظه المتحقق. لا توكن في الصفحة.
@@ -437,6 +437,23 @@ def day_schedule_of(emp, day):
     if kind == "two":
         return {"type": "two", "start": "09:00", "end": "24:00",
                 "by": by}
+    if kind == "shift":
+        try:
+            shift_id = int(raw.get("shift"))
+            periods = [[int(p[0]), int(p[1])]
+                       for p in raw.get("periods") or []]
+        except Exception:
+            return None
+        if not periods:
+            return None
+        return {"type": "shift", "shift": shift_id,
+                "name": str(raw.get("name") or "شفت مخصص"),
+                "periods": periods,
+                "start": "%02d:%02d" % (periods[0][0] // 60 % 24,
+                                        periods[0][0] % 60),
+                "end": "%02d:%02d" % (periods[-1][1] // 60 % 24,
+                                      periods[-1][1] % 60),
+                "by": by}
     if kind == "manual":
         start = parse_day_time(raw.get("start", ""))
         end = parse_day_time(raw.get("end", ""), allow_24=True)
@@ -456,6 +473,14 @@ def day_schedule_text(sched, with_by=False):
         text = ("دوام اليوم: شفتان %s–%s و%s–%s"
                 % (arabic_clock("09:00"), arabic_clock("12:00"),
                    arabic_clock("16:00"), arabic_clock("24:00")))
+    elif sched["type"] == "shift":
+        spans = " و".join(
+            "%s–%s" % (arabic_clock("%02d:%02d" % (a // 60 % 24,
+                                                    a % 60)),
+                       arabic_clock("%02d:%02d" % (b // 60 % 24,
+                                                    b % 60)))
+            for a, b in sched["periods"])
+        text = "دوام اليوم: %s %s" % (sched["name"], spans)
     else:
         text = ("دوام اليوم: وقت يدوي %s–%s"
                 % (arabic_clock(sched["start"]),
@@ -472,6 +497,8 @@ def day_schedule_short(sched):
         return "شفت واحد اليوم"
     if sched["type"] == "two":
         return "شفتان اليوم"
+    if sched["type"] == "shift":
+        return "%s اليوم" % sched["name"]
     return ("وقت يدوي اليوم %s–%s"
             % (arabic_clock(sched["start"]),
                arabic_clock(sched["end"])))
@@ -1409,10 +1436,244 @@ class Data:
                     time.sleep(0.05)
             raise SaveError("لم يُحفظ ملف الشفتات: %s" % last)
 
+
+    # ---- سجل الشفتات (3.20): القياسيان كما هما، ومخصصة يضيفها
+    # المالك/المشرفون بلا حد لعددها، في ملف الشفتات نفسه تحت
+    # _custom_shifts حتى تنتقل بالمزامنة ولا تضيع بأي حفظ آخر.
+    # قيمة شفت العامل رقم: 1 شفت واحد، 2 شفتان، 3 فأعلى مخصص.
+    BUILTIN_SHIFTS = {
+        1: {"name": "شفت واحد", "periods": [[720, 1440]]},
+        2: {"name": "شفتان", "periods": [[540, 720], [960, 1440]]},
+    }
+
+    def custom_shifts(self):
+        raw = self.shifts_map().get("_custom_shifts")
+        return raw if isinstance(raw, dict) else {}
+
+    def shift_def(self, value):
+        """تعريف شفت برقمه {id,name,periods,archived,by} أو None.
+        المؤرشف يبقى معروفاً لتاريخ عماله وإن خفي من الاختيارات."""
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            return None
+        if value in self.BUILTIN_SHIFTS:
+            base = self.BUILTIN_SHIFTS[value]
+            return {"id": value, "name": base["name"],
+                    "periods": [list(p) for p in base["periods"]],
+                    "archived": False, "by": "", "builtin": True}
+        rec = self.custom_shifts().get(str(value))
+        if not isinstance(rec, dict) or not rec.get("name"):
+            return None
+        periods = []
+        for p in rec.get("periods") or []:
+            try:
+                periods.append([int(p[0]), int(p[1])])
+            except Exception:
+                return None
+        if not periods:
+            return None
+        return {"id": value, "name": str(rec["name"]),
+                "periods": periods,
+                "archived": bool(rec.get("archived")),
+                "by": rec.get("by", "") or "", "builtin": False}
+
+    def valid_shift(self, value, allow_archived=True):
+        d = self.shift_def(value)
+        return bool(d and (allow_archived or not d["archived"]))
+
+    def shift_defs(self, include_archived=False):
+        """كل الشفتات مرتبة ببداية أول فترة ثم الاسم، بلا حد
+        لعددها؛ كل قائمة ومجموعة وزر يتولد منها ديناميكياً."""
+        out = [self.shift_def(1), self.shift_def(2)]
+        for key in self.custom_shifts():
+            d = self.shift_def(key)
+            if d and (include_archived or not d["archived"]):
+                out.append(d)
+        out.sort(key=lambda d: (d["periods"][0][0], d["name"],
+                                d["id"]))
+        return out
+
+    def shift_name(self, value):
+        d = self.shift_def(value)
+        return d["name"] if d else "لم يُحدد شفته"
+
+    def shift_periods_of(self, value):
+        d = self.shift_def(value)
+        return [tuple(p) for p in d["periods"]] if d else [(720, 1440)]
+
+    @staticmethod
+    def shift_periods_text(periods):
+        return " و".join(
+            "%s–%s" % (arabic_clock("%02d:%02d" % (a // 60 % 24,
+                                                    a % 60)),
+                       arabic_clock("%02d:%02d" % (b // 60 % 24,
+                                                    b % 60)))
+            for a, b in periods)
+
+    def shift_def_text(self, value):
+        d = self.shift_def(value)
+        if not d:
+            return "لم يُحدد شفته"
+        return "%s %s" % (d["name"],
+                          self.shift_periods_text(d["periods"]))
+
+    def _validate_shift_def(self, name, periods, exclude_id=None):
+        """(اسم, فترات بالدقائق) أو (None, سبب الرفض). فترة أو
+        فترتان، الثانية بعد الأولى بلا تداخل، وفترة تعبر منتصف
+        الليل مقبولة (نهايتها أصغر من بدايتها فتُحسب لليوم التالي)."""
+        name = str(name or "").strip()
+        if len(name) < 2 or len(name) > 40:
+            return None, "اسم الشفت من حرفين إلى 40 حرفاً."
+        for d in self.shift_defs():
+            if d["id"] != exclude_id and \
+                    normalize(d["name"]) == normalize(name):
+                return None, "يوجد شفت بنفس الاسم: %s." % d["name"]
+        if not isinstance(periods, (list, tuple)) or \
+                len(periods) not in (1, 2):
+            return None, "الشفت فترة واحدة أو فترتان."
+        out = []
+        for p in periods:
+            try:
+                raw_a, raw_b = p[0], p[1]
+            except Exception:
+                return None, "أوقات الشفت غير صحيحة."
+            a = (_time_min(parse_day_time(str(raw_a),
+                                          allow_24=True))
+                 if isinstance(raw_a, str) else int(raw_a))
+            b = (_time_min(parse_day_time(str(raw_b),
+                                          allow_24=True))
+                 if isinstance(raw_b, str) else int(raw_b))
+            if a is None or b is None or not (0 <= a < 1440) \
+                    or not (0 < b <= 1440):
+                return None, "أوقات الشفت غير صحيحة، اكتبها ساعة:دقائق."
+            if b <= a:
+                b += 1440  # خروج بعد منتصف الليل لليوم التالي
+            if b - a > 18 * 60:
+                return None, "فترة الشفت أطول من 18 ساعة."
+            out.append([a, b])
+        if len(out) == 2:
+            if out[1][0] <= out[0][1]:
+                return None, ("الفترة الثانية تبدأ قبل انتهاء "
+                              "الأولى أو تتداخل معها.")
+            if out[1][1] - out[0][0] > 1440:
+                return None, "فترتا الشفت تتجاوزان يوماً كاملاً."
+        return (name, out), ""
+
+    def add_custom_shift(self, name, periods, by="", source="البرنامج"):
+        """إضافة شفت مخصص؛ يرجع (الرقم, "") أو (None, سبب).
+        لا يُقال تم إلا بعد حفظ ملف الشفتات وقراءة تحققه."""
+        ok, err = self._validate_shift_def(name, periods)
+        if not ok:
+            return None, err
+        name, periods = ok
+        mapping = self.shifts_map()
+        custom = mapping.get("_custom_shifts")
+        if not isinstance(custom, dict):
+            custom = {}
+            mapping["_custom_shifts"] = custom
+        new_id = 3
+        while str(new_id) in custom:
+            new_id += 1
+        custom[str(new_id)] = {"name": name, "periods": periods,
+                               "by": by or "", "archived": False}
+        try:
+            self._save_shifts_map(mapping)
+        except SaveError:
+            return None, "لم يُحفظ الشفت على القرص، أعد المحاولة."
+        if not self.shift_def(new_id):
+            return None, "لم يُحفظ الشفت على القرص، أعد المحاولة."
+        self.log("إضافة شفت جديد: %s — أضافه %s"
+                 % (self.shift_def_text(new_id), by or "المدير"),
+                 source=source)
+        return new_id, ""
+
+    def update_custom_shift(self, shift_id, name, periods, by="",
+                            source="البرنامج"):
+        """تعديل اسم/أوقات شفت مخصص ينعكس على عماله من الآن:
+        يوم اليوم يُعاد حسابه بأوقاته المسجلة، والماضي لا يُمس."""
+        d = self.shift_def(shift_id)
+        if not d or d["builtin"]:
+            return False, "الشفتان القياسيان لا يُعدَّلان."
+        ok, err = self._validate_shift_def(
+            name, periods, exclude_id=d["id"])
+        if not ok:
+            return False, err
+        name, periods = ok
+        old_text = self.shift_def_text(d["id"])
+        mapping = self.shifts_map()
+        rec = mapping["_custom_shifts"][str(d["id"])]
+        rec["name"], rec["periods"] = name, periods
+        rec["by"] = by or rec.get("by", "")
+        rec["archived"] = False
+        try:
+            self._save_shifts_map(mapping)
+        except SaveError:
+            return False, "لم يُحفظ تعديل الشفت على القرص، أعد المحاولة."
+        today = datetime.date.today()
+        if today.day in period_days(self.year, self.month) and \
+                self._period_of_date(today) == (self.year, self.month):
+            for idx, emp in enumerate(self.employees):
+                if self.shift_of(idx) == d["id"] and \
+                        emp.get("punches", {}).get(str(today.day)):
+                    self._recalc_day(idx, today.day, source=source)
+            self.save()
+        self.log("تعديل شفت: «%s» صار «%s» — عدّله %s، وينعكس "
+                 "على عماله من الآن والماضي كما هو"
+                 % (old_text, self.shift_def_text(d["id"]),
+                    by or "المدير"), source=source)
+        return True, ""
+
+    def archive_custom_shift(self, shift_id, by="", source="البرنامج"):
+        """أرشفة شفت مخصص: ممنوعة وفيه عمال أو تغيير معلّق إليه،
+        فيُنقل عماله أولاً. لا حذف أبداً: تاريخه يبقى باسمه."""
+        d = self.shift_def(shift_id)
+        if not d or d["builtin"]:
+            return False, "الشفتان القياسيان لا يُؤرشفان."
+        workers = [emp_number(i) for i, e in enumerate(self.employees)
+                   if e.get("name", "").strip()
+                   and self.shift_of(i) == d["id"]]
+        pend = self.shifts_map().get("_pending_shift") or {}
+        pending = [k for k, v in pend.items()
+                   if isinstance(v, dict) and v.get("value") == d["id"]]
+        if workers or pending:
+            return False, ("في الشفت عمال (%s)، انقلهم لشفت آخر "
+                           "أولاً ثم أرشفه."
+                           % "، ".join(str(x) for x in workers + pending))
+        mapping = self.shifts_map()
+        mapping["_custom_shifts"][str(d["id"])]["archived"] = True
+        try:
+            self._save_shifts_map(mapping)
+        except SaveError:
+            return False, "لم تُحفظ الأرشفة على القرص، أعد المحاولة."
+        self.log("أرشفة شفت: %s — أرشفه %s، وتاريخه باقٍ باسمه"
+                 % (self.shift_def_text(d["id"]), by or "المدير"),
+                 source=source)
+        return True, ""
+
+    def shift_groups(self, indexes=None):
+        """[(تعريف الشفت أو None, [أرقام الخانات])] مرتبة ببداية
+        أول فترة ثم الاسم، والأرقام تصاعدياً داخل المجموعة،
+        ولم يُحدد شفته أخيراً. مصدر التجميع الواحد لكل مكان."""
+        if indexes is None:
+            indexes = [i for i, e in enumerate(self.employees)
+                       if e.get("name", "").strip()]
+        by_shift = {}
+        for idx in sorted(indexes):
+            by_shift.setdefault(self.shift_of(idx), []).append(idx)
+        out = [(d, by_shift[d["id"]]) for d in
+               self.shift_defs(include_archived=True)
+               if by_shift.get(d["id"])]
+        if by_shift.get(None):
+            out.append((None, by_shift[None]))
+        return out
+
     def set_shifts(self, idx, value, by=None):
         """حفظ شفتات العامل في ملف خاص بها حتى لا تضيع بأي حفظ آخر.
         اسم من عيّن الشفت يُحفظ معه في الملف نفسه (المزامن سحابياً)
         حتى يظهر لمن يكرر الاختيار ولو بعد إعادة تشغيل."""
+        if not self.valid_shift(value, allow_archived=False):
+            raise ValueError("شفت غير موجود أو مؤرشف: %s" % value)
         mapping = self.shifts_map()
         mapping[str(emp_number(idx))] = int(value)
         pend = mapping.get("_pending_shift")
@@ -1431,7 +1692,7 @@ class Data:
     def shift_of(self, idx):
         """شفت العامل المضبوط له، أو None إن لم يُضبط بعد."""
         value = self.shifts_map().get(str(emp_number(idx)))
-        return int(value) if value in (1, 2) else None
+        return int(value) if self.valid_shift(value) else None
 
     def shift_assigned_by(self, idx):
         """اسم المشرف الذي عيّن شفت العامل، أو '' إن لم يُعرف."""
@@ -1445,7 +1706,9 @@ class Data:
         pend = self.shifts_map().get("_pending_shift")
         if isinstance(pend, dict):
             rec = pend.get(str(emp_number(idx)))
-            if isinstance(rec, dict) and rec.get("value") in (1, 2) \
+            if isinstance(rec, dict) and \
+                    self.valid_shift(rec.get("value"),
+                                     allow_archived=False) \
                     and rec.get("effective"):
                 return rec
         return None
@@ -1486,7 +1749,7 @@ class Data:
                 eff = datetime.date.fromisoformat(rec.get("effective", ""))
             except Exception:
                 continue
-            if eff > today or rec.get("value") not in (1, 2):
+            if eff > today or not self.valid_shift(rec.get("value")):
                 continue
             if eff == today and now is not None and now.hour < 6:
                 continue
@@ -1509,8 +1772,7 @@ class Data:
                 else:
                     name = ""
                 self.log("سريان تغيير شفت رقم %s — %s إلى %s من اليوم"
-                         % (key, name,
-                            "شفتان" if value == 2 else "شفت واحد"),
+                         % (key, name, self.shift_name(value)),
                          source=by or "البرنامج")
         return applied
 
@@ -1526,7 +1788,7 @@ class Data:
         except Exception:
             when = rec["effective"]
         return "يتغير شفته إلى %s من %s" % (
-            "شفتان" if rec["value"] == 2 else "شفت واحد", when)
+            self.shift_name(rec["value"]), when)
 
     def clear_shift(self, idx):
         """تفريغ شفت خانة ومن عيّنه وعلامة إشعاره: العامل الجديد
@@ -1592,15 +1854,13 @@ class Data:
         self._save_shifts_map(mapping)
 
     def shift_label(self, idx):
-        value = self.shift_of(idx)
-        return ("شفتان" if value == 2 else "شفت واحد" if value == 1
-                else "لم يُضبط شفته")
+        return self.shift_name(self.shift_of(idx))
 
     def apply_shifts(self):
         mapping = self.shifts_map()
         for i, emp in enumerate(self.employees):
             value = mapping.get(str(emp_number(i)))
-            if value in (1, 2):
+            if self.valid_shift(value):
                 emp["shifts"] = int(value)
 
     def _apply_roster(self, employees, names):
@@ -1963,7 +2223,7 @@ class Data:
         mapping = self.shifts_map()
         for i, emp in enumerate(employees):
             value = mapping.get(str(emp_number(i)))
-            if value in (1, 2):
+            if self.valid_shift(value):
                 emp["shifts"] = int(value)
         return employees
 
@@ -2399,9 +2659,17 @@ class Data:
         empty = [e for e in self.employees
                  if not e.get("name", "").strip()]
         mapping = self.shifts_map()
-        new_mapping = {}
-        if mapping.get("_reset_2026_12_25"):
-            new_mapping["_reset_2026_12_25"] = mapping["_reset_2026_12_25"]
+        new_mapping = {k: copy.deepcopy(v) for k, v in mapping.items()
+                       if k.startswith("_")}
+        remap_all = {str(emp_number(old)): str(emp_number(new))
+                     for new, (old, _e) in enumerate(named)}
+        for key in ("_assigned_by", "_no_shift_notified",
+                    "_pending_shift"):
+            meta = new_mapping.get(key)
+            if isinstance(meta, dict):
+                new_mapping[key] = {remap_all[k]: v
+                                    for k, v in meta.items()
+                                    if k in remap_all}
         alerts = mapping.get("_absent_alerts")
         if isinstance(alerts, dict):
             remap = {str(emp_number(old)): str(emp_number(new))
@@ -2418,15 +2686,8 @@ class Data:
             new_mapping["_absent_alerts"] = new_alerts
         for new_idx, (old_idx, _e) in enumerate(named):
             value = mapping.get(str(emp_number(old_idx)))
-            if value in (1, 2):
-                new_mapping[str(emp_number(new_idx))] = value
-            for key in ("_assigned_by", "_no_shift_notified"):
-                meta = mapping.get(key)
-                if isinstance(meta, dict) and str(
-                        emp_number(old_idx)) in meta:
-                    new_mapping.setdefault(key, {})[
-                        str(emp_number(new_idx))] = meta[
-                            str(emp_number(old_idx))]
+            if self.valid_shift(value):
+                new_mapping[str(emp_number(new_idx))] = int(value)
         _atomic_write_json(SHIFTS_FILE, new_mapping, indent=2)
         self._shifts_cache = new_mapping
         self._shifts_stamp = self._stamp(SHIFTS_FILE)
@@ -2568,7 +2829,7 @@ class Data:
         removed.pop(pos)
         self._save_removed(removed)
         self.save()
-        if record.get("shifts") in (1, 2):
+        if self.valid_shift(record.get("shifts")):
             self.set_shifts(idx, record["shifts"],
                             by=record.get("shift_assigned_by") or None)
         self.propagate_worker_forward(emp["name"], idx)
@@ -2976,21 +3237,23 @@ class Data:
         if sched:
             if sched["type"] == "two":
                 return [(9 * 60, 12 * 60), (16 * 60, 24 * 60)]
+            if sched["type"] == "shift":
+                live = self.shift_def(sched["shift"])
+                if live:
+                    return [tuple(p) for p in live["periods"]]
+                return [tuple(p) for p in sched["periods"]]
             return [(_time_min(sched["start"]),
                      _time_min(sched["end"]))]
         if self._is_friday(day):
             return [(14 * 60, 24 * 60)]
         shifts = emp.get("shifts")
-        if shifts not in (1, 2):
+        if not self.valid_shift(shifts):
             # الحفظ يزيل مفتاح shifts من نسخة القرص، فالشفت
             # الحقيقي في ملف الشفتات برقم العامل
             idx = next((i for i, e in enumerate(self.employees)
                         if e is emp), None)
             shifts = self.shift_of(idx) if idx is not None else 1
-        shifts = int(shifts or 1)
-        if shifts == 2:
-            return [(9 * 60, 12 * 60), (16 * 60, 24 * 60)]
-        return [(12 * 60, 24 * 60)]
+        return self.shift_periods_of(shifts or 1)
 
     def day_shift_label(self, idx, day):
         """اسم دوام اليوم للتقارير: الاستثناء إن وجد وإلا الأصلي."""
@@ -3009,8 +3272,10 @@ class Data:
         والجمعة باسمهما حتى لا يلتبس سبب التنبيه على المشرف."""
         periods = self.effective_periods(emp, day)
         spans = " و".join(
-            "%s–%s" % (arabic_clock("%02d:%02d" % (s // 60, s % 60)),
-                       arabic_clock("%02d:%02d" % (e // 60, e % 60)))
+            "%s–%s" % (arabic_clock("%02d:%02d" % (s // 60 % 24,
+                                                    s % 60)),
+                       arabic_clock("%02d:%02d" % (e // 60 % 24,
+                                                    e % 60)))
             for s, e in periods)
         if night_exception_of(emp, day):
             return "عمل ليلاً %s" % spans
@@ -3019,8 +3284,10 @@ class Data:
             return "دوام اليوم الاستثنائي %s" % spans
         if self._is_friday(day):
             return "الجمعة %s" % spans
-        return "%s %s" % ("شفتان" if len(periods) == 2
-                          else "شفت واحد", spans)
+        idx = next((i for i, e in enumerate(self.employees)
+                    if e is emp), None)
+        return "%s %s" % (self.shift_label(idx)
+                          if idx is not None else "شفت", spans)
 
     def off_shift_info(self, idx, day, time_text):
         """هل دخول بهذا الوقت «في غير دوامه»؟ بتعريف المستخدم:
@@ -3036,7 +3303,8 @@ class Data:
         minutes = _time_min(parsed)
         periods = self.effective_periods(emp, day)
         for start, end in periods:
-            if start - 60 <= minutes <= end:
+            if start - 60 <= minutes <= end or (end > 1440 and
+                    start - 60 <= minutes + 1440 <= end):
                 return None
         return {"number": emp_number(idx),
                 "name": emp.get("name", "").strip(),
@@ -3093,8 +3361,12 @@ class Data:
         late = {}
         entries = [e for e in events if e[0] == "in"]
         if len(periods) == 2:
+            # دخول أول بعد منتصف الاستراحة للفترة الثانية وحدها؛
+            # والقياسي يبقى حدّه 1 ظهراً كما كان تماماً
+            threshold = min(13 * 60,
+                            (periods[0][1] + periods[1][0]) // 2)
             first_period = 0
-            if entries and entries[0][2] >= 13 * 60:
+            if entries and entries[0][2] >= threshold:
                 first_period = 1
             entry_index = 0
             open_period = None
@@ -3107,8 +3379,11 @@ class Data:
                     entry_periods.append(period)
                     slots["in%d" % (period + 1)] = text
                     start = periods[period][0]
-                    late[period] = (minutes - start
-                                    if minutes > start + 10 else 0)
+                    at = minutes + 1440 if periods[period][1] > 1440 \
+                        and minutes + 1440 <= periods[period][1] \
+                        and minutes < start else minutes
+                    late[period] = (at - start
+                                    if at > start + 10 else 0)
                 else:
                     period = open_period if open_period is not None \
                         else min(first_period, 1)
@@ -3142,9 +3417,15 @@ class Data:
                 break
         inside_at_start = state
         if entries and not inside_at_start:
-            after = [e for e in entries if e[2] > start]
-            if after and after[0][2] > start + 10:
-                late_minutes = after[0][2] - start
+            # دخول بعد منتصف الليل داخل فترة عابرة: يُحسب بوقته
+            # بعد 24:00 فتأخيره من بداية الفترة لا يضيع
+            norm = [m + 1440 if periods[0][1] > 1440
+                    and m + 1440 <= periods[0][1]
+                    and m < start else m
+                    for _k, _t, m in entries]
+            after = [m for m in norm if m > start]
+            if after and after[0] > start + 10:
+                late_minutes = after[0] - start
         if entries:
             late[0] = late_minutes
         complete = bool(entries and events and events[-1][0] == "out")
@@ -3228,7 +3509,7 @@ class Data:
 
     def set_day_schedule(self, idx, day, sched_type, by="",
                          source="البرنامج", start_text=None,
-                         end_text=None):
+                         end_text=None, shift_id=None):
         """حفظ «دوام اليوم» لليوم فقط وإعادة حسابه فوراً إن كان
         دخل: دخوله باقٍ بلا إعادة تحضير، والتأخير والحالة
         نصف/حاضر على الدوام الجديد. يلغي العمل الليلي إن وجد.
@@ -3239,6 +3520,13 @@ class Data:
         elif sched_type == "two":
             record = {"type": "two", "start": "09:00",
                       "end": "24:00", "by": by or ""}
+        elif sched_type == "shift":
+            d = self.shift_def(shift_id)
+            if not d or d["archived"]:
+                return None
+            record = {"type": "shift", "shift": d["id"],
+                      "name": d["name"], "periods": d["periods"],
+                      "by": by or ""}
         elif sched_type == "manual":
             start = parse_day_time(start_text)
             end = parse_day_time(end_text, allow_24=True)
@@ -3525,12 +3813,13 @@ class Data:
             periods = self.effective_periods(emp, day)
             index = 1 if slot == "in2" and len(periods) == 2 else 0
             start = periods[index][0]
-            return "%02d:%02d" % (start // 60, start % 60)
+            return "%02d:%02d" % (start // 60 % 24, start % 60)
         if self._is_friday(day):
             return "14:00"
-        if shifts == 2:
-            return "16:00" if slot == "in2" else "09:00"
-        return "12:00"
+        periods = self.shift_periods_of(shifts or 1)
+        index = 1 if slot == "in2" and len(periods) == 2 else 0
+        start = periods[index][0]
+        return "%02d:%02d" % (start // 60 % 24, start % 60)
 
     def early_exit(self, idx, day, time_text):
         """خرج قبل انتهاء دوام اليوم الفعلي؟ نهاية فترته هي
@@ -3663,13 +3952,10 @@ class Data:
             return None
         if night_exception_of(emp, int(day)):
             return None
-        sched = day_schedule_of(emp, int(day))
-        if sched:
-            if sched.get("type") != "two":
-                return None
-        elif self.shift_of(idx) != 2:
+        periods = self.effective_periods(emp, int(day))
+        if len(periods) != 2:
             return None
-        if time_text < "12:00":
+        if _time_min(time_text) < periods[0][1]:
             return None
         return punches["in1"]
 
@@ -4269,7 +4555,7 @@ class Data:
 
 
 
-def export_excel(employees, year, month, path):
+def export_excel(employees, year, month, path, shift_groups=None):
     """حفظ الكشف Excel بشكل الكشف الثاني نفسه: الرقم | الاسم | الأيام."""
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -4306,7 +4592,29 @@ def export_excel(employees, year, month, path):
     for col in range(5, last_col + 1):
         ws.column_dimensions[get_column_letter(col)].width = 11
     row = 3
-    for idx, emp in enumerate(employees):
+    ordered = []
+    if shift_groups:
+        for title, group in shift_groups:
+            ordered.append(("group", title, len(group)))
+            ordered.extend(group)
+    else:
+        ordered = [i for i, e in enumerate(employees)
+                   if e.get("name", "").strip()]
+    for idx in ordered:
+        if isinstance(idx, tuple):
+            ws.merge_cells(start_row=row, start_column=1,
+                           end_row=row, end_column=last_col)
+            cell = ws.cell(row=row, column=1,
+                           value="%s (%d)" % (idx[1], idx[2]))
+            cell.font = Font(name="Arial", size=13, bold=True,
+                             color="1E3A8A")
+            cell.fill = PatternFill("solid", fgColor="DBEAFE")
+            cell.alignment = Alignment(horizontal="right",
+                                       vertical="center")
+            ws.row_dimensions[row].height = 26
+            row += 1
+            continue
+        emp = employees[idx]
         name = emp.get("name", "").strip()
         if not name:
             continue
@@ -4546,7 +4854,7 @@ def find_soffice():
     return None
 
 
-def export_pdf(employees, year, month, path):
+def export_pdf(employees, year, month, path, shift_groups=None):
     """حفظ الكشف PDF عبر LibreOffice من نفس ملف Excel."""
     soffice = find_soffice()
     if not soffice:
@@ -4554,7 +4862,8 @@ def export_pdf(employees, year, month, path):
                            "لإنتاج PDF.")
     with tempfile.TemporaryDirectory() as tmp:
         xlsx = os.path.join(tmp, "kashf2.xlsx")
-        export_excel(employees, year, month, xlsx)
+        export_excel(employees, year, month, xlsx,
+                     shift_groups=shift_groups)
         subprocess.run([soffice, "--headless", "--convert-to", "pdf",
                         "--outdir", tmp, xlsx],
                        check=True, timeout=90,
@@ -4994,8 +5303,9 @@ class Bot:
             self.send_inline(
                 chat_id,
                 "⚠️ عامل بلا شفت\n%d — %s\nحدد شفته:" % (number, name),
-                [[("شفت واحد", "noshift:%d:1" % number),
-                  ("شفتان", "noshift:%d:2" % number)]],
+                [[(d["name"], "noshift:%d:%d" % (number, d["id"]))
+                  for d in self.data.shift_defs()[i:i + 2]]
+                 for i in range(0, len(self.data.shift_defs()), 2)],
                 on_sent=lambda mid, c=chat_id: _sent(c, mid))
         return True
 
@@ -5039,7 +5349,7 @@ class Bot:
         if not isinstance(messages, dict):
             return set()
         text = ("تم تعيين %s لهذا العامل من قبل المشرف %s"
-                % ("شفتين" if value == 2 else "شفت واحد", by))
+                % (self.data.shift_name(value), by))
         for chat_id, message_id in messages.items():
             self.delete_inline(
                 chat_id, message_id,
@@ -5200,6 +5510,21 @@ class Bot:
             % (supervisor, entry["number"], entry["name"]))
         self.on_change()
 
+    def shift_choice_buttons(self):
+        """أزرار كل الشفتات من السجل ديناميكياً، صفان بصف،
+        بلا حد لعددها مهما كثرت."""
+        defs = self.data.shift_defs()
+        return [[(d["name"], "shift%d" % d["id"])
+                 for d in defs[i:i + 2]]
+                for i in range(0, len(defs), 2)]
+
+    def shift_id_from_text(self, text):
+        """اسم شفت مكتوب/مضغوط ← رقمه، قياسياً كان أو مخصصاً."""
+        for d in self.data.shift_defs():
+            if str(text or "").strip() == d["name"]:
+                return d["id"]
+        return None
+
     def assign_shift(self, idx, value, by=None):
         """تعيين شفت، وحذف إشعارات بلا شفت من عند الكل إن كان
         هذا أول تعيين لهذا العامل."""
@@ -5246,6 +5571,27 @@ class Bot:
             return date.year - 1, 12
         return date.year, date.month - 1
 
+    def _custom_absent_slot(self, slot):
+        """«c<رقم الشفت>_<رقم الفترة>» ← (تعريف الشفت, الفترة)."""
+        m = re.fullmatch(r"c(\d+)_(\d+)", str(slot or ""))
+        if not m:
+            return None, None
+        d = self.data.shift_def(int(m.group(1)))
+        pi = int(m.group(2))
+        if not d or pi >= len(d["periods"]):
+            return None, None
+        return d, pi
+
+    def absent_slot_label(self, slot):
+        d, pi = self._custom_absent_slot(slot)
+        if d:
+            if len(d["periods"]) == 1:
+                return d["name"]
+            return "%s — %s" % (d["name"],
+                                "الفترة الأولى" if pi == 0
+                                else "الفترة الثانية")
+        return self.ABSENT_SLOTS.get(slot, ("",))[0]
+
     def absent_candidates(self, slot, date):
         """[(idx, number, name)] من لم يدخلوا لهذا الشفت اليوم.
         لا يشمل من دخل أو غائب أو سكليف أو إجازة أو بلا شفت.
@@ -5272,17 +5618,20 @@ class Bot:
             shifts = self.data.shift_of(idx)
             if shifts is None and not exc and not sched:
                 continue
+            custom_def, custom_pi = self._custom_absent_slot(slot)
             if slot == "two_am" and shifts != 2:
                 continue
             if slot == "one" and shifts != 1:
                 continue
             if slot == "two_pm" and shifts != 2:
                 continue
+            if custom_def and shifts != custom_def["id"]:
+                continue
             status = emp.get("days", {}).get(day, "")
             if status == "إجازة" or leave_of(emp, day):
                 continue  # في إجازة: لا إشعار لم يحضر
             punches = emp.get("punches", {}).get(day, {})
-            if slot in ("two_pm", "day2"):
+            if slot in ("two_pm", "day2") or custom_pi == 1:
                 if punches.get("in2"):
                     continue
                 absences = shift_absences_of(emp, day)
@@ -5335,12 +5684,12 @@ class Bot:
 
     def _absent_list_view(self, key, date, page):
         entry = self.data.absent_alerts().get(key) or {}
-        label = self.ABSENT_SLOTS.get(entry.get("slot", ""), ("",))[0]
+        label = self.absent_slot_label(entry.get("slot", ""))
         remaining = self._absent_remaining(key, date)
         pages = max(1, (len(remaining) + 7) // 8)
         page = max(0, min(page, pages - 1))
-        code = [c for c, s in self.ABSENT_CODES.items()
-                if s == entry.get("slot")][0]
+        code = next((c for c, s in self.ABSENT_CODES.items()
+                     if s == entry.get("slot")), entry.get("slot", ""))
         stamp = date.strftime("%Y%m%d")
         lines = ["⚠️ لم يحضروا بعد — %s (%d)" % (label, len(remaining))]
         lines += ["%d — %s" % (number, name)
@@ -5833,6 +6182,20 @@ class Bot:
             if start <= minutes < end:
                 sent += self.send_absent_alert(
                     slot, date, self.absent_candidates(slot, date))
+        # الشفتات المخصصة بلا حد لعددها: إشعار لكل فترة بعد
+        # بدايتها بـ15 دقيقة، والجمعة للكل كما هي فلا إشعار مخصص
+        if date.weekday() != 4:
+            for d in self.data.shift_defs():
+                if d["builtin"]:
+                    continue
+                for pi, (start, end) in enumerate(d["periods"]):
+                    at = minutes + 1440 if end > 1440 and \
+                        minutes + 1440 < end else minutes
+                    if start + 15 <= at < end:
+                        slot = "c%d_%d" % (d["id"], pi)
+                        sent += self.send_absent_alert(
+                            slot, date,
+                            self.absent_candidates(slot, date))
         # عامل الاستثناء الليلي ودوام اليوم: لا إشعار قبل بداية
         # دوامه المختار + 15 دقيقة (شفت واحد اليوم 12:15 ظهراً)،
         # وإن لم يدخل بعدها وصل إشعار لكل المشرفين كالمعتاد،
@@ -5886,7 +6249,10 @@ class Bot:
             alert = "هذا بوت المشرفين فقط."
         try:
             _tag, code, stamp, action = parts[:4]
-            slot = self.ABSENT_CODES[code]
+            slot = self.ABSENT_CODES.get(code, code)
+            if slot not in self.ABSENT_SLOTS and \
+                    not self._custom_absent_slot(slot)[0]:
+                raise ValueError("خانة إشعار غير معروفة")
             date = datetime.datetime.strptime(stamp, "%Y%m%d").date()
             number = int(parts[4]) if len(parts) > 4 else 0
             extra = parts[5] if len(parts) > 5 else ""
@@ -5988,9 +6354,11 @@ class Bot:
             self.edit_inline(
                 chat_id, message_id,
                 "%d — %s: اختر شفته الجديد:" % (number, name),
-                [[("شفت واحد", "%s:setshift1:%d" % (base, number)),
-                  ("شفتان", "%s:setshift2:%d" % (base, number))],
-                 [("رجوع", "%s:back" % base)]])
+                [[(d["name"], "%s:setshift%d:%d"
+                   % (base, d["id"], number))
+                  for d in self.data.shift_defs()[i:i + 2]]
+                 for i in range(0, len(self.data.shift_defs()), 2)] +
+                [[("رجوع", "%s:back" % base)]])
             return True
         if action == "today":
             views[str(chat_id)] = {"mode": "today", "number": number,
@@ -6001,9 +6369,16 @@ class Bot:
             rows = [[("شفت واحد اليوم",
                       "%s:todayone:%d" % (base, number)),
                      ("شفتان اليوم",
-                      "%s:todaytwo:%d" % (base, number))],
-                    [("🌙 عمل ليلاً", "%s:night:%d" % (base, number)),
-                     ("وقت يدوي", "%s:todaymanual:%d" % (base, number))]]
+                      "%s:todaytwo:%d" % (base, number))]] + \
+                [[(d["name"] + " اليوم",
+                   "%s:todayshift%d:%d" % (base, d["id"], number))
+                  for d in self.data.shift_defs()
+                  if not d["builtin"]][i:i + 2]
+                 for i in range(0, len([d for d in
+                                        self.data.shift_defs()
+                                        if not d["builtin"]]), 2)] + \
+                [[("🌙 عمل ليلاً", "%s:night:%d" % (base, number)),
+                  ("وقت يدوي", "%s:todaymanual:%d" % (base, number))]]
             if current:
                 rows.append([("إلغاء دوام اليوم",
                               "%s:todaycancel:%d" % (base, number))])
@@ -6079,8 +6454,10 @@ class Bot:
                                  number=number, time_text=time_text)
             done_action = "غياب"
             confirm = "سُجّل %d — %s غائباً اليوم ✓" % (number, name)
-        elif action in ("setshift1", "setshift2"):
-            value = 2 if action == "setshift2" else 1
+        elif re.fullmatch(r"setshift\d+", action):
+            value = int(action[len("setshift"):])
+            if not self.data.valid_shift(value, allow_archived=False):
+                return True
             if self.data.shift_of(idx) is not None:
                 views[str(chat_id)] = {"mode": "shift",
                                        "number": number,
@@ -6091,7 +6468,7 @@ class Bot:
                     "%d — %s\nشفته الحالي: %s\nيصير %s من اليوم "
                     "أم من بكرة؟"
                     % (number, name, self.data.shift_label(idx),
-                       "شفتان" if value == 2 else "شفت واحد"),
+                       self.data.shift_name(value)),
                     [[("من اليوم",
                        "%s:setshift%dtoday:%d" % (base, value, number)),
                       ("من بكرة",
@@ -6102,17 +6479,18 @@ class Bot:
             self.assign_shift(idx, value, by=supervisor)
             self.data.log(
                 "تغيير شفت رقم %d — %s إلى %s من إشعار لم يحضر"
-                % (number, name, "شفتان" if value == 2 else "شفت واحد"),
+                % (number, name, self.data.shift_name(value)),
                 source=source)
             done_action = ("تغيير شفته إلى %s"
-                           % ("شفتين" if value == 2 else "شفت واحد"))
+                           % (self.data.shift_name(value)))
             confirm = ("حُفظ: رقم %d — %s صار %s ✓"
                        % (number, name,
-                          "شفتان" if value == 2 else "شفت واحد"))
-        elif action in ("setshift1today", "setshift2today",
-                        "setshift1tomorrow", "setshift2tomorrow"):
-            value = 2 if "2" in action else 1
-            label = "شفتان" if value == 2 else "شفت واحد"
+                          self.data.shift_name(value)))
+        elif re.fullmatch(r"setshift\d+(today|tomorrow)", action):
+            value = int(re.match(r"setshift(\d+)", action).group(1))
+            if not self.data.valid_shift(value, allow_archived=False):
+                return True
+            label = self.data.shift_name(value)
             if action.endswith("tomorrow"):
                 eff = today + datetime.timedelta(days=1)
                 self.data.set_pending_shift(idx, value, by=source,
@@ -6135,11 +6513,20 @@ class Bot:
                 done_action = "تغيير شفته إلى %s من اليوم" % label
                 confirm = ("حُفظ: رقم %d — %s صار %s من اليوم ✓"
                            % (number, name, label))
-        elif action in ("todayone", "todaytwo"):
-            sched_type = "one" if action == "todayone" else "two"
-            record = self.data.set_day_schedule(
-                idx, today.day, sched_type, by=supervisor,
-                source=source)
+        elif action in ("todayone", "todaytwo") or \
+                re.fullmatch(r"todayshift\d+", action):
+            if action.startswith("todayshift"):
+                record = self.data.set_day_schedule(
+                    idx, today.day, "shift", by=supervisor,
+                    source=source,
+                    shift_id=int(action[len("todayshift"):]))
+            else:
+                record = self.data.set_day_schedule(
+                    idx, today.day,
+                    "one" if action == "todayone" else "two",
+                    by=supervisor, source=source)
+            if record is None:
+                return True
             done_action = day_schedule_text(record)
             confirm = ("ضُبط دوام %d — %s: %s"
                        % (number, name, day_schedule_text(record)))
@@ -6172,7 +6559,8 @@ class Bot:
         else:
             return True
         schedule_only = action in ("todayone", "todaytwo",
-                                   "nightset", "todaycancel")
+                                   "nightset", "todaycancel") or \
+            bool(re.fullmatch(r"todayshift\d+", action))
         alerts = self.data.absent_alerts()
         entry = alerts.get(key) or {}
         worker = (entry.get("workers") or {}).setdefault(
@@ -6197,7 +6585,8 @@ class Bot:
         else:
             self.send(chat_id, confirm,
                       buttons=self.main_buttons(chat_id))
-        if action in ("todaycancel", "todayone", "todaytwo"):
+        if action in ("todaycancel", "todayone", "todaytwo") or \
+                re.fullmatch(r"todayshift\d+", action):
             # رجع لأصليّه أو بدأ دوامه المختار: إن فات موعد
             # إشعار لم يحضر وصل الآن
             self.check_absent_alerts(self._now())
@@ -6242,10 +6631,7 @@ class Bot:
             punches = emp.get("punches", {}).get(str(check_day), {})
             # مجموعة الشفت في الأسماء تتبع دوام اليوم المختار
             periods = self.data.effective_periods(emp, day)
-            if today_exception_of(emp, day):
-                effective_shift = 2 if len(periods) == 2 else 1
-            else:
-                effective_shift = self.data.shift_of(i) or 0
+            effective_shift = self.data.shift_of(i) or 0
             if kind == "absent":
                 if today_exception_of(emp, day) and not status:
                     now = self._now()
@@ -6315,12 +6701,14 @@ class Bot:
             rows.append([("إلغاء", "names:cancel")])
         return rows
 
-    SHIFT_GROUPS = ((1, "شفت واحد"), (2, "شفتان"),
-                    (0, "لم يُحدد شفته"))
+    def shift_groups_list(self):
+        return [(d["id"], d["name"])
+                for d in self.data.shift_defs()] + \
+            [(0, "لم يُحدد شفته")]
 
     def names_shift_keyboard(self, state):
         rows = []
-        for value, label in self.SHIFT_GROUPS:
+        for value, label in self.shift_groups_list():
             count = sum(1 for c in state["all_candidates"]
                         if c[3] == value)
             if value == 0 and not count:
@@ -6344,7 +6732,9 @@ class Bot:
                 "absent": "اختر الغائبين"}[state["kind"]]
         group = ""
         if state["kind"] == "in" and state.get("shift_filter") is not None:
-            group = " — " + dict(self.SHIFT_GROUPS)[state["shift_filter"]]
+            group = " — " + dict(
+                self.shift_groups_list()).get(
+                    state["shift_filter"], "")
         return ("%s%s — %s ثم اضغط تم\nالمختارون حتى الآن: %d"
                 "\nالدفعة %d من %d — المعنيون %d"
                 % (self.NAMES_TITLES[state["kind"]], group, hint,
@@ -6387,9 +6777,10 @@ class Bot:
             chat_id, message_id,
             "%d — %s: لم يُحدد شفته بعد. اختر شفته ليُسجل دخوله:"
             % (number, name),
-            [[("شفت واحد", "names:setshift:1"),
-              ("شفتان", "names:setshift:2")],
-             [("إلغاء", "names:cancel")]])
+            [[(d["name"], "names:setshift:%d" % d["id"])
+              for d in self.data.shift_defs()[i:i + 2]]
+             for i in range(0, len(self.data.shift_defs()), 2)] +
+            [[("إلغاء", "names:cancel")]])
 
     def _bulk_punch(self, numbers, kind, day, time_text, supervisor):
         """دخول/خروج جماعي: Batch ببيانات قبل سجل وtry/finally،
@@ -6543,10 +6934,12 @@ class Bot:
                 self.states[chat_id] = state
                 self.send_inline(
                     chat_id,
-                    "%d — %s: شفتان، غياب الشفت الصباحي أم "
+                    "%d — %s: %s، غياب الشفت الصباحي أم "
                     "المسائي؟\nاختر، ثم ننتقل للعامل الذي بعده. "
                     "الباقي في هذه الرسالة: %d."
-                    % (number, emp["name"], len(state["queue"])),
+                    % (number, emp["name"],
+                       self.data.shift_label(fidx),
+                       len(state["queue"])),
                     [[("غياب الشفت الصباحي",
                        "bulkabs:morning:%d" % number),
                       ("غياب الشفت المسائي",
@@ -6624,9 +7017,10 @@ class Bot:
         self.states[chat_id] = state
         self.send_inline(
             chat_id,
-            "%d — %s: شفتان، غياب الشفت الصباحي أم المسائي؟\n"
+            "%d — %s: %s، غياب الشفت الصباحي أم المسائي؟\n"
             "اختر، ثم ننتقل للعامل الذي بعده. الباقي في هذه "
-            "الرسالة: %d." % (number, emp["name"], remaining),
+            "الرسالة: %d." % (number, emp["name"],
+                              self.data.shift_label(idx), remaining),
             [[("غياب الشفت الصباحي", "bulkabs:morning:%d" % number),
               ("غياب الشفت المسائي", "bulkabs:evening:%d" % number)],
              [("✖ إلغاء", "bulkabs:cancel")]])
@@ -7643,9 +8037,6 @@ class Bot:
                     continue
                 shift = self.data.shift_of(idx) or 0
                 periods = self.data.effective_periods(emp, day)
-                eff_shift = 2 if len(periods) == 2 else 1
-                if today_exception_of(emp, day):
-                    shift = eff_shift
                 status = emp.get("days", {}).get(str(day), "")
                 punches = emp.get("punches", {}).get(str(day), {})
                 absences = shift_absences_of(emp, day)
@@ -7769,6 +8160,11 @@ class Bot:
                     "last_op": (self._webapp_last_op(emp, day) or {})
                     .get("label", ""),
                     "periods": [list(p) for p in periods],
+                    "shift_name": self.data.shift_name(shift),
+                    "shift_periods": [
+                        list(p) for p in
+                        self.data.shift_periods_of(shift)]
+                    if shift else [],
                     "shift_label": self.data.periods_label(emp, day),
                     "off_shift": [
                         dict(e, by_color=supervisor_color(e["by"])
@@ -7799,6 +8195,14 @@ class Bot:
                               % (weekday, today.day, today.month,
                                  today.year),
                 "workers": workers,
+                "shifts": [
+                    {"id": d["id"], "name": d["name"],
+                     "periods": d["periods"],
+                     "label": self.data.shift_def_text(d["id"]),
+                     "builtin": d["builtin"], "by": d["by"],
+                     "count": sum(1 for w in workers
+                                  if w["shift"] == d["id"])}
+                    for d in self.data.shift_defs()],
                 "summary": {
                     "present": sum(1 for w in workers if w["entered"]),
                     "late": sum(1 for w in workers if w["late"]),
@@ -7806,6 +8210,14 @@ class Bot:
                                    if not w["entered"]),
                 },
                 "dashboard": {
+                    "shifts": [
+                        {"id": d["id"], "name": d["name"],
+                         "periods": d["periods"],
+                         "label": self.data.shift_def_text(d["id"]),
+                         "builtin": d["builtin"], "by": d["by"],
+                         "count": sum(1 for w in workers
+                                      if w["shift"] == d["id"])}
+                        for d in self.data.shift_defs()],
                     "period_days": period_days(
                         self.data.year, self.data.month),
                     "today_day": day,
@@ -7978,6 +8390,9 @@ class Bot:
                 if action == "add_worker":
                     return self._webapp_add_worker(
                         op, supervisor, source)
+                if action == "manage_shift":
+                    return self._webapp_manage_shift(
+                        op, supervisor, source)
                 if action == "undo":
                     original = self._webapp_done_store().get(
                         str(op.get("undo_of", "")))
@@ -8004,14 +8419,16 @@ class Bot:
                 if action in ("entry", "exit"):
                     if action == "entry" and \
                             self.data.shift_of(idx) is None and \
-                            op.get("set_shift") in (1, 2):
+                            self.data.valid_shift(
+                                op.get("set_shift"),
+                                allow_archived=False):
                         self.data.set_shifts(
                             idx, int(op["set_shift"]), by=supervisor)
                         self.data.log(
                             "اعتماد شفت رقم %d — %s: %s من صفحة الحضور"
                             % (number, name,
-                               "شفتان" if op["set_shift"] == 2
-                               else "شفت واحد"), source=source)
+                               self.data.shift_name(
+                                   op["set_shift"])), source=source)
                     kind = "in" if action == "entry" else "out"
                     if kind == "in" and not op.get(
                             "off_shift_confirmed"):
@@ -8095,6 +8512,44 @@ class Bot:
             return 0
         return day
 
+    def _webapp_manage_shift(self, op, supervisor, source):
+        """إضافة/تعديل/أرشفة شفت مخصص من صفحة الحضور للمشرفين
+        أصحاب صلاحيتها، بمنطق سجل الشفتات نفسه وحفظه المتحقق."""
+        mode = op.get("mode")
+        periods = op.get("periods") or []
+        if mode == "add":
+            shift_id, err = self.data.add_custom_shift(
+                op.get("name"), periods, by=supervisor,
+                source=source)
+            if not shift_id:
+                return {"ok": False, "message": err}
+            return {"ok": True, "undoable": False,
+                    "message": "أُضيف شفت جديد: %s ✓ وترتب لحاله "
+                               "في الكشف والتفاصيل والصفحة والبوت."
+                               % self.data.shift_def_text(shift_id)}
+        if mode == "edit":
+            ok, err = self.data.update_custom_shift(
+                op.get("shift_id"), op.get("name"), periods,
+                by=supervisor, source=source)
+            if not ok:
+                return {"ok": False, "message": err}
+            return {"ok": True, "undoable": False,
+                    "message": "حُفظ تعديل الشفت: %s ✓ وينعكس على "
+                               "عماله من الآن."
+                               % self.data.shift_def_text(
+                                   op.get("shift_id"))}
+        if mode == "archive":
+            ok, err = self.data.archive_custom_shift(
+                op.get("shift_id"), by=supervisor, source=source)
+            if not ok:
+                return {"ok": False, "message": err}
+            return {"ok": True, "undoable": False,
+                    "message": "أُرشف الشفت: %s ✓ وتاريخه باقٍ "
+                               "باسمه."
+                               % self.data.shift_def_text(
+                                   op.get("shift_id"))}
+        return {"ok": False, "message": "اختر إضافة أو تعديلاً أو أرشفة."}
+
     def _webapp_add_worker(self, op, supervisor, source):
         """إضافة عامل من الصفحة بمنطق البوت نفسه: اسم كامل، رفض
         المكرر، أول خانة فارغة 1001-1100، شفت، سجل، وانتشار
@@ -8104,7 +8559,7 @@ class Bot:
         if len(name) < 3 or name.isdigit():
             return {"ok": False,
                     "message": "أرسل اسم العامل كاملاً بالحروف."}
-        if shift not in (1, 2):
+        if not self.data.valid_shift(shift, allow_archived=False):
             return {"ok": False, "message": "اختر شفت العامل."}
         if any(e.get("name", "").strip() == name
                for e in self.data.employees):
@@ -8124,7 +8579,7 @@ class Bot:
         self.data.save()
         self.data.propagate_worker_forward(name, idx)
         self.assign_shift(idx, int(shift), by=supervisor)
-        label = "شفتان" if shift == 2 else "شفت واحد"
+        label = self.data.shift_name(shift)
         self.data.log("إضافة عامل رقم %d — %s — %s"
                       % (emp_number(idx), name, label),
                       source=source)
@@ -8146,9 +8601,9 @@ class Bot:
         """تغيير شفت عامل من الصفحة بسؤال «من اليوم أم من
         بكرة؟» كما في البوت؛ أول تعيين لعامل بلا شفت فوري."""
         shift = op.get("shift")
-        if shift not in (1, 2):
+        if not self.data.valid_shift(shift, allow_archived=False):
             return {"ok": False, "message": "اختر الشفت الجديد."}
-        label = "شفتان" if shift == 2 else "شفت واحد"
+        label = self.data.shift_name(shift)
         current = self.data.shift_of(idx)
         if current is None:
             self.assign_shift(idx, int(shift), by=supervisor)
@@ -8192,11 +8647,12 @@ class Bot:
         day = self._today().day
         sched = op.get("sched")
         try:
-            if sched in ("one", "two", "manual"):
+            if sched in ("one", "two", "manual", "shift"):
                 record = self.data.set_day_schedule(
                     idx, day, sched, by=supervisor, source=source,
                     start_text=op.get("start"),
-                    end_text=op.get("end"))
+                    end_text=op.get("end"),
+                    shift_id=op.get("shift_id"))
                 if record is None:
                     return {"ok": False,
                             "message": "الوقت غير صحيح، "
@@ -10120,8 +10576,8 @@ class Bot:
                 chat_id, "التحضير والخروج والغياب بالأسماء")
             return
         if state and state.get("step") == "assign_shift":
-            if text in ("شفت واحد", "شفتان"):
-                value = 2 if text == "شفتان" else 1
+            if self.shift_id_from_text(text):
+                value = self.shift_id_from_text(text)
                 current = self.data.shift_of(state["idx"])
                 if current is not None:
                     by = self.data.shift_assigned_by(state["idx"])
@@ -10129,12 +10585,10 @@ class Bot:
                     self.send(chat_id,
                               ("تم تعيين %s لهذا العامل من قبل "
                                "المشرف %s" % (
-                                   "شفتين" if current == 2
-                                   else "شفت واحد", by)) if by else
+                                   self.data.shift_name(current), by)) if by else
                               ("تم تعيين %s لهذا العامل من قبل "
                                "مشرف آخر" % (
-                                   "شفتين" if current == 2
-                                   else "شفت واحد")),
+                                   self.data.shift_name(current))),
                               buttons=self.main_buttons(chat_id))
                     return
                 supervisor = self.sup_name(chat_id)
@@ -10150,8 +10604,7 @@ class Bot:
                           buttons=self.main_buttons(chat_id))
                 return
             self.send(chat_id, "كم شفت هذا العامل؟ اختر:",
-                      buttons=[[("شفت واحد", "shift1"),
-                                ("شفتان", "shift2")]])
+                      buttons=self.shift_choice_buttons())
             return
         if state and state.get("step") == "choose_shift":
             if "إلغاء" in text:
@@ -10159,8 +10612,8 @@ class Bot:
                 self.send(chat_id, "أُلغي التسجيل.",
                           buttons=self.main_buttons(chat_id))
                 return
-            if text in ("شفت واحد", "شفتان"):
-                value = 2 if text == "شفتان" else 1
+            if self.shift_id_from_text(text):
+                value = self.shift_id_from_text(text)
                 if self.data.shift_of(state["idx"]) is None:
                     self.assign_shift(state["idx"], value,
                                       by=self.sup_name(chat_id))
@@ -10184,8 +10637,7 @@ class Bot:
                                    state["time_text"])
                 return
             self.send(chat_id, "اختر شفت العامل:",
-                      buttons=[[("شفت واحد", "shift1"),
-                                ("شفتان", "shift2")],
+                      buttons=self.shift_choice_buttons() + [
                                [("✖ إلغاء", "cancel")]])
             return
         if state and state.get("step") == "photo_shift":
@@ -10194,8 +10646,8 @@ class Bot:
                 self.send(chat_id, "أُلغي تسجيل الكرت.",
                           buttons=self.main_buttons(chat_id))
                 return
-            if text in ("شفت واحد", "شفتان"):
-                value = 2 if text == "شفتان" else 1
+            if self.shift_id_from_text(text):
+                value = self.shift_id_from_text(text)
                 if self.data.shift_of(state["idx"]) is None:
                     self.assign_shift(state["idx"], value,
                                       by=self.sup_name(chat_id))
@@ -10205,8 +10657,7 @@ class Bot:
                                    state.get("pending", []))
                 return
             self.send(chat_id, "اختر شفت العامل:",
-                      buttons=[[("شفت واحد", "shift1"),
-                                ("شفتان", "shift2")],
+                      buttons=self.shift_choice_buttons() + [
                                [("✖ إلغاء", "cancel")]])
             return
         if text in ("اعتماد دخول", "اعتماد خروج", "إلغاء") and state \
@@ -10373,8 +10824,7 @@ class Bot:
             self.send(chat_id,
                       "%s\nسيأخذ رقم %d. كم شفته؟"
                       % (name, emp_number(idx)),
-                      buttons=[[("شفت واحد", "shift1"),
-                                ("شفتان", "shift2")],
+                      buttons=self.shift_choice_buttons() + [
                                [("✖ إلغاء", "cancel")]])
             return
         if state and state.get("step") == "add_worker_shift":
@@ -10383,7 +10833,7 @@ class Bot:
                 self.send(chat_id, "أُلغيت إضافة العامل.",
                           buttons=self.main_buttons(chat_id))
                 return
-            if text in ("شفت واحد", "شفتان"):
+            if self.shift_id_from_text(text):
                 idx, name = state["idx"], state["name"]
                 if self.data.employees[idx].get("name", "").strip():
                     idx = self.data.first_empty()
@@ -10401,7 +10851,7 @@ class Bot:
                 self.data.save()
                 self.data.propagate_worker_forward(name, idx)
                 supervisor = self.sup_name(chat_id)
-                self.assign_shift(idx, 2 if text == "شفتان" else 1,
+                self.assign_shift(idx, self.shift_id_from_text(text),
                                   by=supervisor)
                 self.data.log("إضافة عامل رقم %d — %s — %s"
                               % (emp_number(idx), name, text),
@@ -10414,8 +10864,7 @@ class Bot:
                           buttons=self.main_buttons(chat_id))
                 return
             self.send(chat_id, "اختر شفت العامل الجديد:",
-                      buttons=[[("شفت واحد", "shift1"),
-                                ("شفتان", "shift2")],
+                      buttons=self.shift_choice_buttons() + [
                                [("✖ إلغاء", "cancel")]])
             return
         if text == "تغيير الشفت":
@@ -10438,8 +10887,7 @@ class Bot:
                             "%d — %s\nشفته الحالي: %s\nاختر شفته الجديد:"
                             % (number, emp["name"],
                                self.data.shift_label(i)),
-                            buttons=[[("شفت واحد", "shift1"),
-                                      ("شفتان", "shift2")],
+                            buttons=self.shift_choice_buttons() + [
                                      [("✖ إلغاء", "cancel")]])
                         return
             self.send(chat_id, "لا يوجد عامل بهذا الرقم. أرسل رقماً صحيحاً.",
@@ -10451,8 +10899,8 @@ class Bot:
                 self.send(chat_id, "أُلغي تغيير الشفت.",
                           buttons=self.main_buttons(chat_id))
                 return
-            if text in ("شفت واحد", "شفتان"):
-                value = 2 if text == "شفتان" else 1
+            if self.shift_id_from_text(text):
+                value = self.shift_id_from_text(text)
                 current = self.data.shift_of(state["idx"])
                 if current is None:
                     # أول تعيين لعامل بلا شفت: فوري كما كان
@@ -10485,8 +10933,7 @@ class Bot:
                              [("✖ إلغاء", "cancel")]])
                 return
             self.send(chat_id, "اختر شفت العامل الجديد:",
-                      buttons=[[("شفت واحد", "shift1"),
-                                ("شفتان", "shift2")],
+                      buttons=self.shift_choice_buttons() + [
                                [("✖ إلغاء", "cancel")]])
             return
         if state and state.get("step") == "change_shift_when":
@@ -10497,7 +10944,7 @@ class Bot:
                 return
             if text in ("من اليوم", "من بكرة"):
                 value = state["value"]
-                label = "شفتان" if value == 2 else "شفت واحد"
+                label = self.data.shift_name(value)
                 supervisor = self.sup_name(chat_id)
                 if text == "من اليوم":
                     self.assign_shift(state["idx"], value,
@@ -11400,8 +11847,7 @@ class Bot:
                             "%d — %s: لم يُضبط شفته بعد. "
                             "كم شفت هذا العامل؟ اختر:"
                             % (number, emp["name"]),
-                            buttons=[[("شفت واحد", "shift1"),
-                                      ("شفتان", "shift2")],
+                            buttons=self.shift_choice_buttons() + [
                                      [("✖ إلغاء", "cancel")]])
                         return
                     self.states[chat_id] = {"step": "pick_status",
@@ -11538,8 +11984,7 @@ class Bot:
                     self.send(chat_id,
                               "%d — %s: لم يُضبط شفته بعد. اختر شفته:"
                               % (number, emp["name"]),
-                              buttons=[[("شفت واحد", "shift1"),
-                                        ("شفتان", "shift2")],
+                              buttons=self.shift_choice_buttons() + [
                                        [("✖ إلغاء", "cancel")]])
                     return
                 supervisor = self.settings.get("names", {}).get(
@@ -11750,8 +12195,7 @@ class Bot:
             self.send(chat_id,
                       "الرقم %d — %s: لم يُضبط شفته بعد. اختر شفته:"
                       % (number, name),
-                      buttons=[[("شفت واحد", "shift1"),
-                                ("شفتان", "shift2")],
+                      buttons=self.shift_choice_buttons() + [
                                [("✖ إلغاء", "cancel")]])
             return
         self.states[chat_id] = {"step": "photo_confirm",
@@ -11832,7 +12276,7 @@ class Bot:
             try:
                 _tag, number_text, value_text = str(data).split(":")
                 number, value = int(number_text), int(value_text)
-                assert value in (1, 2)
+                assert self.data.valid_shift(value, allow_archived=False)
             except Exception:
                 number, value = 0, 0
                 alert = alert or "انتهت هذه الرسالة."
@@ -11844,10 +12288,10 @@ class Bot:
             if not alert and current is not None:
                 by = self.data.shift_assigned_by(idx)
                 alert = ("تم تعيين %s لهذا العامل من قبل المشرف %s"
-                         % ("شفتين" if current == 2 else "شفت واحد",
+                         % (self.data.shift_name(current),
                             by)) if by else (
                     "تم تعيين %s لهذا العامل من قبل مشرف آخر"
-                    % ("شفتين" if current == 2 else "شفت واحد"))
+                    % (self.data.shift_name(current)))
             self.answer_callback(callback_id, alert)
             if chat_id not in self.settings.get("supervisors", []) \
                     and not self.is_manager(chat_id):
@@ -11865,7 +12309,7 @@ class Bot:
             self.data.log(
                 "تعيين شفت رقم %d — %s: %s من إشعار بلا شفت"
                 % (number, name,
-                   "شفتان" if value == 2 else "شفت واحد"),
+                   self.data.shift_name(value)),
                 source="البوت — %s" % supervisor)
             self.on_change()
             if str(chat_id) not in handled:
@@ -11875,7 +12319,7 @@ class Bot:
                     chat_id, message_id,
                     "تم تعيين شفت رقم %d — %s: %s ✓"
                     % (number, name,
-                       "شفتان" if value == 2 else "شفت واحد"), [])
+                       self.data.shift_name(value)), [])
             return
         if str(data).startswith("bulkabs:"):
             # اختيار غياب شفت من الشفتين في الغياب الجماعي
@@ -12016,7 +12460,7 @@ class Bot:
                     self.data.log(
                         "اعتماد شفت رقم %d — %s: %s"
                         % (number, name,
-                           "شفتان" if value == 2 else "شفت واحد"),
+                           self.data.shift_name(value)),
                         source="البوت — %s" % supervisor)
                     self.on_change()
                 self.ask_names_shift(chat_id, state, message_id)
@@ -12119,6 +12563,12 @@ class Bot:
                      % amount_text(total))
         return "\n".join(lines)
 
+    def _shift_sort_key(self, idx):
+        """ترتيب الشفتات: بداية أول فترة ثم الاسم، وبلا شفت أخيراً."""
+        d = self.data.shift_def(self.data.shift_of(idx))
+        return ((d["periods"][0][0], d["name"], emp_number(idx))
+                if d else (10 ** 9, "", emp_number(idx)))
+
     def missing_text(self):
         """الشكل د: اقتباس لكل قسم، لم يدخلوا بعد / دخلوا ولم يكتمل."""
         day = self._today().day
@@ -12149,14 +12599,16 @@ class Bot:
                     if "morning" in absences and \
                             "evening" not in absences and not entered:
                         line += "، بانتظار دخول العصرية"
-                incomplete.append(line)
+                incomplete.append((self._shift_sort_key(i), line))
             elif not status:
                 if today_exception_of(emp, day) and now_min < \
                         self.data.effective_periods(emp, day)[0][0]:
                     continue  # قبل بداية دوامه: لا يظهر لم يدخل
-                not_in.append("%d %s — %s" % (
-                    emp_number(i), self._esc(emp["name"]),
-                    self.data.day_shift_label(i, day)))
+                not_in.append((self._shift_sort_key(i),
+                               "%d %s — %s" % (
+                                   emp_number(i),
+                                   self._esc(emp["name"]),
+                                   self.data.day_shift_label(i, day))))
         lines = ["<b>لم يُحضّروا اليوم</b> — %s" % self._today_label()]
         if not not_in and not incomplete:
             lines.append("حُضّر جميع العمال اليوم")
@@ -12165,11 +12617,11 @@ class Bot:
                                             total))
         if not_in:
             lines.append("<blockquote><b>لم يدخلوا بعد</b>\n%s</blockquote>"
-                         % "\n".join(not_in))
+                         % "\n".join(x[1] for x in sorted(not_in)))
         if incomplete:
             lines.append(
                 "<blockquote><b>دخلوا ولم يكتمل حضورهم</b>\n%s</blockquote>"
-                % "\n".join(incomplete))
+                % "\n".join(x[1] for x in sorted(incomplete)))
         return "\n".join(lines)
 
     def no_exit_text(self):
@@ -12282,7 +12734,9 @@ class Bot:
             lines += ["%d %s — %s" % (
                 emp_number(i), emp["name"],
                 self.data.day_shift_label(i, day))
-                for i, emp in missing]
+                for i, emp in sorted(
+                    missing,
+                    key=lambda x: self._shift_sort_key(x[0]))]
         if no_exit:
             lines.append("لم يخرجوا بعد:")
             lines += ["%d %s — دخل %s" % (
@@ -12791,6 +13245,8 @@ class App(tk.Tk):
                    ).pack(side="right", padx=3, pady=4)
         tk.Button(buttons, text="إضافة عامل", command=self._add_worker
                    ).pack(side="right", padx=3, pady=4)
+        tk.Button(buttons, text="الشفتات", command=self._shifts_window
+                   ).pack(side="right", padx=3, pady=4)
         tk.Button(buttons, text="تعديل / تحريك عامل", command=self._edit_dialog
                    ).pack(side="right", padx=3, pady=4)
         tk.Button(buttons, text="حفظ Excel", command=self._save_excel
@@ -12932,9 +13388,27 @@ class App(tk.Tk):
                 + self.DED_W + 31 * self.DAY_W)
 
     def _visible_rows(self):
+        """صفوف الكشف مجمعة بعناوين الشفتات مرتبة ببداية أول
+        فترة ثم الاسم، والأرقام تصاعدياً داخل المجموعة، والخانات
+        الفارغة أخيراً. العنوان tuple والخانة رقمها."""
         query = normalize(self.search_var.get())
-        return [i for i, e in enumerate(self.data.employees)
-                if not query or query in normalize(e.get("name", ""))]
+        named = [i for i, e in enumerate(self.data.employees)
+                 if e.get("name", "").strip()
+                 and (not query or query in normalize(
+                     e.get("name", "")))]
+        rows = []
+        for d, group in self.data.shift_groups(named):
+            title = (self.data.shift_def_text(d["id"]) if d
+                     else "لم يُحدد شفته")
+            rows.append(("group", "%s (%d)" % (title, len(group))))
+            rows.extend(group)
+        if not query:
+            empty = [i for i, e in enumerate(self.data.employees)
+                     if not e.get("name", "").strip()]
+            if empty:
+                rows.append(("group", "خانات فارغة (%d)" % len(empty)))
+                rows.extend(empty)
+        return rows
 
     def refresh_grid(self):
         days = period_days(self.data.year, self.data.month)
@@ -12992,10 +13466,19 @@ class App(tk.Tk):
                                font=("Segoe UI", 11, "bold"))
         for r in range(first, last):
             idx = self._rows[r]
-            emp = self.data.employees[idx]
-            name = emp.get("name", "").strip()
             y1 = (r + 1) * self.ROW_H
             y2 = y1 + self.ROW_H
+            if isinstance(idx, tuple):
+                canvas.create_rectangle(0, y1, width, y2,
+                                        fill="#DBEAFE",
+                                        outline="#94A3B8")
+                canvas.create_text(
+                    width - 12, (y1 + y2) / 2, anchor="e",
+                    text=idx[1], font=("Segoe UI", 12, "bold"),
+                    fill="#1E3A8A")
+                continue
+            emp = self.data.employees[idx]
+            name = emp.get("name", "").strip()
             band = "#DBEAFE" if (idx + 1) % 2 == 0 else "white"
             canvas.create_rectangle(width - self.NUM_W, y1, width, y2,
                                     fill=band, outline="#D1D5DB")
@@ -13210,6 +13693,8 @@ class App(tk.Tk):
         if r < 0 or r >= len(getattr(self, "_rows", [])):
             return
         idx = self._rows[r]
+        if isinstance(idx, tuple):
+            return
         width = self._grid_width()
         name_x2 = width - self.NUM_W
         name_x1 = name_x2 - self.NAME_W
@@ -14151,17 +14636,185 @@ class App(tk.Tk):
         tk.Button(win, text="إضافة", font=("Segoe UI", 12, "bold"),
                   command=do_assign).pack(pady=14)
 
+
+    def _shifts_window(self):
+        """إدارة الشفتات من لوحة الكمبيوتر: إضافة/تعديل/أرشفة
+        شفتات مخصصة بلا حد لعددها، والقياسيان للعرض فقط.
+        الجمعة ثابتة للكل 2 ظهراً–12 ليلاً."""
+        win = self._single_window("shifts")
+        if win is None:
+            return
+        win.title("الشفتات")
+        win.geometry("560x640")
+        tk.Label(win, text="الشفتات — أضف شفتاً مختلفاً فيترتب "
+                           "لحاله في الكشف والتفاصيل والصفحة والبوت",
+                 font=("Segoe UI", 13, "bold"),
+                 wraplength=520).pack(pady=(12, 2))
+        tk.Label(win, text="الجمعة ثابتة للكل: 2 ظهراً–12 ليلاً. "
+                           "الأوقات بصيغة 24 ساعة مثل 09:00، "
+                           "وخروج أصغر من الدخول يعني بعد منتصف الليل.",
+                 font=("Segoe UI", 10), fg="#6B7280",
+                 wraplength=520).pack(pady=2)
+        box = tk.Listbox(win, font=("Segoe UI", 12), width=62,
+                         height=10)
+        box.pack(padx=12, pady=6, fill="both", expand=True)
+        state = {"defs": []}
+
+        def refresh(select_id=None):
+            state["defs"] = self.data.shift_defs(
+                include_archived=True)
+            box.delete(0, "end")
+            for d in state["defs"]:
+                count = sum(
+                    1 for i, e in enumerate(self.data.employees)
+                    if e.get("name", "").strip()
+                    and self.data.shift_of(i) == d["id"])
+                box.insert("end", "%s — %d عاملاً%s%s" % (
+                    self.data.shift_def_text(d["id"]), count,
+                    " — مؤرشف" if d["archived"] else "",
+                    " — أضافه %s" % d["by"] if d["by"] else ""))
+                if select_id == d["id"]:
+                    box.selection_set("end")
+            self.refresh_grid()
+
+        def selected():
+            sel = box.curselection()
+            return state["defs"][sel[0]] if sel else None
+
+        form = tk.Frame(win)
+        form.pack(pady=4)
+        name_var = tk.StringVar()
+        two_var = tk.BooleanVar(value=False)
+        vars_ = {k: tk.StringVar() for k in
+                 ("s1", "e1", "s2", "e2")}
+        tk.Label(form, text="اسم الشفت:", font=("Segoe UI", 12)
+                 ).grid(row=0, column=3, padx=4, pady=3)
+        tk.Entry(form, textvariable=name_var, width=24,
+                 font=("Segoe UI", 12)).grid(row=0, column=2,
+                                             columnspan=2, pady=3)
+        tk.Checkbutton(form, text="فترتان", variable=two_var,
+                       font=("Segoe UI", 12)).grid(row=0, column=0)
+        for row, (label, sk, ek) in enumerate(
+                (("الفترة الأولى", "s1", "e1"),
+                 ("الفترة الثانية", "s2", "e2")), start=1):
+            tk.Label(form, text=label + " دخول:",
+                     font=("Segoe UI", 12)).grid(
+                         row=row, column=3, padx=4, pady=3)
+            tk.Entry(form, textvariable=vars_[sk], width=9,
+                     font=("Segoe UI", 12), justify="center").grid(
+                         row=row, column=2, pady=3)
+            tk.Label(form, text="خروج:", font=("Segoe UI", 12)
+                     ).grid(row=row, column=1, padx=4, pady=3)
+            tk.Entry(form, textvariable=vars_[ek], width=9,
+                     font=("Segoe UI", 12), justify="center").grid(
+                         row=row, column=0, pady=3)
+
+        def fill_form(*_):
+            d = selected()
+            if not d:
+                return
+            name_var.set(d["name"])
+            two_var.set(len(d["periods"]) == 2)
+            for i, (sk, ek) in enumerate((("s1", "e1"),
+                                          ("s2", "e2"))):
+                if i < len(d["periods"]):
+                    a, b = d["periods"][i]
+                    vars_[sk].set("%02d:%02d" % (a // 60 % 24,
+                                                 a % 60))
+                    vars_[ek].set("%02d:%02d" % (b // 60 % 24,
+                                                 b % 60))
+                else:
+                    vars_[sk].set("")
+                    vars_[ek].set("")
+        box.bind("<<ListboxSelect>>", fill_form)
+
+        def periods_input():
+            periods = [[vars_["s1"].get().strip(),
+                        vars_["e1"].get().strip()]]
+            if two_var.get():
+                periods.append([vars_["s2"].get().strip(),
+                                vars_["e2"].get().strip()])
+            return periods
+
+        def add():
+            shift_id, err = self.data.add_custom_shift(
+                name_var.get(), periods_input(), by="المدير",
+                source="البرنامج — المدير")
+            if not shift_id:
+                messagebox.showwarning("الشفتات", err, parent=win)
+                return
+            refresh(shift_id)
+            self.bot_status.set("أُضيف شفت: %s ✓"
+                                % self.data.shift_def_text(shift_id))
+            messagebox.showinfo(
+                "الشفتات", "أُضيف: %s ✓\nترتب لحاله في الكشف "
+                "والتفاصيل وصفحة الحضور والبوت."
+                % self.data.shift_def_text(shift_id), parent=win)
+
+        def edit():
+            d = selected()
+            if not d:
+                messagebox.showwarning("الشفتات", "اختر شفتاً أولاً.",
+                                       parent=win)
+                return
+            ok, err = self.data.update_custom_shift(
+                d["id"], name_var.get(), periods_input(),
+                by="المدير", source="البرنامج — المدير")
+            if not ok:
+                messagebox.showwarning("الشفتات", err, parent=win)
+                return
+            refresh(d["id"])
+            messagebox.showinfo(
+                "الشفتات", "حُفظ: %s ✓ وينعكس على عماله من الآن."
+                % self.data.shift_def_text(d["id"]), parent=win)
+
+        def archive():
+            d = selected()
+            if not d:
+                messagebox.showwarning("الشفتات", "اختر شفتاً أولاً.",
+                                       parent=win)
+                return
+            if not messagebox.askyesno(
+                    "أرشفة شفت",
+                    "أرشفة «%s»؟ يختفي من الاختيارات ويبقى تاريخه "
+                    "باسمه، ولا حذف." % d["name"], parent=win):
+                return
+            ok, err = self.data.archive_custom_shift(
+                d["id"], by="المدير", source="البرنامج — المدير")
+            if not ok:
+                messagebox.showwarning("الشفتات", err, parent=win)
+                return
+            refresh()
+
+        row = tk.Frame(win)
+        row.pack(pady=8)
+        for text, cmd in (("➕ إضافة شفت جديد", add),
+                          ("حفظ تعديل المختار", edit),
+                          ("أرشفة المختار", archive)):
+            tk.Button(row, text=text, command=cmd,
+                      font=("Segoe UI", 12, "bold")).pack(
+                          side="right", padx=5)
+        refresh()
+
     def _new_worker_shift(self, idx, name):
         win = tk.Toplevel(self)
         win.title("شفت العامل الجديد")
-        win.geometry("480x260")
+        win.geometry("480x420")
         tk.Label(win, text="أُضيف عامل جديد: %d — %s\nأُرسل إشعار "
                            "لكل المشرفين المرتبطين ليحددوا شفته، "
                            "أو اختره بنفسك:"
                  % (emp_number(idx), name),
                  font=("Segoe UI", 12, "bold")).pack(pady=12)
-        row = tk.Frame(win)
-        row.pack(pady=6)
+        canvas = tk.Canvas(win, highlightthickness=0)
+        bar = ttk.Scrollbar(win, orient="vertical",
+                            command=canvas.yview)
+        canvas.configure(yscrollcommand=bar.set)
+        bar.pack(side="left", fill="y")
+        canvas.pack(fill="both", expand=True, padx=8)
+        row = tk.Frame(canvas)
+        canvas.create_window((0, 0), window=row, anchor="ne")
+        row.bind("<Configure>", lambda _e: canvas.configure(
+            scrollregion=canvas.bbox("all")))
 
         def choose(value):
             was_unset = self.data.shift_of(idx) is None
@@ -14172,16 +14825,17 @@ class App(tk.Tk):
                     args=(idx, value, "المدير"), daemon=True).start()
             self.data.log("تعيين شفت رقم %d — %s: %s"
                           % (emp_number(idx), name,
-                             "شفتان" if value == 2 else "شفت واحد"))
+                             self.data.shift_name(value)))
             self.bot_status.set("حُفظ شفت %s: %s ✓"
-                                % (name, "شفتان" if value == 2
-                                   else "شفت واحد"))
+                                % (name, self.data.shift_name(value)))
             win.destroy()
 
-        tk.Button(row, text="شفت واحد", font=("Segoe UI", 12, "bold"),
-                  command=lambda: choose(1)).pack(side="right", padx=6)
-        tk.Button(row, text="شفتان", font=("Segoe UI", 12, "bold"),
-                  command=lambda: choose(2)).pack(side="right", padx=6)
+        for i, d in enumerate(self.data.shift_defs()):
+            tk.Button(row, text=self.data.shift_def_text(d["id"]),
+                      font=("Segoe UI", 12, "bold"),
+                      command=lambda v=d["id"]: choose(v)).grid(
+                          row=i // 2, column=1 - i % 2,
+                          padx=6, pady=5, sticky="ew")
         tk.Button(win, text="لاحقاً", command=win.destroy).pack(pady=10)
 
     def _settled_window(self):
@@ -14510,11 +15164,16 @@ class App(tk.Tk):
                     font=("Segoe UI", 11, "bold"))
                 x_right -= width
             y += header_h
-            for shift, title in ((1, "شفت واحد"), (2, "شفتان"),
-                                 (None, "لم يُحدد شفته")):
-                group = [e for e in entries if e[0] == shift]
-                if not group:
-                    continue
+            grouped = []
+            for d in self.data.shift_defs(include_archived=True):
+                g = [e for e in entries if e[0] == d["id"]]
+                if g:
+                    grouped.append((self.data.shift_def_text(d["id"]),
+                                    g))
+            unset = [e for e in entries if e[0] is None]
+            if unset:
+                grouped.append(("لم يُحدد شفته", unset))
+            for title, group in grouped:
                 canvas.create_rectangle(
                     0, y, total_w, y + 30, fill="#DBEAFE",
                     outline="#94A3B8")
@@ -14721,8 +15380,7 @@ class App(tk.Tk):
             pos = current_idx()
             if pos is not None:
                 name_var.set(self.data.employees[pos].get("name", ""))
-                shifts_var.set(int(
-                    self.data.employees[pos].get("shifts", 1) or 1))
+                shifts_var.set(self.data.shift_of(pos) or 1)
 
         tk.Button(win, text="عرض الاسم", command=load_name).pack(pady=6)
         shifts_var = tk.IntVar(value=int(
@@ -14740,8 +15398,7 @@ class App(tk.Tk):
             if 0 <= pos < len(self.data.employees) and self.data.employees[
                     pos].get("name", "").strip():
                 was_unset = self.data.shift_of(pos) is None
-                label = ("شفتان" if shifts_var.get() == 2
-                         else "شفت واحد")
+                label = (self.data.shift_name(shifts_var.get()))
                 name = self.data.employees[pos]["name"]
                 if not was_unset:
                     ans = messagebox.askyesnocancel(
@@ -14784,12 +15441,23 @@ class App(tk.Tk):
                                     % (name, label))
                 self.refresh_grid()
 
-        tk.Radiobutton(shift_row, text="شفت واحد", value=1,
-                       variable=shifts_var, command=save_shifts,
-                       font=("Segoe UI", 12)).pack(side="right", padx=4)
-        tk.Radiobutton(shift_row, text="شفتان", value=2,
-                       variable=shifts_var, command=save_shifts,
-                       font=("Segoe UI", 12)).pack(side="right", padx=4)
+        shift_defs = self.data.shift_defs()
+        shift_combo = ttk.Combobox(
+            shift_row, state="readonly", width=34,
+            font=("Segoe UI", 12),
+            values=[self.data.shift_def_text(d["id"])
+                    for d in shift_defs])
+        current_pos = next(
+            (i for i, d in enumerate(shift_defs)
+             if d["id"] == shifts_var.get()), 0)
+        shift_combo.current(current_pos)
+        shift_combo.pack(side="right", padx=4)
+
+        def combo_chosen(_event=None):
+            shifts_var.set(
+                shift_defs[shift_combo.current()]["id"])
+            save_shifts()
+        shift_combo.bind("<<ComboboxSelected>>", combo_chosen)
 
         def save_name():
             pos = current_idx()
@@ -14812,7 +15480,7 @@ class App(tk.Tk):
             self.refresh_grid()
             messagebox.showinfo(
                 "تعديل", "تم حفظ الاسم والشفتات: %s."
-                % ("شفتان" if shifts_var.get() == 2 else "شفت واحد"))
+                % (self.data.shift_name(shifts_var.get())))
             win.destroy()
 
         def move(delta):
@@ -14912,8 +15580,13 @@ class App(tk.Tk):
         if not path:
             return
         try:
-            export_excel(self.data.employees, self.data.year,
-                         self.data.month, path)
+            export_excel(
+                self.data.employees, self.data.year,
+                self.data.month, path,
+                shift_groups=[(
+                    self.data.shift_def_text(d["id"]) if d
+                    else "لم يُحدد شفته", g)
+                    for d, g in self.data.shift_groups()])
         except Exception as exc:
             messagebox.showerror("Excel", "لم يُحفظ الملف.\n%s" % exc)
             return
@@ -14927,8 +15600,13 @@ class App(tk.Tk):
 
         def work():
             try:
-                export_pdf(self.data.employees, self.data.year,
-                           self.data.month, path)
+                export_pdf(
+                    self.data.employees, self.data.year,
+                    self.data.month, path,
+                    shift_groups=[(
+                        self.data.shift_def_text(d["id"]) if d
+                        else "لم يُحدد شفته", g)
+                        for d, g in self.data.shift_groups()])
             except Exception as exc:
                 self._pdf_queue.put(("error", str(exc)))
                 return
