@@ -49,7 +49,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "سكليف": "سكليف", "إجازة": "إجازة",
           "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "3.21"
+EDITION2_VERSION = "3.22"
 # صفحة حضور موظفين 2 داخل تلقرام (خدمة Cloudflare مجانية):
 # تتحقق من توقيع initData وصلاحية المشرف، والتسجيل يمر
 # بمنطق هذا البرنامج نفسه وحفظه المتحقق. لا توكن في الصفحة.
@@ -8154,14 +8154,16 @@ class Bot:
                             str(prev), {})
                         pidx = 1 if len(prev_periods) > 1 and \
                             prev_p.get("in2") else 0
-                        exit_ends.append(
+                        exit_ends.append((
                             prev_periods[min(
-                                pidx, len(prev_periods) - 1)][1])
+                                pidx, len(prev_periods) - 1)][1],
+                            self.data.shift_name(shift)))
                     else:
                         pidx = 1 if len(periods) > 1 and (
                             punches.get("in2") or period == 2) else 0
-                        exit_ends.append(
-                            periods[min(pidx, len(periods) - 1)][1])
+                        exit_ends.append((
+                            periods[min(pidx, len(periods) - 1)][1],
+                            self.data.shift_name(shift)))
                 if page == "done" and not absent and not leave_today:
                     done_count += 1
                 if absent:
@@ -8212,16 +8214,28 @@ class Bot:
                 })
             weekday = ["الاثنين", "الثلاثاء", "الأربعاء", "الخميس",
                        "الجمعة", "السبت", "الأحد"][today.weekday()]
+            # الخروجات القادمة منظمة بأوقات الشفتات (3.22): من
+            # خروجهم بنفس الوقت يُجمعون سطراً واحداً بعددهم
+            # مجمّعاً وأسماء شفتاتهم، مرتبين زمنياً.
+            exits_by_end = {}
+            for end, shift_name in exit_ends:
+                group = exits_by_end.setdefault(
+                    end, {"end": end, "count": 0, "shifts": []})
+                group["count"] += 1
+                if shift_name and shift_name not in group["shifts"]:
+                    group["shifts"].append(shift_name)
+            exits = [dict(group, at="%02d:%02d" % (
+                        group["end"] // 60, group["end"] % 60),
+                     label=shift_clock(group["end"]))
+                     for _end, group in sorted(exits_by_end.items())]
             next_exit = None
-            if exit_ends:
-                end = min(exit_ends)
+            if exits:
+                first = exits[0]
                 next_exit = {
-                    "label": ("خروج الظهر" if end == 12 * 60 else
-                              "خروج الليل" if end == 24 * 60 else
-                              "الخروج القادم"),
-                    "at": "%02d:%02d" % (end // 60, end % 60),
-                    "count": sum(1 for value in exit_ends
-                                 if value == end),
+                    "label": "الخروج الأقرب " + first["label"],
+                    "at": first["at"],
+                    "count": first["count"],
+                    "shifts": first["shifts"],
                 }
             return {
                 "date": today.isoformat(),
@@ -8261,6 +8275,7 @@ class Bot:
                                for hour, count in
                                enumerate(hourly_counts) if count],
                     "next_exit": next_exit,
+                    "exits": exits,
                     "inside": inside_count,
                     "done": done_count,
                     "absent": absent_count,
