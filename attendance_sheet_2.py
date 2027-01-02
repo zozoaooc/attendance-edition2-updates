@@ -49,7 +49,7 @@ SYMBOL = {"حاضر": "✓ حاضر كامل", "غائب": "× غائب",
           "سكليف": "سكليف", "إجازة": "إجازة",
           "إجازة أسبوعية": "إجازة أسبوعية", "": ""}
 # أرقام العمال من 1001 إلى 1100: الأول 1001 والثاني 1002 وهكذا.
-EDITION2_VERSION = "3.20"
+EDITION2_VERSION = "3.21"
 # صفحة حضور موظفين 2 داخل تلقرام (خدمة Cloudflare مجانية):
 # تتحقق من توقيع initData وصلاحية المشرف، والتسجيل يمر
 # بمنطق هذا البرنامج نفسه وحفظه المتحقق. لا توكن في الصفحة.
@@ -475,10 +475,7 @@ def day_schedule_text(sched, with_by=False):
                    arabic_clock("16:00"), arabic_clock("24:00")))
     elif sched["type"] == "shift":
         spans = " و".join(
-            "%s–%s" % (arabic_clock("%02d:%02d" % (a // 60 % 24,
-                                                    a % 60)),
-                       arabic_clock("%02d:%02d" % (b // 60 % 24,
-                                                    b % 60)))
+            "%s–%s" % (shift_clock(a), shift_clock(b))
             for a, b in sched["periods"])
         text = "دوام اليوم: %s %s" % (sched["name"], spans)
     else:
@@ -605,6 +602,16 @@ def arabic_clock(time_text):
     else:
         suffix = "ليلاً"
     return "%d:%s %s" % (hour % 12 or 12, parsed[3:5], suffix)
+
+
+def shift_clock(minutes):
+    """وقت شفت بالدقائق بالكلمة: منتصف الليل «12:00 ليلاً» دائماً
+    لا «صباحاً» (3.21)، وما بعدها لليوم التالي بوقته الفعلي."""
+    minutes = int(minutes)
+    if minutes % 1440 == 0:
+        return "12:00 ليلاً"
+    return arabic_clock("%02d:%02d" % (minutes // 60 % 24,
+                                       minutes % 60))
 
 
 def corrections_of(emp, day):
@@ -1505,10 +1512,7 @@ class Data:
     @staticmethod
     def shift_periods_text(periods):
         return " و".join(
-            "%s–%s" % (arabic_clock("%02d:%02d" % (a // 60 % 24,
-                                                    a % 60)),
-                       arabic_clock("%02d:%02d" % (b // 60 % 24,
-                                                    b % 60)))
+            "%s–%s" % (shift_clock(a), shift_clock(b))
             for a, b in periods)
 
     def shift_def_text(self, value):
@@ -1533,31 +1537,64 @@ class Data:
                 len(periods) not in (1, 2):
             return None, "الشفت فترة واحدة أو فترتان."
         out = []
-        for p in periods:
+        names = ("الأولى", "الثانية")
+        for i, p in enumerate(periods):
             try:
                 raw_a, raw_b = p[0], p[1]
             except Exception:
-                return None, "أوقات الشفت غير صحيحة."
+                return None, ("الفترة %s: اكتب دخولها وخروجها "
+                              "ساعة:دقائق." % names[i])
             a = (_time_min(parse_day_time(str(raw_a),
                                           allow_24=True))
-                 if isinstance(raw_a, str) else int(raw_a))
+                 if isinstance(raw_a, str) else
+                 raw_a if isinstance(raw_a, int) else None)
             b = (_time_min(parse_day_time(str(raw_b),
                                           allow_24=True))
-                 if isinstance(raw_b, str) else int(raw_b))
-            if a is None or b is None or not (0 <= a < 1440) \
-                    or not (0 < b <= 1440):
-                return None, "أوقات الشفت غير صحيحة، اكتبها ساعة:دقائق."
-            if b <= a:
+                 if isinstance(raw_b, str) else
+                 raw_b if isinstance(raw_b, int) else None)
+            if a is None or not (0 <= a < 1440):
+                return None, ("الفترة %s: دخولها «%s» غير صالح، "
+                              "اكتبه ساعة:دقائق مثل 09:00."
+                              % (names[i], raw_a))
+            if b is None or not (0 <= b <= 1440):
+                return None, ("الفترة %s: خروجها «%s» غير صالح، "
+                              "اكتبه ساعة:دقائق مثل 12:00، "
+                              "و12:00 ص تعني منتصف الليل "
+                              "و12:00 م تعني الظهر."
+                              % (names[i], raw_b))
+            if b == 0:
+                b = 1440  # 12:00 ص خروجاً = منتصف الليل نهاية اليوم
+            if b == a:
+                return None, ("الفترة %s: خروجها %s يساوي دخولها "
+                              "فلا مدة لها؛ صحّح وقت الخروج."
+                              % (names[i], shift_clock(a)))
+            if b < a:
                 b += 1440  # خروج بعد منتصف الليل لليوم التالي
             if b - a > 18 * 60:
-                return None, "فترة الشفت أطول من 18 ساعة."
+                return None, ("الفترة %s من %s إلى %s أطول من "
+                              "18 ساعة؛ إن لم تقصد عبور منتصف "
+                              "الليل فصحّح ص/م في وقت الخروج."
+                              % (names[i], shift_clock(a),
+                                 shift_clock(b)))
             out.append([a, b])
         if len(out) == 2:
             if out[1][0] <= out[0][1]:
-                return None, ("الفترة الثانية تبدأ قبل انتهاء "
-                              "الأولى أو تتداخل معها.")
+                if out[0][1] == 1440:
+                    return None, ("الفترة الأولى خروجها 12:00 ليلاً "
+                                  "(منتصف الليل) فتتداخل مع "
+                                  "الثانية؛ إن قصدت الظهر اختر "
+                                  "12:00 م.")
+                return None, ("الفترتان متداخلتان: الأولى %s–%s "
+                              "والثانية تبدأ %s قبل انتهاء "
+                              "الأولى؛ صحّح أوقاتهما."
+                              % (shift_clock(out[0][0]),
+                                 shift_clock(out[0][1]),
+                                 shift_clock(out[1][0])))
             if out[1][1] - out[0][0] > 1440:
-                return None, "فترتا الشفت تتجاوزان يوماً كاملاً."
+                return None, ("فترتا الشفت من %s إلى %s تتجاوزان "
+                              "يوماً كاملاً؛ صحّح أوقاتهما."
+                              % (shift_clock(out[0][0]),
+                                 shift_clock(out[1][1])))
         return (name, out), ""
 
     def add_custom_shift(self, name, periods, by="", source="البرنامج"):
@@ -3272,10 +3309,7 @@ class Data:
         والجمعة باسمهما حتى لا يلتبس سبب التنبيه على المشرف."""
         periods = self.effective_periods(emp, day)
         spans = " و".join(
-            "%s–%s" % (arabic_clock("%02d:%02d" % (s // 60 % 24,
-                                                    s % 60)),
-                       arabic_clock("%02d:%02d" % (e // 60 % 24,
-                                                    e % 60)))
+            "%s–%s" % (shift_clock(s), shift_clock(e))
             for s, e in periods)
         if night_exception_of(emp, day):
             return "عمل ليلاً %s" % spans
@@ -14685,8 +14719,20 @@ class App(tk.Tk):
         form.pack(pady=4)
         name_var = tk.StringVar()
         two_var = tk.BooleanVar(value=False)
-        vars_ = {k: tk.StringVar() for k in
-                 ("s1", "e1", "s2", "e2")}
+        vars_ = {"s1": tk.StringVar(value="09:00"),
+                 "e1": tk.StringVar(value="12:00"),
+                 "s2": tk.StringVar(value="16:00"),
+                 "e2": tk.StringVar(value="24:00")}
+        word_vars = {k: tk.StringVar() for k in vars_}
+
+        def paint_words(*_):
+            for k, var in vars_.items():
+                minutes = _time_min(var.get().strip())
+                word_vars[k].set(
+                    shift_clock(minutes).split(" ", 1)[1]
+                    if minutes is not None else "")
+        for var in vars_.values():
+            var.trace_add("write", paint_words)
         tk.Label(form, text="اسم الشفت:", font=("Segoe UI", 12)
                  ).grid(row=0, column=3, padx=4, pady=3)
         tk.Entry(form, textvariable=name_var, width=24,
@@ -14700,14 +14746,24 @@ class App(tk.Tk):
             tk.Label(form, text=label + " دخول:",
                      font=("Segoe UI", 12)).grid(
                          row=row, column=3, padx=4, pady=3)
-            tk.Entry(form, textvariable=vars_[sk], width=9,
-                     font=("Segoe UI", 12), justify="center").grid(
-                         row=row, column=2, pady=3)
+            cell = tk.Frame(form)
+            cell.grid(row=row, column=2, pady=3)
+            tk.Entry(cell, textvariable=vars_[sk], width=9,
+                     font=("Segoe UI", 12), justify="center").pack(
+                         side="right")
+            tk.Label(cell, textvariable=word_vars[sk], width=7,
+                     font=("Segoe UI", 11), fg="#6B7280").pack(
+                         side="right")
             tk.Label(form, text="خروج:", font=("Segoe UI", 12)
                      ).grid(row=row, column=1, padx=4, pady=3)
-            tk.Entry(form, textvariable=vars_[ek], width=9,
-                     font=("Segoe UI", 12), justify="center").grid(
-                         row=row, column=0, pady=3)
+            cell = tk.Frame(form)
+            cell.grid(row=row, column=0, pady=3)
+            tk.Entry(cell, textvariable=vars_[ek], width=9,
+                     font=("Segoe UI", 12), justify="center").pack(
+                         side="right")
+            tk.Label(cell, textvariable=word_vars[ek], width=7,
+                     font=("Segoe UI", 11), fg="#6B7280").pack(
+                         side="right")
 
         def fill_form(*_):
             d = selected()
@@ -14721,12 +14777,22 @@ class App(tk.Tk):
                     a, b = d["periods"][i]
                     vars_[sk].set("%02d:%02d" % (a // 60 % 24,
                                                  a % 60))
-                    vars_[ek].set("%02d:%02d" % (b // 60 % 24,
-                                                 b % 60))
+                    vars_[ek].set("24:00" if b % 1440 == 0 and b
+                                  else "%02d:%02d" % (b // 60 % 24,
+                                                      b % 60))
                 else:
                     vars_[sk].set("")
                     vars_[ek].set("")
         box.bind("<<ListboxSelect>>", fill_form)
+
+        def two_toggled(*_):
+            if two_var.get():
+                for k, v in (("s1", "09:00"), ("e1", "12:00"),
+                             ("s2", "16:00"), ("e2", "24:00")):
+                    if not vars_[k].get().strip():
+                        vars_[k].set(v)
+        two_var.trace_add("write", two_toggled)
+        paint_words()
 
         def periods_input():
             periods = [[vars_["s1"].get().strip(),
